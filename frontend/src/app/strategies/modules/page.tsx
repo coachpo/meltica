@@ -102,7 +102,7 @@ type ModuleFormState = {
 };
 
 const STRATEGY_DOCS_URL =
-  'https://github.com/coachpo/meltica/blob/dev/docs/js-strategy-runtime.md';
+  'https://github.com/coachpo/meltica/blob/main/strategy/README.md';
 
 export const STRATEGY_MODULE_TEMPLATE = `module.exports = {
   metadata: {
