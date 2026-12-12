@@ -3,7 +3,7 @@
 > **读取时机**：选择场所适配器与策略交互的验收场景前。
 > **适用路径**：`backend/internal/infra/adapters/**`、`backend/internal/app/lambda/core/base.go`
 
-From `backend/` use `go test ./internal/infra/adapters/...` for local fixture checks, then `make build`. Neither demonstrates a complete trading session. The end-to-end scenarios below require an isolated provider, a strategy and a venue test fixture that can emit controlled updates and disconnects.
+Cover venue-specific cases with table-driven tests. In `backend/`, run `go test ./internal/infra/adapters/...` for the local fixtures, `make lint` and `make build`. These checks do not demonstrate a complete trading session. The end-to-end scenarios below require an isolated provider, a strategy and a venue test fixture that can emit controlled updates and disconnects.
 
 | Change | Required evidence | Current result |
 | --- | --- | --- |
