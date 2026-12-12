@@ -31,7 +31,7 @@
       },
       "id": 100,
       "options": {
-        "content": "# Binance Provider Overview\n\nBinance spot adapter observability: live order throughput, rejection tracking, latency, and stream reliability",
+        "content": "# Binance Provider Overview",
         "mode": "markdown"
       },
       "type": "text"
@@ -40,7 +40,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Binance Orders / sec",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -91,7 +90,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Binance Rejection %",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -222,7 +220,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Venue Faults",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -277,7 +274,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Event emission by type",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -317,7 +313,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Orders received by symbol",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -357,7 +352,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Order rejections by reason",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -397,7 +391,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Venue error injections",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -437,7 +430,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Balance updates emitted per second",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -488,7 +480,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Total balance per currency",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -528,7 +519,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Available balance per currency",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -648,7 +638,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Rejections by order state",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -730,7 +719,6 @@
       "id": 202,
       "type": "timeseries",
       "title": "WS Message Rate by Stream",
-      "description": "Incoming websocket messages by stream type",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -845,7 +833,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Per-symbol extension event throughput",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -899,7 +886,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Average payload size for Binance extension events",
       "fieldConfig": {
         "defaults": {
           "color": {

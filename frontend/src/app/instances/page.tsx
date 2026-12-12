@@ -2031,8 +2031,7 @@ export default function InstancesPage() {
                     <AlertTitle>Revision drift detected</AlertTitle>
                     <AlertDescription>
                       Latest module hash {formatHash(latestHash, 18)} differs from the instance hash{' '}
-                      {formatHash(instance.strategyHash, 18)}. Stop and restart this instance to deploy
-                      the latest revision.
+                      {formatHash(instance.strategyHash, 18)}.
                     </AlertDescription>
                   </Alert>
                 ) : null}

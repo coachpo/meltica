@@ -31,7 +31,7 @@
       },
       "id": 100,
       "options": {
-        "content": "# Meltica Overview\n\nCore system metrics: Event Bus, Dispatcher, Resource Pools, Control Bus",
+        "content": "# Meltica Overview",
         "mode": "markdown"
       },
       "type": "text"
@@ -91,7 +91,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "p95 event processing latency",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -146,7 +145,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Pool resource utilization",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -203,7 +201,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Active subscribers",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -356,7 +353,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Current routing table version",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -403,7 +399,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Available pool objects",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -475,7 +470,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Event publish rate by type",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -530,7 +524,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Subscribers per event type",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -650,7 +643,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Fanout size distribution",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -917,7 +909,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Event publish rate per provider",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1044,7 +1035,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Pool capacity vs active objects",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1104,7 +1094,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Pool borrow latency",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1164,7 +1153,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Pool borrow operations rate",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1276,7 +1264,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Available pool objects",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1348,7 +1335,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "p95 latency comparison between publish and dispatch stages",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1408,7 +1394,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Compare overall event publish and ingest throughput",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1531,7 +1516,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Rolling average payload size by provider",
       "fieldConfig": {
         "defaults": {
           "color": {

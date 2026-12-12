@@ -2,13 +2,7 @@
 /.omo/
 AGENTS.md
 
-# Merged from backend/.gitignore
 /backend/**/coverage/
-# Allowlisting gitignore template for GO projects prevents us
-# from adding various unwanted local files, such as generated
-# files, developer configurations or IDE-specific files etc.
-#
-# Recommended: Go.AllowList.gitignore
 /backend/**/.DS_Store
 
 # Ignore everything
@@ -16,47 +10,38 @@ AGENTS.md
 !/backend/**/.golangci.yml
 # But not these files...
 
-#Config
 !/backend/config/*.yaml
 
 !/backend/**/*.go
 !/backend/**/go.sum
 !/backend/**/go.mod
 
-# Documentation
 !/backend/**/*.md
 !/backend/**/README.md
 !/backend/**/LICENSE
 !/backend/**/*.puml
 !/backend/docs/**/*
 
-# Makefile
 !/backend/**/Makefile
 
 # ...even if they are in subdirectories
 !/backend/**/*/
 
-# Testdata
 !/backend/**/*_snapshots.json
 
-# Github Actions
 !/backend/.github/workflows/*
 
-# Ignore AI assistant and tooling directories
 /backend/**/.claude/
 /backend/**/.factory/
 /backend/**/.cursor/
 /backend/**/.codex/
 /backend/**/.gemini/
 
-# Cache
 /backend/**/.cache/
 
-# Ignore IDE directories
 /backend/**/.idea/
 /backend/**/.vscode/
 
-# Deployment
 !/backend/deployments/**/*
 
 !/backend/web/**/*
@@ -64,11 +49,9 @@ AGENTS.md
 /backend/web/node_modules
 /backend/web/.next
 /backend/**/node_modules
-# Strategies
 !/backend/strategies/**/*
 
 !/backend/db/**/*
-# Allow sqlc query definitions to be committed
 !/backend/internal/infra/persistence/postgres/sql/**
 
 !/backend/**/sqlc.yaml
@@ -76,10 +59,7 @@ AGENTS.md
 
 !/backend/scripts/**/*
 
-# Merged from frontend/.gitignore
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 /frontend/**/.git
-# dependencies
 /frontend/node_modules
 /frontend/.pnp
 /frontend/**/.pnp.*
@@ -89,39 +69,30 @@ AGENTS.md
 !/frontend/.yarn/releases
 !/frontend/.yarn/versions
 
-# testing
 /frontend/coverage
 
-# next.js
 /frontend/.next/
 /frontend/out/
 
-# production
 /frontend/build
 
-# misc
 /frontend/**/.DS_Store
 /frontend/**/*.pem
 
-# debug
 /frontend/**/npm-debug.log*
 /frontend/**/yarn-debug.log*
 /frontend/**/yarn-error.log*
 /frontend/**/pnpm-debug.log*
 
-# env files
 /frontend/**/.env*.local
 /frontend/**/.env
 !/frontend/**/.env.example
 
-# vercel
 /frontend/**/.vercel
 
-# typescript
 /frontend/**/*.tsbuildinfo
 /frontend/**/next-env.d.ts
 
-# turbo
 /frontend/**/.turbo
 
 /frontend/**/.idea

@@ -1,4 +1,3 @@
-# CI-specific configuration to keep telemetry/local overrides separate from dev machines.
 environment: ci
 
 database:

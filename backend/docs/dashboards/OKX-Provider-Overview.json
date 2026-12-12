@@ -31,7 +31,7 @@
       },
       "id": 100,
       "options": {
-        "content": "# OKX Provider Overview\n\nExtension throughput and canonical event metrics filtered to the OKX adapter",
+        "content": "# OKX Provider Overview",
         "mode": "markdown"
       },
       "type": "text"
@@ -40,7 +40,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Canonical event throughput produced by OKX",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -94,7 +93,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Custom extension payload rate per symbol for OKX",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -148,7 +146,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Rolling average payload size derived from adapter_extension_payload_bytes_*",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -256,7 +253,6 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Distribution of publish latency for OKX-scoped events",
       "fieldConfig": {
         "defaults": {
           "color": {

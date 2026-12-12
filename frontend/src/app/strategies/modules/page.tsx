@@ -1234,7 +1234,7 @@ function StrategyModulesPageContent() {
               <AlertDescription className="space-y-2 text-xs sm:text-sm">
                 <p>
                   <span className="font-medium">Latest hash</span> is the revision operators reach when they
-                  reference only the strategy name. Promote tags to change what <code>name</code> resolves to.
+                  reference only the strategy name.
                 </p>
                 <p>
                   <span className="font-medium">Pinned hash</span> is the digest currently recorded for running
@@ -1297,7 +1297,7 @@ function StrategyModulesPageContent() {
                 Filters
               </CardTitle>
               <CardDescription className="text-sm">
-                Narrow the module catalogue by strategy name, exact hash, or active usage state.
+                Narrow the module catalogue by strategy name or exact hash.
               </CardDescription>
             </div>
             <div className="text-xs text-muted-foreground lg:text-sm">
@@ -1397,13 +1397,10 @@ function StrategyModulesPageContent() {
           <AlertDescription className="mt-1 space-y-2 text-xs sm:text-sm">
             <p>
               Sources live under{' '}
-              <span className="inline-flex items-center whitespace-nowrap font-mono">{strategyDirectory}</span>. The
-              registry is updated first, then files are written to this directory.
+              <span className="inline-flex items-center whitespace-nowrap font-mono">{strategyDirectory}</span>.
             </p>
             <p>
-              Removing a registry entry does not delete files. Run{' '}
-              <code className="mx-1 font-mono text-xs">{CLEANUP_COMMAND}</code> on the gateway to prune stray
-              directories.{' '}
+              <code className="mx-1 font-mono text-xs">{CLEANUP_COMMAND}</code>{' '}
               <Button
                 type="button"
                 variant="link"
@@ -1627,7 +1624,6 @@ function StrategyModulesPageContent() {
                     Populate <code>module.exports.metadata</code>—including{' '}
                     <code>name</code>, <code>tag</code>, <code>displayName</code>,{' '}
                     <code>description</code>, config, and events—directly inside the JavaScript file.
-                    The upload API now ignores external fields and relies entirely on the compiled metadata.
                   </p>
                 </div>
                 <div className="rounded-md border bg-muted/40 p-4 text-sm leading-relaxed text-muted-foreground">
@@ -1635,14 +1631,13 @@ function StrategyModulesPageContent() {
                   <p>
                     Reassign aliases or promote <code>latest</code> after saving via the{' '}
                     <span className="font-semibold">Manage tags</span> actions or the{' '}
-                    <code>/strategies/modules/&lt;name&gt;/tags/&lt;tag&gt;</code> endpoints. Uploading
-                    no longer performs tag changes.
+                    <code>/strategies/modules/&lt;name&gt;/tags/&lt;tag&gt;</code> endpoints. Uploading sets the latest revision.
                   </p>
                 </div>
                 <div className="rounded-md border bg-muted/40 p-4 text-sm leading-relaxed text-muted-foreground">
                   <p className="mb-1 font-medium text-foreground">Helpful tips</p>
                   <ul className="list-disc space-y-1 pl-5">
-                    <li>Insert the template for a valid metadata skeleton (now with <code>tag</code>).</li>
+                    <li>Insert the template for a valid metadata skeleton.</li>
                     <li>Load an existing .js/.mjs file to keep editing inline.</li>
                     <li>Press <kbd className="font-semibold">Mod</kbd> + <kbd className="font-semibold">Enter</kbd> to save without leaving the editor.</li>
                   </ul>
@@ -1808,8 +1803,7 @@ function StrategyModulesPageContent() {
               <code className="mx-1 font-mono text-xs">
                 {usageDialog?.selector ?? ''}
               </code>
-              and review first/last activity timestamps. Selectors must exist in the registry—unregistered names now
-              return errors.
+              and review first/last activity timestamps. Selectors must exist in the registry.
             </DialogDescription>
           </DialogHeader>
           {usageError ? (
@@ -2019,9 +2013,7 @@ function StrategyModulesPageContent() {
           <SheetHeader>
             <SheetTitle>Targeted refresh</SheetTitle>
             <SheetDescription>
-              Refresh specific selectors or exact hashes directly from the registry. Selectors that are not present in{' '}
-              <code className="mx-1 font-mono text-xs">registry.json</code>{' '}
-              now fail with HTTP 404 instead of falling back to loose files.
+              Refresh specific selectors or exact hashes directly from the registry.
             </SheetDescription>
           </SheetHeader>
           <ScrollArea
@@ -2046,7 +2038,7 @@ function StrategyModulesPageContent() {
 delay@sha256:def...`}
                 />
                 <p className="text-xs text-muted-foreground">
-                  One selector per line (or comma separated). Examples: <code>grid</code>, <code>grid:v2.1.0</code>, <code>grid@sha256:abc...</code> Selectors must already exist in the registry.
+                  One selector per line (or comma separated). Examples: <code>grid</code>, <code>grid:v2.1.0</code>, <code>grid@sha256:abc...</code>.
                 </p>
               </div>
               <div className="space-y-2">
@@ -2064,7 +2056,7 @@ delay@sha256:def...`}
 sha256:def...`}
                 />
                 <p className="text-xs text-muted-foreground">
-                  Provide raw digests to refresh everything pinned to those hashes. Hashes must be present in registry.json.
+                  Provide full hashes to refresh the instances pinned to them.
                 </p>
               </div>
             </div>
@@ -2237,9 +2229,6 @@ sha256:def...`}
                         <Copy className="h-3 w-3" />
                       </Button>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Instances referencing this module use this hash until they are refreshed with a new revision.
-                    </p>
                   </div>
                 </div>
               </div>
@@ -2601,7 +2590,7 @@ sha256:def...`}
         description={
           <span>
             Are you sure you want to delete{' '}
-            <span className="font-semibold">{deleteTarget?.name}</span>? This action removes the registry entry; files stay on disk until you run the cleanup script.
+            <span className="font-semibold">{deleteTarget?.name}</span>? This action removes the registry entry.
           </span>
         }
         confirmLabel="Delete"
@@ -2611,9 +2600,9 @@ sha256:def...`}
         body={
           <div className="space-y-3 text-xs text-muted-foreground">
             <div className="space-y-2 rounded-md border p-3">
-              <p>Deleting the registry entry disconnects the module immediately, but files remain on disk.</p>
+              <p>Deleting this module removes the source files for all its registered revisions.</p>
               <p className="flex flex-wrap items-center gap-3">
-                Run <code className="font-mono text-[11px]">{CLEANUP_COMMAND}</code> on the gateway host to prune stray directories.
+                <code className="font-mono text-[11px]">{CLEANUP_COMMAND}</code>
                 <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void copyCleanupCommand()}>
                   Copy command
                 </Button>
@@ -2657,8 +2646,8 @@ sha256:def...`}
           <div className="space-y-3 text-xs text-muted-foreground">
             <div className="rounded-md border p-3">
               <p>
-                Removing a revision detaches it from the registry only. Run{' '}
-                <code className="mx-1 font-mono text-[11px]">{CLEANUP_COMMAND}</code> afterwards if you also want to delete the file.
+                This deletes the source file and all tags pointing to this revision.{' '}
+                <code className="mx-1 font-mono text-[11px]">{CLEANUP_COMMAND}</code>
               </p>
               <Button size="sm" variant="outline" className="mt-2 h-7 px-2 text-xs" onClick={() => void copyCleanupCommand()}>
                 Copy cleanup command
@@ -2799,7 +2788,7 @@ sha256:def...`}
           tagDeleteTarget ? (
             <span>
               Remove tag <span className="font-semibold">{tagDeleteTarget.tag}</span> from{' '}
-              <span className="font-semibold">{tagDeleteTarget.module.name}</span>? The underlying hash remains available through other tags.
+              <span className="font-semibold">{tagDeleteTarget.module.name}</span>?
             </span>
           ) : undefined
         }

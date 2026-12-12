@@ -2,12 +2,8 @@ openapi: 3.1.0
 info:
   title: Meltica Control Plane API
   version: "2025-11-13"
-  description: >-
-    REST endpoints exposed by the Meltica gateway for managing JavaScript strategies,
-    runtime instances, providers, adapters, risk controls, and operational tools.
 servers:
   - url: http://localhost:8880
-    description: Default local control-plane endpoint
 tags:
   - name: Strategies
   - name: Strategy Modules
@@ -21,7 +17,6 @@ paths:
   /strategies:
     get:
       tags: [Strategies]
-      summary: List available strategies
       operationId: listStrategies
       responses:
         "200":
@@ -35,7 +30,6 @@ paths:
   /strategies/{name}:
     get:
       tags: [Strategies]
-      summary: Retrieve a single strategy by identifier
       operationId: getStrategy
       parameters:
         - in: path
@@ -58,17 +52,13 @@ paths:
   /strategies/modules:
     get:
       tags: [Strategy Modules]
-      summary: List JavaScript strategy modules available to the runtime
-      description: |
-        Exposes registry metadata only (no embedded runtime usage data). The deprecated
-        `runningOnly` query parameter now triggers HTTP 400 `invalid_query` when supplied.
+      description: Exposes registry metadata only (no embedded runtime usage data).
       operationId: listStrategyModules
       parameters:
         - in: query
           name: strategy
           schema:
             type: string
-          description: Filter by strategy identifier
         - in: query
           name: hash
           schema:
@@ -94,7 +84,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyModulesResponse"
         "400":
-          description: Invalid query parameter supplied (for example, `runningOnly`)
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
@@ -133,7 +122,6 @@ paths:
         description: Strategy name, name:tag, or name@hash identifying the module
     get:
       tags: [Strategy Modules]
-      summary: Fetch metadata for a specific module selector
       operationId: getStrategyModule
       responses:
         "200":
@@ -146,7 +134,6 @@ paths:
           $ref: "#/components/responses/Error"
     put:
       tags: [Strategy Modules]
-      summary: Update an existing module revision
       operationId: updateStrategyModule
       security:
         - BearerAuth: []
@@ -171,12 +158,7 @@ paths:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Strategy Modules]
-      summary: Remove a module revision
-      description: |
-        Deletes only registered selectors. Requests that reference a selector absent from
-        `registry.json` return HTTP 404. When a revision is still pinned by running instances, the
-        current handlers return a generic HTTP 400 strategy-module error, so clients should query
-        `/strategies/modules/{selector}/usage` first when they need runtime pin details.
+      description: Query `/strategies/modules/{selector}/usage` first for runtime pin details.
       operationId: deleteStrategyModule
       security:
         - BearerAuth: []
@@ -184,7 +166,6 @@ paths:
         "204":
           description: Module removed
         "404":
-          description: Selector not registered in manifest
           $ref: "#/components/responses/Error"
         "400":
           description: Strategy-module operation rejected (for example, revision still in use)
@@ -257,20 +238,15 @@ paths:
         required: true
         schema:
           type: string
-        description: Strategy name
       - in: path
         name: tag
         required: true
         schema:
           type: string
-        description: Tag alias to mutate
     put:
       tags: [Strategy Modules]
       summary: Reassign a tag alias to a different hash
-      description: |
-        Updates `registry.json` to point the tag at a new hash. Clients that need runtime pin
-        details should inspect `/strategies/modules/{selector}/usage` before mutating tags; the
-        current handlers return 404 for missing selectors and 400 for other strategy-module errors.
+      description: Inspect `/strategies/modules/{selector}/usage` before mutating tags for runtime pin details.
       operationId: assignStrategyModuleTag
       security:
         - BearerAuth: []
@@ -288,10 +264,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyTagMutationResponse"
         "404":
-          description: Tag target or selector not registered
           $ref: "#/components/responses/Error"
         "400":
-          description: Strategy-module operation rejected
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
@@ -302,10 +276,7 @@ paths:
     delete:
       tags: [Strategy Modules]
       summary: Remove a tag alias from the registry
-      description: |
-        Deletes the alias from `registry.json`. Clients that need runtime pin details should inspect
-        `/strategies/modules/{selector}/usage` before deleting tags; the current handlers return 404
-        for missing selectors and 400 for other strategy-module errors.
+      description: Inspect `/strategies/modules/{selector}/usage` before deleting tags for runtime pin details.
       operationId: deleteStrategyModuleTag
       security:
         - BearerAuth: []
@@ -323,10 +294,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyTagMutationResponse"
         "404":
-          description: Tag alias not registered
           $ref: "#/components/responses/Error"
         "400":
-          description: Strategy-module operation rejected
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
@@ -377,7 +346,6 @@ paths:
   /providers:
     get:
       tags: [Providers]
-      summary: List provider runtimes
       operationId: listProviders
       responses:
         "200":
@@ -390,7 +358,6 @@ paths:
           $ref: "#/components/responses/Error"
     post:
       tags: [Providers]
-      summary: Create a provider
       operationId: createProvider
       security:
         - BearerAuth: []
@@ -422,7 +389,6 @@ paths:
           type: string
     get:
       tags: [Providers]
-      summary: Fetch a provider
       operationId: getProvider
       responses:
         "200":
@@ -435,7 +401,6 @@ paths:
           $ref: "#/components/responses/Error"
     put:
       tags: [Providers]
-      summary: Update a provider
       operationId: updateProvider
       security:
         - BearerAuth: []
@@ -460,7 +425,6 @@ paths:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Providers]
-      summary: Remove a provider
       operationId: deleteProvider
       security:
         - BearerAuth: []
@@ -511,7 +475,6 @@ paths:
   /providers/{name}/stop:
     post:
       tags: [Providers]
-      summary: Stop a provider
       operationId: stopProvider
       security:
         - BearerAuth: []
@@ -542,12 +505,10 @@ paths:
           schema:
             type: integer
             minimum: 1
-          description: Maximum number of balances to return
         - in: query
           name: asset
           schema:
             type: string
-          description: Filter by asset ticker
       responses:
         "200":
           description: Provider balances
@@ -574,7 +535,6 @@ paths:
   /adapters/{identifier}:
     get:
       tags: [Adapters]
-      summary: Retrieve adapter metadata
       operationId: getAdapter
       parameters:
         - in: path
@@ -594,7 +554,6 @@ paths:
   /strategy/instances:
     get:
       tags: [Instances]
-      summary: List strategy instances
       operationId: listInstances
       responses:
         "200":
@@ -607,7 +566,6 @@ paths:
           $ref: "#/components/responses/Error"
     post:
       tags: [Instances]
-      summary: Create a strategy instance
       operationId: createInstance
       security:
         - BearerAuth: []
@@ -639,7 +597,6 @@ paths:
           type: string
     get:
       tags: [Instances]
-      summary: Fetch an instance snapshot
       operationId: getInstance
       responses:
         "200":
@@ -652,7 +609,6 @@ paths:
           $ref: "#/components/responses/Error"
     put:
       tags: [Instances]
-      summary: Update an instance
       operationId: updateInstance
       security:
         - BearerAuth: []
@@ -677,7 +633,6 @@ paths:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Instances]
-      summary: Delete an instance
       operationId: deleteInstance
       security:
         - BearerAuth: []
@@ -702,7 +657,6 @@ paths:
   /strategy/instances/{id}/start:
     post:
       tags: [Instances]
-      summary: Start an instance
       operationId: startInstance
       security:
         - BearerAuth: []
@@ -724,7 +678,6 @@ paths:
   /strategy/instances/{id}/stop:
     post:
       tags: [Instances]
-      summary: Stop an instance
       operationId: stopInstance
       security:
         - BearerAuth: []
@@ -1005,10 +958,8 @@ components:
           type: string
         selectedRevisionHash:
           type: string
-          description: Hash of the revision currently selected for the module
         selectedRevisionTag:
           type: string
-          description: Tag associated with the currently selected revision
         tags:
           type: array
           items:

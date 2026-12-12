@@ -392,7 +392,7 @@ export default function ContextBackupPage() {
           <CardHeader>
             <CardTitle>Restore context backup</CardTitle>
             <CardDescription>
-              Paste or select a sanitized payload to recreate runtime resources. Invalid payloads are rejected before sending.
+              Paste or select a sanitized payload to recreate runtime resources.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-1 flex-col gap-6">
@@ -465,7 +465,6 @@ export default function ContextBackupPage() {
                 <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
                   <li>Confirm secrets are blanked; sensitive fragments are stripped automatically.</li>
                   <li>Validate payload before restore to surface schema mismatches early.</li>
-                  <li>After restore, start providers/lambdas manually from the dashboard.</li>
                 </ul>
               </div>
             </div>

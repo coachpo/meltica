@@ -11,7 +11,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List available strategies */
         get: operations["listStrategies"];
         put?: never;
         post?: never;
@@ -28,7 +27,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Retrieve a single strategy by identifier */
         get: operations["getStrategy"];
         put?: never;
         post?: never;
@@ -45,11 +43,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * List JavaScript strategy modules available to the runtime
-         * @description Exposes registry metadata only (no embedded runtime usage data). The deprecated
-         *     `runningOnly` query parameter now triggers HTTP 400 `invalid_query` when supplied.
-         */
+        /** @description Exposes registry metadata only (no embedded runtime usage data). */
         get: operations["listStrategyModules"];
         put?: never;
         /** Upload or register a new strategy module revision */
@@ -70,18 +64,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** Fetch metadata for a specific module selector */
         get: operations["getStrategyModule"];
-        /** Update an existing module revision */
         put: operations["updateStrategyModule"];
         post?: never;
-        /**
-         * Remove a module revision
-         * @description Deletes only registered selectors. Requests that reference a selector absent from
-         *     `registry.json` return HTTP 404. When a revision is still pinned by running instances, the
-         *     current handlers return a generic HTTP 400 strategy-module error, so clients should query
-         *     `/strategies/modules/{selector}/usage` first when they need runtime pin details.
-         */
+        /** @description Query `/strategies/modules/{selector}/usage` first for runtime pin details. */
         delete: operations["deleteStrategyModule"];
         options?: never;
         head?: never;
@@ -127,9 +113,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                /** @description Strategy name */
                 name: string;
-                /** @description Tag alias to mutate */
                 tag: string;
             };
             cookie?: never;
@@ -137,17 +121,13 @@ export interface paths {
         get?: never;
         /**
          * Reassign a tag alias to a different hash
-         * @description Updates `registry.json` to point the tag at a new hash. Clients that need runtime pin
-         *     details should inspect `/strategies/modules/{selector}/usage` before mutating tags; the
-         *     current handlers return 404 for missing selectors and 400 for other strategy-module errors.
+         * @description Inspect `/strategies/modules/{selector}/usage` before mutating tags for runtime pin details.
          */
         put: operations["assignStrategyModuleTag"];
         post?: never;
         /**
          * Remove a tag alias from the registry
-         * @description Deletes the alias from `registry.json`. Clients that need runtime pin details should inspect
-         *     `/strategies/modules/{selector}/usage` before deleting tags; the current handlers return 404
-         *     for missing selectors and 400 for other strategy-module errors.
+         * @description Inspect `/strategies/modules/{selector}/usage` before deleting tags for runtime pin details.
          */
         delete: operations["deleteStrategyModuleTag"];
         options?: never;
@@ -196,10 +176,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List provider runtimes */
         get: operations["listProviders"];
         put?: never;
-        /** Create a provider */
         post: operations["createProvider"];
         delete?: never;
         options?: never;
@@ -216,12 +194,9 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** Fetch a provider */
         get: operations["getProvider"];
-        /** Update a provider */
         put: operations["updateProvider"];
         post?: never;
-        /** Remove a provider */
         delete: operations["deleteProvider"];
         options?: never;
         head?: never;
@@ -254,7 +229,6 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Stop a provider */
         post: operations["stopProvider"];
         delete?: never;
         options?: never;
@@ -303,7 +277,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Retrieve adapter metadata */
         get: operations["getAdapter"];
         put?: never;
         post?: never;
@@ -320,10 +293,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List strategy instances */
         get: operations["listInstances"];
         put?: never;
-        /** Create a strategy instance */
         post: operations["createInstance"];
         delete?: never;
         options?: never;
@@ -340,12 +311,9 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** Fetch an instance snapshot */
         get: operations["getInstance"];
-        /** Update an instance */
         put: operations["updateInstance"];
         post?: never;
-        /** Delete an instance */
         delete: operations["deleteInstance"];
         options?: never;
         head?: never;
@@ -361,7 +329,6 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start an instance */
         post: operations["startInstance"];
         delete?: never;
         options?: never;
@@ -378,7 +345,6 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Stop an instance */
         post: operations["stopInstance"];
         delete?: never;
         options?: never;
@@ -490,9 +456,7 @@ export interface components {
             name: string;
             file: string;
             path: string;
-            /** @description Hash of the revision currently selected for the module */
             selectedRevisionHash: string;
-            /** @description Tag associated with the currently selected revision */
             selectedRevisionTag?: string;
             tags: string[];
             tagAliases?: {
@@ -891,7 +855,6 @@ export interface operations {
     listStrategyModules: {
         parameters: {
             query?: {
-                /** @description Filter by strategy identifier */
                 strategy?: string;
                 /** @description Filter by revision hash */
                 hash?: string;
@@ -915,7 +878,6 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModulesResponse"];
                 };
             };
-            /** @description Invalid query parameter supplied (for example, `runningOnly`) */
             400: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
@@ -1024,7 +986,6 @@ export interface operations {
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description Selector not registered in manifest */
             404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
@@ -1085,9 +1046,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Strategy name */
                 name: string;
-                /** @description Tag alias to mutate */
                 tag: string;
             };
             cookie?: never;
@@ -1107,11 +1066,9 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyTagMutationResponse"];
                 };
             };
-            /** @description Strategy-module operation rejected */
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description Tag target or selector not registered */
             404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
@@ -1124,9 +1081,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Strategy name */
                 name: string;
-                /** @description Tag alias to mutate */
                 tag: string;
             };
             cookie?: never;
@@ -1142,11 +1097,9 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyTagMutationResponse"];
                 };
             };
-            /** @description Strategy-module operation rejected */
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description Tag alias not registered */
             404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
@@ -1380,9 +1333,7 @@ export interface operations {
     listProviderBalances: {
         parameters: {
             query?: {
-                /** @description Maximum number of balances to return */
                 limit?: number;
-                /** @description Filter by asset ticker */
                 asset?: string;
             };
             header?: never;
