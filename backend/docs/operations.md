@@ -4,7 +4,7 @@
 
 Use a configuration derived from the [example](../config/app.example.yaml). The binary prefers `-config` over `MELTICA_CONFIG_PATH`; `make run` supplies the flag itself. Gateway database access and startup migrations use the selected configuration, not the migration runner’s environment. Check the target before enabling automatic migration.
 
-Startup restores persisted providers and routes before applying configured providers. Previously running strategy snapshots can attempt to start again. Check startup failures, running providers, instance pins and effective risk limits after a restart. A [context restore](../../docs/operations.md#context-recovery) has different restart semantics.
+At [startup](../cmd/gateway/main.go), providers restored only from snapshots do not start automatically. A configured provider replaces a snapshot of the same name and starts. Check the log for restore errors even if the API is listening. Previously running strategy snapshots can attempt to start again. [Runtime limit updates](../internal/app/lambda/runtime/risk_config.go) do not rewrite the [startup configuration](../internal/app/lambda/runtime/manager.go). After a restart, check startup failures, running providers, instance pins and effective risk limits. A [context restore](../../docs/operations.md#context-recovery) has different restart semantics.
 
 ## PostgreSQL
 
@@ -20,9 +20,9 @@ For large table rewrites, schedule `VACUUM (ANALYZE)` off peak and check dead tu
 
 For the development stack, inspect the [Compose service definitions](../deployments/telemetry/docker-compose.yml), [collector pipeline](../deployments/telemetry/otel-collector-config.yaml) and [Prometheus scrape target](../deployments/telemetry/prometheus.yml) together. The gateway sends OTLP/HTTP to the receiver; Prometheus pulls the exporter. Exposing a host port is not a health check.
 
-In Grafana, import the [dashboard JSON files](dashboards) and select the provisioned [Prometheus data source](../deployments/telemetry/grafana-datasources.yml). When a panel is empty, check metric export is enabled, inspect an emitted series at the collector, verify the scrape target is up, then compare the panel query and label filters with that series. Gateway initialization alone does not prove delivery.
+In Grafana, import the [dashboard JSON files](dashboards) and select the provisioned [Prometheus data source](../deployments/telemetry/grafana-datasources.yml). The [example configuration](../config/app.example.yaml) disables metrics, and `OTEL_ENABLED=false` disables telemetry altogether. When a panel is empty, check both switches, inspect an emitted series at the collector, verify the scrape target is up, then compare the panel query and label filters with that series. Gateway initialization alone does not prove delivery.
 
-Before production use, enable TLS at both ends of OTLP and verify the gateway rejects untrusted certificates. Restrict network access, authenticate Prometheus access and use mutual TLS for the collector–Prometheus link. Verify that a scrape without the client certificate fails and an authorized scrape succeeds. The development stack is not evidence these gates have passed.
+The [exporter](../internal/infra/telemetry/telemetry.go) strips the endpoint scheme. Changing `http://` to `https://` alone leaves an insecure transport insecure. Before production use, disable `otlpInsecure`, enable TLS at both ends of OTLP and verify the gateway rejects untrusted certificates. Restrict network access, authenticate Prometheus access and use mutual TLS for the collector–Prometheus link. Verify that a scrape without the client certificate fails and an authorized scrape succeeds. The development stack is not evidence these gates have passed.
 
 ## Event gaps
 

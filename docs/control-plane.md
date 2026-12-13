@@ -7,7 +7,9 @@ Use the [wire contract](../frontend/frontend-api.yaml) and [shared terms](glossa
 
 ## Providers and instances
 
-A provider start is asynchronous. Wait for a running provider before starting a dependent instance. An instance’s strategy identifier, providers and symbol assignments are immutable; updates can restart a running instance. A provider with dependent instances cannot be removed.
+The [provider API](../backend/internal/infra/server/http/provider_handlers.go) requests startup by default on create and update. Pass `enabled: false` to save without starting. Creation and explicit start schedule startup asynchronously; confirm the provider is running before starting dependent instances. An update replaces the settings, including secrets, before a synchronous restart. Re-enter masked values and check the saved configuration after a failed restart: failure does not undo the edit.
+
+New instances start out stopped. An instance’s strategy identifier, providers and symbol assignments are immutable; updates can restart a running instance. A provider with dependent instances cannot be removed.
 
 ## Revision management
 

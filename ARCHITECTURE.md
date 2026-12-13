@@ -8,7 +8,7 @@
 
 ## Data flow
 
-Adapters deliver normalized events to subscribed instances. Order requests pass through the gateway’s risk checks and the selected provider. Execution reports feed the runtime and persisted history; the browser reads those records, not an exchange account.
+Adapters deliver normalized events to subscribed instances. Order requests pass through the gateway’s risk checks and the selected provider. Execution reports feed the runtime and persisted history; the browser reads those records, not an exchange account. [Provider balances](backend/internal/infra/server/http/provider_handlers.go) are stored snapshots, so an empty result does not establish a zero exchange balance.
 
 Use the [OpenAPI document](frontend/frontend-api.yaml) for wire types and the [control-plane contract](docs/control-plane.md) for lifecycle and error semantics. [Terminology](docs/glossary.md) distinguishes revisions, aliases and instances. The [upload decision](docs/adr/0001-source-owned-metadata.md) explains why identity comes from source.
 

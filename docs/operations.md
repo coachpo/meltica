@@ -9,14 +9,14 @@ Start the [gateway](../backend/README.md), verify the catalog and provider state
 ## Strategy activation and retirement
 
 1. Follow the [control-plane contract](control-plane.md#revision-management) for uploads, or publish a complete [registry revision](../strategy/CONTRIBUTING.md). Check the configured directory, file digest and manifest together when a module is missing.
-2. Export the registry and compare tag targets before promotion. Inspect usage, including stopped pins. When rolling a specific selector, target it explicitly and verify the resulting hash, instance state and active count. For a rollback, move the alias back to a retained revision and recheck the same evidence; a hash-pinned instance does not follow a moved alias.
+2. Export the registry and compare tag targets before promotion. Inspect usage, including stopped pins. When rolling a specific selector, target it explicitly and verify the resulting hash, instance state and active count. For a rollback, move the alias back to a retained revision and recheck the same evidence; a hash-pinned instance does not follow a moved alias. A saved selector can use the resolved revision’s own tag rather than the alias you supplied.
 3. Before retirement, save the usage export for audit. Stop and detach consumers, including dormant references, and move aliases off the revision. Delete by exact revision only after all references are gone: a bare name targets the entire strategy. Deletion can remove source files. Keep the revision needed for rollback.
 
 ## Context recovery
 
 The context export covers runtime providers and instances plus risk configuration. It excludes baseline resources, strips recognized provider secrets and does not back up source files or transaction history. Treat the export as sensitive: redaction is not proof that arbitrary configuration contains no secrets.
 
-Check registered strategies, provider references, scope and risk limits before restoring. Restore reconciles runtime resources to the payload, not an additive import. If application fails after preflight, inspect the resulting state before retrying. Confirm the configuration and required credentials, start providers, then start instances. Verify pins and limits before resuming activity.
+Check registered strategies, provider references, scope and risk limits before restoring. Restore reconciles runtime resources to the payload, not an additive import. If application fails after preflight, inspect the resulting state before retrying. Confirm the configuration and required credentials, start providers, then start instances. [Snapshot recovery](../backend/internal/app/lambda/runtime/strategy_persistence.go) resolves the saved identifier again. Compare the effective hash with the intended revision and verify risk limits before resuming activity.
 
 ## Production gates
 

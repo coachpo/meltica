@@ -1,1 +1,1 @@
-Use the [HTTP client](http.ts) and Zod schemas even in this lint-exempt directory, preserving [validation diagnostics](../../../ARCHITECTURE.md#data-boundary).
+Use the [HTTP client](http.ts) and Zod schemas to preserve [validation diagnostics](../../../ARCHITECTURE.md#data-boundary). Only the [direct `fetch` restriction](../../../eslint.config.mjs) is lifted here.

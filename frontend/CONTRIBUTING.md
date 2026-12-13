@@ -12,6 +12,10 @@ Keep [query keys](src/lib/hooks/query-keys.ts) stable for equivalent filters. Mu
 
 Reuse [shared primitives](src/components/ui), semantic tokens and variants. Compose behavior at the call site rather than adding compatibility props. Preserve keyboard access, overlay titles and the scroll behavior used by virtualized pickers and tables.
 
+## Pull requests
+
+Branch from `main`. For UI changes, include screenshots and state whether API types or MSW handlers changed.
+
 ## Verification
 
 Run `pnpm lint && pnpm test` for frontend code changes and before opening a PR. Vitest excludes `tests/`: put unit and hook tests next to their code or in `__tests__/`. Its [MSW setup](vitest.setup.ts) does not isolate Playwright. For end-to-end scenarios, keep `TC_###_description.test.ts` filenames and repeat the ID and operator behavior in the test title. For affected browser flows, follow [UI acceptance](docs/ui-e2e.md) before opening the PR.

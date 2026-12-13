@@ -11,7 +11,7 @@ cd backend
 make run CONFIG_FILE="$MELTICA_CONFIG_PATH"
 ```
 
-Confirm the control API is listening at the configured address. A registry can be empty: if the file is required, a missing manifest stops startup; otherwise missing files can be initialized with an empty registry. See [operations](docs/operations.md) for recovery.
+Confirm the control API is listening at the configured address. A registry can be empty: if the file is required, a missing manifest stops startup; otherwise a missing manifest can be initialized as an empty registry. A missing script referenced by a manifest is an error. When running from `backend/`, the [example](config/app.example.yaml) looks in `backend/strategies/`. For a populated registry, copy the [registry manifest and corresponding script directories](../strategy/README.md) together. See [operations](docs/operations.md) for recovery.
 
 ## Scope and gaps
 
