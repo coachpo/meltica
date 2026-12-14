@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
+import { barrier } from '../scripts/testing/barrier';
 import { test, expect, BASE_URL } from './test-helpers';
 
 test.use({ viewport: { width: 1440, height: 940 }, locale: 'en-US' });
@@ -195,4 +196,114 @@ test('TC_027 - edit limits while halted and restore a sanitized snapshot in Chin
   await lift.getByRole('button', { name: '恢复下单' }).click();
   await expect(lift).toBeHidden();
   expect((await risk()).state.halted).toBe(false);
+});
+
+test('TC_027 - retrying the refresh scope reads the actual instances before approval', async ({
+  page,
+}) => {
+  await page.goto(BASE_URL + '/library');
+  await page.getByRole('button', { name: '简体中文' }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const setup = page.getByRole('dialog', { name: '刷新运行时', exact: true });
+  const targets = setup.getByRole('textbox', { name: '策略选择器' });
+  const approval = page.getByRole('dialog', { name: '确认刷新运行时' });
+  const first = barrier();
+  let reads = 0;
+  let writes = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST') writes++;
+  });
+  await page.route('**/strategy/instances', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    reads++;
+    if (reads > 1) return route.fallback();
+    await first.ready;
+    await route.fulfill({
+      status: 503,
+      headers: { 'Access-Control-Allow-Origin': new URL(BASE_URL).origin },
+      json: { error: 'fixture unavailable' },
+    });
+  });
+  try {
+    await page.getByRole('button', { name: '刷新运行时', exact: true }).click();
+    await targets.fill('observer');
+    const review = setup.getByRole('button', { name: '核对刷新范围' });
+    await review.hover();
+    expect(reads).toBe(0);
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(setup.getByRole('button', { name: '正在读取实例…' })).toBeDisabled();
+    await expect.poll(() => reads).toBe(1);
+    await expect(approval).toHaveCount(0);
+  } finally {
+    first.release();
+  }
+  const alert = setup.getByRole('alert');
+  const retry = setup.getByRole('button', { name: '重试', exact: true });
+  await expect(alert).toContainText('无法核对刷新范围');
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expect(retry).toBeInViewport({ ratio: 1 });
+  await expect(targets).toHaveValue('observer');
+  await expect(approval).toHaveCount(0);
+  await retry.click();
+  await expect(approval).toContainText('prior-orders');
+  expect(reads).toBe(2);
+  expect(writes).toBe(0);
+});
+
+test('TC_027 - a verified refresh receipt does not wait for an unused instance poll', async ({
+  page,
+  gateway,
+}) => {
+  // Keep the overview's cached list fresh until the mutation invalidates it.
+  await page.clock.setFixedTime(new Date());
+  await enter(page, gateway.token);
+  await expect(page.getByRole('link', { name: /prior-orders/ })).toBeVisible();
+  await page.getByRole('link', { name: '策略库', exact: true }).click();
+  const refresh = page.getByRole('button', { name: '刷新运行时', exact: true });
+  await expect(refresh).toBeEnabled();
+  const setup = page.getByRole('dialog', { name: '刷新运行时', exact: true });
+  const approval = page.getByRole('dialog', { name: '确认刷新运行时' });
+  const result = page.getByRole('dialog', { name: '刷新结果' });
+  const held = barrier();
+  let reads = 0;
+  let writes = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && new URL(req.url()).pathname === '/strategies/refresh') writes++;
+  });
+  await page.route('**/strategy/instances', async (route) => {
+    if (route.request().method() === 'GET') {
+      reads++;
+      if (writes) await held.ready;
+    }
+    await route.fallback();
+  });
+  try {
+    await refresh.click();
+    await setup.getByRole('textbox', { name: '策略选择器' }).fill('observer');
+    await setup.getByRole('button', { name: '核对刷新范围' }).click();
+    await expect(approval).toContainText('prior-orders');
+    const receipt = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/strategies/refresh' && r.request().method() === 'POST',
+    );
+    await approval.getByRole('button', { name: '刷新运行时' }).click();
+    expect((await receipt).status()).toBe(200);
+    await expect(result).toContainText('prior-orders');
+    await expect(result.getByText('运行时已刷新', { exact: true })).toBeVisible();
+    await result.getByRole('button', { name: '完成' }).click();
+    expect(reads).toBe(2);
+    expect(writes).toBe(1);
+  } finally {
+    held.release();
+  }
+  // A five-second poll cannot satisfy the immediate read on re-entry.
+  const [next] = await Promise.all([
+    page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/strategy/instances' && r.request().method() === 'GET',
+      { timeout: 4000 },
+    ),
+    page.getByRole('link', { name: '策略实例', exact: true }).click(),
+  ]);
+  expect(next.status()).toBe(200);
+  await expect(page.getByRole('link', { name: 'prior-orders', exact: true })).toBeVisible();
 });

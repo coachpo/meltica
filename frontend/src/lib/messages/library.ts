@@ -224,7 +224,7 @@ export const library = {
   'Pin unchanged': '固定版本未变化',
   'Missing selector, stopped': '选择器缺失，已停止',
   'No matching instance': '没有匹配的实例',
-  'Refresh the instance list before continuing.': '请先刷新实例列表。',
+  'Cannot verify the refresh scope': '无法核对刷新范围',
   'Instance scope changed. Review the targets again.': '实例范围已变化，请重新核对目标。',
   'Use a complete SHA-256 digest for each hash.': '请为每项填写完整的 SHA-256 哈希。',
   'Use a strategy name, name:tag or name@hash.': '请输入策略名称、name:tag 或 name@hash。',

@@ -4,10 +4,9 @@ import { beginReview } from '@/lib/api/control';
 import { useReviewScope } from '@/lib/hooks/use-review-scope';
 import { useLocale } from '@/components/providers/locale-provider';
 
-import { useId, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { fetchInstances } from '@/lib/api/instances';
 import { fetchStrategyModules, exportStrategyRegistry } from '@/lib/api/strategies';
-import { useInstancesQuery } from '@/lib/hooks/use-instances';
 import { useRefreshStrategiesMutation } from '@/lib/hooks/use-strategies';
 import { StrategyValidationError } from '@/lib/api/errors';
 import type { StrategyRegistryExport, InstanceSummary, StrategyRefreshResponse } from '@/lib/types';
@@ -15,7 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Modal } from '@/components/modal';
 import { ConfirmDialog } from '@/components/confirm-dialog';
-import { Digest, Empty, Failure, Notice, QueryNotice } from '@/components/feedback';
+import { Digest, Empty, Failure, Notice } from '@/components/feedback';
 import { Records } from '@/components/records';
 import { resultLabels, refreshFailure } from './refresh-outcome';
 import { CatalogDelta } from './catalog-delta';
@@ -215,21 +214,28 @@ export function RefreshRuntime({
   const [whole, setWhole] = useState(false);
   const [selectors, changeSelectors] = useState(preset);
   const [hashes, changeHashes] = useState('');
-  const [message, setMessage] = useState('');
+  const [issue, setIssue] = useState<string | { error: unknown }>();
   const [review, setReview] = useState<RefreshReview>();
   const [loading, setLoading] = useState(false);
   const preparation = useReviewScope();
   const mutation = useRefreshStrategiesMutation();
   const close = () => dismiss(mutation.isSuccess);
-  const list = useInstancesQuery(!mutation.isSuccess);
   const busy = mutation.isPending || loading;
+  const action = typeof issue === 'object' ? t('Retry request') : t('Review refresh');
+  const feedback = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (issue) feedback.current?.scrollIntoView({ block: 'nearest' });
+  }, [issue]);
+
+  // Only the two explicit reads below establish and verify the scope. A
+  // live subscription would also hold up the receipt on post-write refetch.
   async function prepare() {
-    setMessage('');
+    setIssue(undefined);
     let target: RefreshScope | undefined;
     try {
       if (!whole) target = refreshTargets(selectors, hashes, preset);
     } catch (error) {
-      setMessage((error as Error).message);
+      setIssue((error as Error).message);
       return;
     }
     setLoading(true);
@@ -250,8 +256,8 @@ export function RefreshRuntime({
         changes: previewStaged(reg, loaded.modules),
         items: affected(current, target),
       });
-    } catch {
-      setMessage('Refresh the instance list before continuing.');
+    } catch (error) {
+      setIssue({ error });
     } finally {
       setLoading(false);
     }
@@ -272,7 +278,7 @@ export function RefreshRuntime({
                 {t('Cancel')}
               </Button>
               <Button onClick={prepare} disabled={busy}>
-                {loading ? t('Reading instances…') : t('Review refresh')}
+                {loading ? t('Reading instances…') : action}
               </Button>
             </>
           )
@@ -298,7 +304,7 @@ export function RefreshRuntime({
                     checked={!whole}
                     onChange={() => {
                       setWhole(false);
-                      setMessage('');
+                      setIssue(undefined);
                     }}
                   />
                   {t('Selected targets')}
@@ -311,7 +317,7 @@ export function RefreshRuntime({
                     checked={whole}
                     onChange={() => {
                       setWhole(true);
-                      setMessage('');
+                      setIssue(undefined);
                     }}
                   />
                   {t('All instances')}
@@ -336,7 +342,7 @@ export function RefreshRuntime({
                         aria-describedby={first + '-help'}
                         onChange={(event) => {
                           changeSelectors(event.target.value);
-                          setMessage('');
+                          setIssue(undefined);
                         }}
                       />
                       <p id={first + '-help'} className="hint">
@@ -355,7 +361,7 @@ export function RefreshRuntime({
                         aria-describedby={second + '-help'}
                         onChange={(event) => {
                           changeHashes(event.target.value);
-                          setMessage('');
+                          setIssue(undefined);
                         }}
                       />
                       <p id={second + '-help'} className="hint">
@@ -371,7 +377,7 @@ export function RefreshRuntime({
                       onClick={() => {
                         changeSelectors('');
                         changeHashes('');
-                        setMessage('');
+                        setIssue(undefined);
                       }}
                     >
                       {t('Clear targets')}
@@ -380,12 +386,17 @@ export function RefreshRuntime({
                 </>
               )}
             </fieldset>
-            {message && (
-              <p role="alert" className="danger">
-                {label(message)}
-              </p>
+            {issue && (
+              <div ref={feedback}>
+                {typeof issue === 'string' ? (
+                  <p role="alert" className="danger">
+                    {label(issue)}
+                  </p>
+                ) : (
+                  <Failure error={issue.error} title={t('Cannot verify the refresh scope')} />
+                )}
+              </div>
             )}
-            <QueryNotice query={list} label={t('Instances')} />
             {mutation.error instanceof StrategyValidationError ? (
               <Diagnostics items={mutation.error.diagnostics} />
             ) : (
