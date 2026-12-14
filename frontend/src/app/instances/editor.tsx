@@ -31,7 +31,14 @@ import type {
 import { shortHash, resourceLabel } from '@/lib/display';
 import { CodeEditor } from '@/components/code';
 import { Field, CheckField, SelectField, FormError, focusInvalid } from '@/components/fields';
-import { CopyButton, Digest, Failure, Notice, QueryNotice } from '@/components/feedback';
+import {
+  CopyButton,
+  Digest,
+  Failure,
+  Notice,
+  QueryNotice,
+  QueryProblem,
+} from '@/components/feedback';
 import { SourceOrigin } from '@/components/source-origin';
 import { SettingsFields } from '@/components/settings-fields';
 import { ProviderVersions, ConnectionState, TradingMode, Status } from '@/components/states';
@@ -558,6 +565,12 @@ export function InstanceEditor({ base, preset, saved: previous, close, done }: E
         dirty={edited}
         footer={(cancel) => (
           <>
+            {/* Keep the mode tabs and draft in place as the provider snapshot arrives. */}
+            {providers.isPending && (
+              <span role="status" className="modal-status hint me-auto">
+                {t('Loading {name}…', { name: t('providers') })}
+              </span>
+            )}
             <Button variant="outline" onClick={cancel} disabled={busy}>
               {t('Cancel')}
             </Button>
@@ -584,7 +597,7 @@ export function InstanceEditor({ base, preset, saved: previous, close, done }: E
           {saved && <p className="hint">{t('Draft restored in this tab')}</p>}
           {unconfirmed && <Failure error={outcome} />}
           <Failure error={error} title={t('Check the specification')} />
-          <QueryNotice query={providers} label={t('Providers')} />
+          <QueryProblem query={providers} label={t('Providers')} />
           <fieldset disabled={busy} className="min-w-0">
             <Tabs value={mode} onValueChange={switchMode}>
               <TabsList aria-label={t('Specification mode')}>
@@ -705,7 +718,7 @@ export function InstanceEditor({ base, preset, saved: previous, close, done }: E
                     </label>
                   </div>
                 </fieldset>
-                <fieldset className="fields">
+                <fieldset className="fields" aria-busy={providers.isPending}>
                   <legend>{t('Providers and symbols')}</legend>
                   {submitted && fields.scope && (
                     <p className="field-error">{label(fields.scope)}</p>

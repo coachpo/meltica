@@ -100,6 +100,9 @@
     .modal-body {
       flex: 1 1 auto;
     }
+    .modal-actions > .modal-status {
+      flex: 0 0 100%;
+    }
     .modal-actions > .btn {
       flex: 1 1 auto;
     }

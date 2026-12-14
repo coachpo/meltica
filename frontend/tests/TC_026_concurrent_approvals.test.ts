@@ -158,34 +158,54 @@ async function changeBooks(request: APIRequestContext, gateway: { url: string; t
   return replaced.revision as string;
 }
 
-test('TC_026 - editing a running instance does not follow a replaced provider', async ({
-  page,
-  gateway,
-  request,
-}) => {
-  const other = otherOperator(request, gateway);
-  await other.start();
-  const original = await other.read();
-  await page.goto(BASE_URL + '/instances');
-  await grant(page, gateway.token);
-  await page.getByRole('link', { name: 'prior-orders', exact: true }).click();
-  await page.getByRole('button', { name: 'Edit settings' }).click();
-  const form = page.getByRole('dialog', { name: 'Edit instance' });
-  await form.getByRole('tab', { name: 'Guided form' }).click();
-  await form.getByRole('textbox', { name: 'Log prefix' }).fill('must be reviewed again');
-  await expect(form.getByRole('checkbox', { name: /fixture-books/ })).toBeChecked();
-  await changeBooks(request, gateway);
-  await other.start();
-  expect((await other.read()).originId).toBe(original.originId);
-  await form.getByRole('button', { name: 'Review instance' }).click();
-  await expect(
-    form.getByText(
-      'A connection changed during editing. Reopen this editor and review the current provider settings.',
-    ),
-  ).toBeVisible({ timeout: 4000 });
-  await expect(page.getByRole('dialog', { name: 'Review instance' })).toHaveCount(0);
-  expect((await other.read()).strategy.config).toEqual(original.strategy.config);
-});
+for (const polled of [false, true]) {
+  const title = polled
+    ? 'a background provider warning cannot stand in for the instance review result'
+    : 'editing a running instance does not follow a replaced provider';
+  test(`TC_026 - ${title}`, async ({ page, gateway, request }) => {
+    const other = otherOperator(request, gateway);
+    await other.start();
+    const original = await other.read();
+    if (polled) await page.clock.install();
+    await page.goto(BASE_URL + '/instances');
+    await grant(page, gateway.token);
+    await page.getByRole('link', { name: 'prior-orders', exact: true }).click();
+    await page.getByRole('button', { name: 'Edit settings' }).click();
+    const form = page.getByRole('dialog', { name: 'Edit instance' });
+    const review = form.getByRole('button', { name: 'Review instance' });
+    const guided = form.getByRole('tab', { name: 'Guided form' });
+    const prefix = form.getByRole('textbox', { name: 'Log prefix' });
+    await expect(review).toBeEnabled();
+    await guided.click();
+    await expect(guided).toHaveAttribute('aria-selected', 'true');
+    await prefix.fill('must be reviewed again');
+    await expect(form.getByRole('checkbox', { name: /fixture-books/ })).toBeChecked();
+    await expect(form.getByRole('checkbox', { name: 'BTC-USDT', exact: true })).toBeChecked();
+
+    await changeBooks(request, gateway);
+    await other.start();
+    expect((await other.read()).originId).toBe(original.originId);
+    const message =
+      'A connection changed during editing. Reopen this editor and review the current provider settings.';
+    if (polled) {
+      await page.clock.fastForward(11_000);
+      await expect(form.getByText(message, { exact: true })).toBeVisible();
+    }
+    const rejection = form.getByRole('alert').getByText(message, { exact: true });
+    await expect(rejection).toHaveCount(0);
+    let writes = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'PUT') writes++;
+    });
+    await review.click();
+    await expect(rejection).toBeVisible({ timeout: 4000 });
+    await expect(review).toBeEnabled();
+    await expect(page.getByRole('dialog', { name: 'Review instance' })).toHaveCount(0);
+    await expect(prefix).toHaveValue('must be reviewed again');
+    expect((await other.read()).strategy.config).toEqual(original.strategy.config);
+    expect(writes).toBe(0);
+  });
+}
 
 test('TC_026 - before resuming, review the latest connection even when the previous snapshot is cached', async ({
   page,

@@ -57,3 +57,43 @@ test('TC_001 - a mixed-case JSON module keeps the configured values in guided mo
     config: { dry_run: true, lookback_period: 37 },
   });
 });
+
+for (const width of [1280, 390]) {
+  test(`TC_001 - the guided tab and actions stay put as providers load at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 720 });
+    await page.goto(BASE_URL + '/instances?instance=prior-orders');
+    const edit = page.getByRole('button', { name: 'Edit settings' });
+    await expect(edit).toBeEnabled();
+    const providers = Promise.withResolvers<void>();
+    await page.route('**/providers', async (route) => {
+      await providers.promise;
+      await route.fallback();
+    });
+    const form = page.getByRole('dialog', { name: 'Edit instance' });
+    const guided = form.getByRole('tab', { name: 'Guided form' });
+    const cancel = form.getByRole('button', { name: 'Cancel' });
+    const review = form.getByRole('button', { name: 'Review instance' });
+    const loading = form.getByText('Loading providers…', { exact: true });
+    const targets = () => Promise.all([cancel.boundingBox(), review.boundingBox()]);
+    let waiting;
+    try {
+      await edit.click();
+      await expect(loading).toBeVisible();
+      await expect(review).toBeDisabled();
+      await guided.hover();
+      waiting = await targets();
+    } finally {
+      providers.resolve();
+    }
+    await expect(review).toBeEnabled();
+    await expect(loading).toHaveCount(0);
+    expect(await targets()).toEqual(waiting);
+    // A locator click would move the pointer to the tab's new position.
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(guided).toHaveAttribute('aria-selected', 'true');
+    await expect(form.getByRole('textbox', { name: 'Log prefix' })).toBeVisible();
+  });
+}
