@@ -1,4 +1,5 @@
 'use client';
+import { waitForEditorReturn } from '@/lib/editor-history';
 import { MissingOperationReceipt } from '@/lib/api/errors';
 import {
   selection,
@@ -449,6 +450,7 @@ export function InstanceEditor({ base, preset, saved: previous, close, done }: E
         fetchStrategyModule(keep ? base.strategy.identifier + '@' + base.strategy.hash : ref, true),
         fetchProviders(),
       ]);
+      await waitForEditorReturn();
       currentAccess();
       const opened = providers.data?.input;
       if (!opened) throw new Error(t('Cannot confirm instance dependencies. Refresh and retry.'));
@@ -764,6 +766,7 @@ export function InstanceEditor({ base, preset, saved: previous, close, done }: E
             const { revision } = approval;
             if (base && instanceVersion(await fetchInstance(base.id)) !== instanceVersion(base))
               throw new Error(t('Instance state changed. Check the target again.'));
+            await waitForEditorReturn();
             beforeSend();
             if (base)
               await update.mutateAsync({ before: base, input: review, revision, beforeSend });

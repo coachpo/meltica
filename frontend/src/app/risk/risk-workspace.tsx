@@ -1,4 +1,5 @@
 'use client';
+import { waitForEditorReturn } from '@/lib/editor-history';
 import { useContextHold } from '@/components/context-status';
 import { useControlReview } from '@/lib/hooks/use-control-review';
 import { useLocale } from '@/components/providers/locale-provider';
@@ -283,6 +284,7 @@ function RiskEditor({
             const latest = await fetchRiskLimits();
             if (limitChanges(base, latest.limits).length)
               throw new Error('Review the updated limits before saving.');
+            await waitForEditorReturn();
             beforeSend();
             await mutation.mutateAsync({ input: review, revision, beforeSend });
           }}

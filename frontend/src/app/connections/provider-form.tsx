@@ -1,4 +1,5 @@
 'use client';
+import { waitForEditorReturn } from '@/lib/editor-history';
 import { useReviewScope } from '@/lib/hooks/use-review-scope';
 import { useContextHold } from '@/components/context-status';
 import { resourceLabel } from '@/lib/display';
@@ -154,6 +155,7 @@ export function ProviderForm({
       try {
         const { beforeSend: current } = scope.capture();
         const approval = await readReview(() => reviewProvider(provider));
+        await waitForEditorReturn();
         current();
         setReview({ payload, approval });
       } catch (failure) {
@@ -372,8 +374,10 @@ export function ProviderForm({
             const { approval, payload } = review;
             if (approval) {
               const transferReview = await impact.verify();
+              await waitForEditorReturn();
               beforeSend();
               await verifyProvider(approval.input.provider);
+              await waitForEditorReturn();
               beforeSend();
               await update.mutateAsync({
                 target: approval.input,

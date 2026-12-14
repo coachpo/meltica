@@ -1,4 +1,5 @@
 'use client';
+import { waitForEditorReturn } from '@/lib/editor-history';
 import { useContextHold } from '@/components/context-status';
 import { useReviewScope } from '@/lib/hooks/use-review-scope';
 import { useLocale } from '@/components/providers/locale-provider';
@@ -237,6 +238,7 @@ export function ModuleEditor({
         source,
         ...choices,
       });
+      await waitForEditorReturn();
       current();
       setReview({ ...prepared, accessRevision: access.revision });
     } catch (error) {

@@ -48,7 +48,9 @@
 
 ### 浏览器前进与后退
 
-在可取消的同文档历史跳转中，未保存的编辑可能触发浏览器确认。选择留下不发请求。不要把它当作可靠备份：[浏览器会限制取消](https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigateevent-interface)，且[整页离开提示](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)并不覆盖所有返回或关闭方式。**选择留下后，使用编辑器的关闭按钮退出**，再选择继续编辑或明确放弃。连续第二次后退在部分浏览器中可能跳过上一页，见[三引擎实测](control-plane-e2e.md#浏览器历史限制)。
+在可取消的同文档历史跳转中，未保存的编辑会请求确认。选择留下后，支持按[历史条目标识](https://developer.mozilla.org/en-US/docs/Web/API/Navigation/traverseTo)归位的浏览器会回到同一份编辑稿，不新增历史，也不截断前进记录。此时再后退或前进并确认离开，按当次选择的目标跳转。拒绝离开本身不触发保存；正在核对的操作仍须通过原有的页面、版本和授权检查。
+
+这不是草稿备份。[浏览器会限制取消](https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigateevent-interface)，且[整页离开提示](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)并不覆盖所有返回或关闭方式。缺少可靠的历史条目时，使用编辑器关闭按钮选择继续编辑或明确放弃。归位被打断时以实际地址和当前对象为准，见[三引擎验证及限制](control-plane-e2e.md#浏览器历史限制)。
 
 在连接表单未提交时离开，操作台在本标签页内存中短暂保留连接名、适配器和可编辑的公开数字及时长。只在同一授权、同一编辑目标与原配置版本下恢复。改变显式预选或现有连接的适配器不会把另一交易所的设置带回。不会恢复凭据、清除凭据、启动选项或审批。刷新、换授权、放弃或缓存回收后不再可用。重新打开时核对各字段，必需的凭据应重新输入。
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Page } from '@playwright/test';
 import { test, expect, grant, BASE_URL, discard } from './test-helpers';
 
@@ -356,4 +357,304 @@ test('TC_035 - declining Back still allows keeping or explicitly discarding an u
   await expect(form).toBeHidden();
   await expect(page).toHaveURL(BASE_URL + '/connections');
   expect(actions).toEqual([]);
+});
+
+async function openFromList(page: Page) {
+  await page.goto(BASE_URL + '/connections');
+  await page.getByRole('link', { name: 'Adapter catalog', exact: true }).click();
+  await page
+    .locator('section')
+    .filter({ has: page.getByRole('heading', { name: 'Binance Spot' }) })
+    .getByRole('link', { name: 'Add provider' })
+    .click();
+  const form = page.getByRole('dialog', { name: 'Add provider' });
+  await expect(form).toBeVisible();
+  return form;
+}
+
+test('TC_035 - declining two traversals keeps the same draft, history and next Back target', async ({
+  page,
+}) => {
+  const actions = observe(page);
+  const form = await openFromList(page);
+  const name = form.getByRole('textbox', { name: 'Provider name' });
+  const depth = form.getByRole('textbox', { name: 'Snapshot depth' });
+  const key = form.getByLabel('API key', { exact: true });
+  await name.fill('do-not-submit');
+  await key.fill('temporary-test-value');
+  await depth.fill('125');
+  const address = page.url();
+  const length = await page.evaluate(() => history.length);
+  const prompts: string[] = [];
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.type());
+    if (prompts.length <= 2) await dialog.dismiss();
+    else await dialog.accept();
+  });
+
+  // A multi-entry request and then a single Back must both stay put.
+  for (const distance of [2, 1]) {
+    await depth.press('End');
+    await page.evaluate((steps) => history.go(-steps), distance);
+    await expect.poll(() => prompts.length).toBe(3 - distance);
+    await expect(page).toHaveURL(address);
+    await expect(depth).toBeFocused();
+    await expect(key).toHaveValue('temporary-test-value');
+    await expect(name).toHaveValue('do-not-submit');
+    expect(await page.evaluate(() => history.length)).toBe(length);
+  }
+
+  await depth.fill('150');
+  await page.goBack();
+  await expect(page).toHaveURL(BASE_URL + '/connections/adapters');
+  await expect(form).toHaveCount(0);
+  expect(prompts).toEqual(['confirm', 'confirm', 'confirm']);
+  await page.goForward();
+  await expect(page).toHaveURL(address);
+  await expect(name).toHaveValue('do-not-submit');
+  await expect(depth).toHaveValue('150');
+  await expect(key).toHaveValue('');
+  expect(actions).toEqual([]);
+});
+
+test('TC_035 - declining Forward preserves both forward destinations and does not reopen a different draft', async ({
+  page,
+}) => {
+  const actions = observe(page);
+  const form = await openFromList(page);
+  const end = page.url();
+  await page.goBack();
+  await expect(page).toHaveURL(BASE_URL + '/connections/adapters');
+  await page.goBack();
+  await expect(page).toHaveURL(BASE_URL + '/connections');
+  await page.getByRole('button', { name: 'Add provider' }).click();
+  const name = form.getByRole('textbox', { name: 'Provider name' });
+  await name.fill('list-only-draft');
+  const prompts: string[] = [];
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.type());
+    if (prompts.length === 1) await dialog.dismiss();
+    else await dialog.accept();
+  });
+  await page.evaluate(() => history.forward());
+  await expect.poll(() => prompts.length).toBe(1);
+  await expect(page).toHaveURL(BASE_URL + '/connections');
+  await expect(name).toHaveValue('list-only-draft');
+  await name.press('End');
+  await page.goForward();
+  await expect(page).toHaveURL(BASE_URL + '/connections/adapters');
+  await expect(form).toHaveCount(0);
+  await page.goForward();
+  await expect(page).toHaveURL(end);
+  await expect(name).toHaveValue('');
+  expect(prompts).toEqual(['confirm', 'confirm']);
+  expect(actions).toEqual([]);
+});
+
+for (const interruption of ['return', 'cancellation']) {
+  test(
+    'TC_035 - finishing a source preview during Back ' +
+      interruption +
+      ' keeps the original review',
+    async ({ page, gateway }) => {
+      await page.goto(BASE_URL + '/library');
+      await grant(page, gateway.token);
+      await page.getByRole('link', { name: 'Arrival monitor', exact: true }).click();
+      await page.getByRole('button', { name: 'View source', exact: true }).click();
+      await page.getByRole('button', { name: 'Edit source', exact: true }).click();
+      const editor = page.getByRole('dialog', { name: 'Edit source' });
+      await editor.getByRole('button', { name: 'Use plain text' }).click();
+      const input = editor.getByRole('textbox', { name: 'Strategy JavaScript source' });
+      const original = await input.inputValue();
+      const hash = createHash('sha256').update(original).digest('hex');
+      const source = original + '\n// unsaved note';
+      await input.fill(source);
+      const address = page.url();
+      const writes: string[] = [];
+      page.on('request', (req) => {
+        if (['POST', 'PUT', 'DELETE'].includes(req.method())) {
+          const url = new URL(req.url());
+          writes.push(req.method() + ' ' + url.pathname + url.search);
+        }
+      });
+
+      // Release the real response in the browser's own navigation turn. Waiting
+      // for a Playwright round trip can miss the interval between history entries.
+      await page.evaluate(() => {
+        const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+        if (!navigation) throw new Error('Navigation events are required for this scenario.');
+        const read = Response.prototype.arrayBuffer;
+        Response.prototype.arrayBuffer = async function () {
+          const bytes = await read.call(this);
+          if (this.url && new URL(this.url).searchParams.has('preview')) {
+            Response.prototype.arrayBuffer = read;
+            await new Promise<void>((resolve) => {
+              const events = new AbortController();
+              const release = () => {
+                events.abort();
+                resolve();
+              };
+              navigation.addEventListener('currententrychange', release, { signal: events.signal });
+              navigation.addEventListener('navigateerror', release, { signal: events.signal });
+              performance.mark('preview-ready');
+            });
+          }
+          return bytes;
+        };
+      });
+      await editor.getByRole('button', { name: 'Review module' }).click();
+      await page.waitForFunction(() => performance.getEntriesByName('preview-ready').length > 0);
+      const prompts: string[] = [];
+      page.on('dialog', async (dialog) => {
+        prompts.push(dialog.type());
+        await dialog.dismiss();
+      });
+      await page.evaluate((interrupt) => {
+        if (interrupt) {
+          const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+          if (!navigation) throw new Error('Navigation events are required for this scenario.');
+          navigation.addEventListener(
+            'navigate',
+            (event) => {
+              event.preventDefault();
+              performance.mark('traversal-canceled');
+            },
+            { once: true },
+          );
+        }
+        history.back();
+      }, interruption === 'cancellation');
+      if (interruption === 'cancellation')
+        await page.waitForFunction(
+          () => performance.getEntriesByName('traversal-canceled').length === 1,
+        );
+      const review = page.getByRole('dialog', { name: 'Stage this revision' });
+      await expect(review).toBeVisible();
+      await expect(page).toHaveURL(address);
+      expect(prompts).toEqual(['confirm']);
+      await review.getByRole('button', { name: 'Cancel' }).click();
+      await expect(input).toHaveValue(source);
+      expect(writes).toEqual([
+        'PUT /strategies/modules/' +
+          encodeURIComponent('observer@sha256:' + hash) +
+          '?preview=true',
+      ]);
+    },
+  );
+}
+
+test('TC_035 - a Back queued during a refusal cannot take ownership of the editor', async ({
+  page,
+}) => {
+  const writes = observe(page);
+  const form = await openFromList(page);
+  const name = form.getByRole('textbox', { name: 'Provider name' });
+  await name.fill('overlapping');
+  const address = page.url();
+  const prompts: string[] = [];
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.type());
+    if (prompts.length === 1) await dialog.dismiss();
+    else await dialog.accept();
+  });
+  await page.evaluate(() => {
+    const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+    if (!navigation) throw new Error('Navigation events are required for this scenario.');
+    navigation.addEventListener(
+      'currententrychange',
+      () => {
+        performance.mark('queued-back');
+        history.back();
+      },
+      { once: true },
+    );
+    history.back();
+  });
+  await page.waitForFunction(() => performance.getEntriesByName('queued-back').length > 0);
+  await expect(page).toHaveURL(address);
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('overlapping');
+  await name.press('End');
+  expect(prompts).toEqual(['confirm']);
+
+  await page.goBack();
+  await expect(page).toHaveURL(BASE_URL + '/connections/adapters');
+  await expect(form).toHaveCount(0);
+  await page.goForward();
+  await expect(name).toHaveValue('overlapping');
+  expect(prompts).toEqual(['confirm', 'confirm']);
+  expect(writes).toEqual([]);
+});
+
+test('TC_035 - an interrupted return displays the actual destination without an unhandled error', async ({
+  page,
+}) => {
+  const writes = observe(page);
+  const { form } = await start(page);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const prompts: string[] = [];
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.type());
+    await dialog.dismiss();
+  });
+  await page.evaluate(() => {
+    const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+    if (!navigation) throw new Error('Navigation events are required for this scenario.');
+    const address = location.href;
+    navigation.addEventListener('navigate', (event) => {
+      const move = event as Event & { navigationType: string; destination: { url: string } };
+      if (move.navigationType === 'traverse' && move.destination.url === address) {
+        event.preventDefault();
+        performance.mark('return-interrupted');
+      }
+    });
+    history.back();
+  });
+  await page.waitForFunction(() => performance.getEntriesByName('return-interrupted').length > 0);
+  await expect(page).toHaveURL(BASE_URL + '/connections/adapters');
+  await expect(page.getByRole('heading', { name: 'Adapter catalog' })).toBeVisible();
+  await expect(form).toHaveCount(0);
+  expect(prompts).toEqual(['confirm']);
+  expect(errors).toEqual([]);
+  expect(writes).toEqual([]);
+});
+
+test('TC_035 - a newer route replacement supersedes a queued editor return', async ({ page }) => {
+  const writes = observe(page);
+  // Next's native History API integration updates search parameters within
+  // a route. All three entries must belong to the connections workspace.
+  await page.goto(BASE_URL + '/connections');
+  await page.getByRole('link', { name: 'fixture-books', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'fixture-books', exact: true })).toBeVisible();
+  await page.evaluate(() => history.pushState(null, '', '/connections?adapter=binance'));
+  const form = page.getByRole('dialog', { name: 'Add provider' });
+  await form.getByRole('textbox', { name: 'Provider name' }).fill('earlier-draft');
+  const prompts: string[] = [];
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.type());
+    await dialog.dismiss();
+  });
+  const target = BASE_URL + '/connections?provider=fixture-account';
+  await page.evaluate((url) => {
+    const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+    if (!navigation) throw new Error('Navigation events are required for this scenario.');
+    navigation.addEventListener(
+      'navigatesuccess',
+      () => {
+        history.replaceState(null, '', url);
+        performance.mark('replacement');
+      },
+      { once: true },
+    );
+    history.back();
+  }, target);
+  await page.waitForFunction(() => performance.getEntriesByName('replacement').length > 0);
+  await expect(page.getByRole('heading', { name: 'fixture-account', exact: true })).toBeVisible();
+  await expect(form).toHaveCount(0);
+  await expect(page).toHaveURL(target);
+  await page.goBack();
+  await expect(page).toHaveURL(BASE_URL + '/connections');
+  expect(prompts).toEqual(['confirm']);
+  expect(writes).toEqual([]);
 });
