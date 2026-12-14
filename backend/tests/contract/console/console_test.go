@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coachpo/meltica/internal/app/archive"
 	"github.com/coachpo/meltica/internal/app/catalog"
@@ -37,9 +38,54 @@ import (
 	"github.com/coachpo/meltica/internal/testutil/testpostgres"
 	json "github.com/goccy/go-json"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestMain(m *testing.M) { os.Exit(testpostgres.Run(m)) }
+var template = flag.Bool("console-template", false, "hold one migrated PostgreSQL template for a Playwright worker")
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if *template {
+		if err := holdTemplate(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	os.Exit(testpostgres.Run(m))
+}
+
+func holdTemplate() error {
+	key, err := uuid.Parse(os.Getenv("MELTICA_CONSOLE_DATABASE_KEY"))
+	if err != nil || key == uuid.Nil {
+		return fmt.Errorf("missing ephemeral worker key")
+	}
+	// Leave room for container cleanup inside the 40s startup deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, os.Stdin)
+		cancel()
+		closed <- err
+	}()
+	return testpostgres.WithTemplate(ctx, key, func(endpoint string) error {
+		fmt.Println("MELTICA_CONSOLE_TEMPLATE_READY", endpoint)
+		return <-closed
+	})
+}
+
+func consoleDatabase(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	if !*serve {
+		return testpostgres.New(t)
+	}
+	key, err := uuid.Parse(os.Getenv("MELTICA_CONSOLE_DATABASE_KEY"))
+	if err != nil || key == uuid.Nil {
+		t.Fatal("missing ephemeral worker key")
+	}
+	return testpostgres.Clone(t, os.Getenv("MELTICA_CONSOLE_DATABASE_ENDPOINT"), key)
+}
 
 // Playwright builds once per worker and runs a separate process per case.
 // No test accounts or fixture flags ship in the gateway.
@@ -129,7 +175,7 @@ type consoleScenario struct {
 func newConsole(t *testing.T, ctx context.Context, token, repository string, scenario consoleScenario) http.Handler {
 	t.Helper()
 	dir := localProbes(t)
-	db := testpostgres.New(t)
+	db := consoleDatabase(t)
 	cfg := config.AppConfig{
 		APIServer:  config.APIServerConfig{ManualTransfers: true, AuthToken: token, AllowedOrigins: []string{"http://127.0.0.1:3000", "http://localhost:3000"}},
 		Risk:       schema.RiskConfig{MaxPositionSize: "250", MaxNotionalValue: "5000", NotionalCurrency: "USD", OrderThrottle: 5, OrderBurst: 10, PriceBandPercent: 1, MaxConcurrentOrders: 5, KillSwitchEnabled: true, MaxRiskBreaches: 3},

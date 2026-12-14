@@ -1,8 +1,13 @@
 import { test as base, expect, type Page } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { withConsoleGateway } from '../scripts/testing/console-gateway';
+import {
+  fixtureLimits,
+  withConsoleGateway,
+  withConsoleTemplate,
+} from '../scripts/testing/console-gateway';
 import { mkdir, mkdtemp, unlink, rmdir } from 'node:fs/promises';
+import { devNull } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -18,11 +23,18 @@ interface Gateway {
   sourceUrl: string;
 }
 
-// Build once per worker. Every test owns a new process, PostgreSQL and registry.
+type StartGateway = (
+  token: string,
+  flags: string[],
+  run: (address: Omit<Gateway, 'token'>) => Promise<void>,
+) => Promise<void>;
+
+// Only the compiler output and migrated template belong to the worker.
+// Every case owns its process, database, access token and registry.
 // No mutation, signed read or access token reaches a developer's gateway.
 export const test = base.extend<
   { gateway: Gateway; loseRestoreReceipt: boolean; loseStartReceipt: boolean },
-  { fixtureBinary: string }
+  { fixtureBinary: string; startGateway: StartGateway }
 >({
   loseRestoreReceipt: [false, { option: true }],
   loseStartReceipt: [false, { option: true }],
@@ -51,23 +63,56 @@ export const test = base.extend<
     },
     { scope: 'worker', timeout: 120_000 },
   ],
-  gateway: [
-    async (
-      { fixtureBinary: binary, playwright, loseRestoreReceipt, loseStartReceipt },
-      provide,
-    ) => {
+  startGateway: [
+    async ({ fixtureBinary: binary }, provide) => {
       const cwd = path.resolve('..', 'backend', 'tests/contract/console');
+      // pgx also consults service and password files when given an endpoint.
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PGPASSFILE: devNull,
+        MELTICA_CONSOLE_DATABASE_KEY: randomUUID(),
+      };
+      delete env.PGSERVICE;
+      delete env.PGSERVICEFILE;
+      const deadline = performance.now() + fixtureLimits.startupMs;
+      const owner = spawn(binary, ['-console-template'], {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      await withConsoleTemplate(owner, async (endpoint) => {
+        let first = true;
+        await provide(async (token, flags, run) => {
+          if (owner.exitCode !== null || owner.signalCode !== null)
+            throw Error('Test database exited before gateway startup.');
+          // The cold start still has one budget, not one per process.
+          const startupMs = first
+            ? Math.max(0, deadline - performance.now())
+            : fixtureLimits.startupMs;
+          first = false;
+          const child = spawn(binary, flags, {
+            cwd,
+            env: {
+              ...env,
+              MELTICA_CONSOLE_DATABASE_ENDPOINT: endpoint,
+              MELTICA_CONSOLE_TEST_TOKEN: token,
+            },
+            stdio: ['pipe', 'pipe', 'inherit'],
+          });
+          await withConsoleGateway(child, run, { ...fixtureLimits, startupMs });
+        });
+      });
+    },
+    { scope: 'worker', timeout: 60_000 },
+  ],
+  gateway: [
+    async ({ startGateway, playwright, loseRestoreReceipt, loseStartReceipt }, provide) => {
       const token = randomUUID();
       // A worker can exit before it is able to close the fixture's stdin.
       const flags = ['-test.run=^TestConsoleGateway$', '-test.timeout=150s', '-console-stdio'];
       if (loseRestoreReceipt) flags.push('-lose-restore-receipt');
       if (loseStartReceipt) flags.push('-lose-start-receipt');
-      const child = spawn(binary, flags, {
-        cwd,
-        env: { ...process.env, MELTICA_CONSOLE_TEST_TOKEN: token },
-        stdio: ['pipe', 'pipe', 'inherit'],
-      });
-      await withConsoleGateway(child, async ({ url, sourceUrl }) => {
+      await startGateway(token, flags, async ({ url, sourceUrl }) => {
         const probe = await playwright.request.newContext({ baseURL: url });
         try {
           const status = await probe.get('/transfers/status', { maxRedirects: 0, timeout: 5_000 });

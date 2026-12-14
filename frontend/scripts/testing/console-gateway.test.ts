@@ -2,7 +2,7 @@
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
-import { withConsoleGateway } from './console-gateway';
+import { withConsoleGateway, withConsoleTemplate } from './console-gateway';
 
 const ready = 'MELTICA_CONSOLE_READY http://127.0.0.1:3100 file:///tmp/local-fixture';
 const printReady = 'console.log(' + JSON.stringify(ready) + ');';
@@ -84,4 +84,36 @@ it('reports failure to spawn the fixture instead of waiting for a banner', async
   const open = vi.fn();
   await expect(withConsoleGateway(child, open)).rejects.toThrow(/ENOENT/);
   expect(open).not.toHaveBeenCalled();
+});
+
+it('waits for the template owner and releases it after the last gateway', async () => {
+  const child = start(
+    'console.log("MELTICA_CONSOLE_TEMPLATE_READY 127.0.0.1:41238");process.stdin.resume()',
+  );
+  const addresses: string[] = [];
+  await withConsoleTemplate(child, async (address) => {
+    expect(child.exitCode).toBeNull();
+    addresses.push(address);
+  });
+  expect(addresses).toEqual(['127.0.0.1:41238']);
+  expect(child.exitCode).toBe(0);
+});
+
+it('does not use a gateway banner or a database URL as a template endpoint', async () => {
+  const child = start(
+    printReady + 'console.log("MELTICA_CONSOLE_TEMPLATE_READY postgres://localhost:5432/other");',
+  );
+  const use = vi.fn();
+  await expect(withConsoleTemplate(child, use)).rejects.toThrow('did not provide a local endpoint');
+  expect(use).not.toHaveBeenCalled();
+});
+
+it('propagates a template failure even after a successful gateway', async () => {
+  const child = start(
+    'console.log("MELTICA_CONSOLE_TEMPLATE_READY [::1]:41239");' +
+      'process.stdin.on("end",()=>{process.exitCode=7});process.stdin.resume()',
+  );
+  const use = vi.fn();
+  await expect(withConsoleTemplate(child, use)).rejects.toThrow('Test database exited: 7');
+  expect(use).toHaveBeenCalledExactlyOnceWith('[::1]:41239');
 });

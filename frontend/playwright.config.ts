@@ -4,7 +4,7 @@ const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:3000';
 
 export default defineConfig({
   testDir: './tests',
-  // Limit concurrent fixtures. Each case owns its gateway and PostgreSQL.
+  // One PostgreSQL server per worker, one database and gateway per case.
   workers: 2,
   webServer: process.env.PLAYWRIGHT_BASE_URL ? undefined : {
     command: 'pnpm start',

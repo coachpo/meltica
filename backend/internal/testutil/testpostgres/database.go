@@ -3,11 +3,14 @@ package testpostgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/docker/go-connections/nat"
 	"github.com/google/uuid"
@@ -26,7 +29,8 @@ import (
 type cluster struct {
 	once      sync.Once
 	container *testcontainers.DockerContainer
-	dsn       func(string) string
+	endpoint  string
+	password  uuid.UUID
 	err       error
 }
 
@@ -44,17 +48,22 @@ func Run(m *testing.M) int {
 	return code
 }
 
-func (c *cluster) start(ctx context.Context) {
-	password := uuid.NewString()
+func dsn(endpoint string, password uuid.UUID, name string) string {
+	u := new(url.URL)
+	u.Scheme, u.Host, u.Path = "postgres", endpoint, "/"+name
+	u.User = url.UserPassword("postgres", password.String())
+	u.RawQuery = "sslmode=disable"
+	return u.String()
+}
+
+func (c *cluster) start(ctx context.Context, password uuid.UUID) {
+	c.password = password
 	const port = "5432/tcp"
-	dsn := func(addr, name string) string {
-		return fmt.Sprintf("postgres://postgres:%s@%s/%s?sslmode=disable", password, addr, name)
-	}
 	ctr, err := testcontainers.Run(ctx, "postgres:16-alpine",
-		testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": password, "POSTGRES_DB": "meltica"}),
+		testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": c.password.String(), "POSTGRES_DB": "meltica"}),
 		testcontainers.WithExposedPorts(port),
 		testcontainers.WithWaitStrategy(wait.ForSQL(port, "pgx", func(host string, mapped nat.Port) string {
-			return dsn(net.JoinHostPort(host, mapped.Port()), "meltica")
+			return dsn(net.JoinHostPort(host, mapped.Port()), c.password, "meltica")
 		})),
 	)
 	c.container = ctr
@@ -67,10 +76,24 @@ func (c *cluster) start(ctx context.Context) {
 		c.err = fmt.Errorf("PostgreSQL endpoint: %w", err)
 		return
 	}
-	c.dsn = func(name string) string { return dsn(addr, name) }
-	if err := migrations.Apply(ctx, c.dsn("meltica"), "", nil); err != nil {
+	c.endpoint = addr
+	if err := migrations.Apply(ctx, dsn(addr, c.password, "meltica"), "", nil); err != nil {
 		c.err = fmt.Errorf("apply embedded migrations: %w", err)
 	}
+}
+
+// WithTemplate keeps a disposable PostgreSQL server alive while a browser
+// worker runs separate gateway processes. Only its mapped address is reported.
+func WithTemplate(ctx context.Context, password uuid.UUID, run func(string) error) (err error) {
+	c := new(cluster)
+	defer func() {
+		err = errors.Join(err, testcontainers.TerminateContainer(c.container))
+	}()
+	c.start(ctx, password)
+	if c.err != nil {
+		return c.err
+	}
+	return run(c.endpoint)
 }
 
 // New returns an isolated database at the gateway's embedded migration
@@ -81,29 +104,53 @@ func New(t testing.TB) *pgxpool.Pool {
 	c := suite
 	if c == nil {
 		c = new(cluster)
-		c.start(ctx)
+		c.start(ctx, uuid.New())
 		testcontainers.CleanupContainer(t, c.container)
 	} else {
-		c.once.Do(func() { c.start(ctx) })
+		c.once.Do(func() { c.start(ctx, uuid.New()) })
 	}
 	if c.err != nil {
 		t.Fatal(c.err)
 	}
-	target := c.dsn("meltica")
 	if suite != nil {
-		// No client may connect to the template during CREATE DATABASE.
-		admin, err := pgx.Connect(ctx, c.dsn("postgres"))
-		if err != nil {
-			t.Fatalf("connect PostgreSQL: %v", err)
-		}
-		defer func() { _ = admin.Close(context.WithoutCancel(ctx)) }()
-		name := "test_" + uuid.NewString()
-		if _, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+" TEMPLATE meltica"); err != nil {
-			t.Fatalf("create test database: %v", err)
-		}
-		target = c.dsn(name)
+		return Clone(t, c.endpoint, c.password)
 	}
-	pool, err := pgxpool.New(ctx, target)
+	return open(t, dsn(c.endpoint, c.password, "meltica"))
+}
+
+// Clone opens a fresh database on a server owned by Run or WithTemplate.
+// Never connect to the migrated template during CREATE DATABASE.
+func Clone(t testing.TB, endpoint string, password uuid.UUID) *pgxpool.Pool {
+	t.Helper()
+	ctx := t.Context()
+	if host, port, err := net.SplitHostPort(endpoint); err != nil || host == "" || port == "" || password == uuid.Nil {
+		t.Fatal("missing test database endpoint or worker key")
+	}
+	admin, err := pgx.Connect(ctx, dsn(endpoint, password, "postgres"))
+	if err != nil {
+		t.Fatalf("connect PostgreSQL: %v", err)
+	}
+	t.Cleanup(func() { _ = admin.Close(context.WithoutCancel(ctx)) })
+	name := "test_" + uuid.NewString()
+	identifier := pgx.Identifier{name}.Sanitize()
+	if _, err = admin.Exec(ctx, "CREATE DATABASE "+identifier+" TEMPLATE meltica"); err != nil {
+		t.Fatalf("create test database: %v", err)
+	}
+	// The pool is closed first. A long-lived worker must not accumulate a
+	// database per completed case, or silently evict a leaking connection.
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(cleanup, "DROP DATABASE "+identifier); err != nil {
+			t.Errorf("release test database: %v", err)
+		}
+	})
+	return open(t, dsn(endpoint, password, name))
+}
+
+func open(t testing.TB, target string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(t.Context(), target)
 	if err != nil {
 		t.Fatalf("create PostgreSQL pool: %v", err)
 	}

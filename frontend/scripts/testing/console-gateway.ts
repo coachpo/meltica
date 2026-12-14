@@ -5,18 +5,45 @@ import { createInterface } from 'node:readline';
 type ConsoleChild = ChildProcessByStdio<Writable, Readable, null>;
 type Endpoint = { url: string; sourceUrl: string };
 
-// A Playwright timeout does not cancel the underlying process. Bound the
-// handshake and EOF cleanup separately; neither timer covers the test itself.
-export async function withConsoleGateway(
+export const fixtureLimits = { startupMs: 40_000, shutdownMs: 10_000 };
+
+export function withConsoleGateway(
   child: ConsoleChild,
   run: (address: Endpoint) => Promise<void>,
-  { startupMs, shutdownMs } = { startupMs: 40_000, shutdownMs: 10_000 },
+  limits = fixtureLimits,
+) {
+  return withProcess(child, 'Test gateway', limits, run, (line) => {
+    const ready = /^MELTICA_CONSOLE_READY (http:\/\/127\.0\.0\.1:\d+) (file:\/\/\/\S+)$/.exec(line);
+    if (ready) return { url: ready[1], sourceUrl: ready[2] };
+  });
+}
+
+export function withConsoleTemplate(
+  child: ConsoleChild,
+  run: (endpoint: string) => Promise<void>,
+  limits = fixtureLimits,
+) {
+  return withProcess(child, 'Test database', limits, run, (line) => {
+    const ready = /^MELTICA_CONSOLE_TEMPLATE_READY ([\w.-]+|\[[a-fA-F0-9:.]+\]):(\d+)$/.exec(line);
+    if (ready && Number(ready[2]) > 0 && Number(ready[2]) <= 65535)
+      return ready[1] + ':' + ready[2];
+  });
+}
+
+// A Playwright timeout does not cancel the underlying process. Bound the
+// handshake and EOF cleanup separately; neither timer covers the test itself.
+async function withProcess<T>(
+  child: ConsoleChild,
+  label: string,
+  { startupMs, shutdownMs }: typeof fixtureLimits,
+  run: (endpoint: T) => Promise<void>,
+  parse: (line: string) => T | undefined,
 ) {
   const lines = createInterface({ input: child.stdout });
   let log = '';
   let stopping = false;
   let early = false;
-  // Other writers can keep stdout open after the gateway itself has exited.
+  // Other writers can keep stdout open after the process has exited.
   child.once('exit', () => {
     early = !stopping;
   });
@@ -29,21 +56,19 @@ export async function withConsoleGateway(
   const errors: unknown[] = [];
   let startup: ReturnType<typeof setTimeout> | undefined;
   try {
-    const endpoint = await new Promise<Endpoint>((resolve, reject) => {
+    const endpoint = await new Promise<T>((resolve, reject) => {
       startup = setTimeout(
-        () => reject(Error('Test gateway did not become ready in time.')),
+        () => reject(Error(label + ' did not become ready in time.')),
         startupMs,
       );
       child.once('error', reject);
       lines.on('line', (line: string) => {
-        const ready = /^MELTICA_CONSOLE_READY (http:\/\/127\.0\.0\.1:\d+) (file:\/\/\/\S+)$/.exec(
-          line,
-        );
-        if (ready) resolve({ url: ready[1], sourceUrl: ready[2] });
+        const ready = parse(line);
+        if (ready !== undefined) resolve(ready);
         else log += line + '\n';
       });
       lines.once('close', () =>
-        reject(Error('Test gateway did not provide a local endpoint.\n' + log)),
+        reject(Error(label + ' did not provide a local endpoint.\n' + log)),
       );
     });
     clearTimeout(startup);
@@ -55,7 +80,7 @@ export async function withConsoleGateway(
     stopping = true;
     child.stdin.end();
     const shutdown = setTimeout(() => {
-      errors.push(Error('Test gateway did not shut down after EOF.'));
+      errors.push(Error(label + ' did not shut down after EOF.'));
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       child.stdout.destroy();
     }, shutdownMs);
@@ -65,7 +90,7 @@ export async function withConsoleGateway(
     if (code !== 0 || early)
       errors.push(
         Error(
-          'Test gateway exited' +
+          label + ' exited' +
             (early ? ' before release' : '') +
             ': ' +
             (code ?? signal) +
