@@ -1,4 +1,5 @@
 import { settlingReport, localReport } from '../src/mocks/simulations';
+import { barrier } from '../scripts/testing/barrier';
 import { test, expect, BASE_URL, grant, waitForPausedRender } from './test-helpers';
 
 test('TC_018 - use a controlled paper stream, inspect rejection, cancel, fill and stop without a gateway order', async ({
@@ -479,6 +480,7 @@ test('TC_018 - expire a running paper quote before the next snapshot poll', asyn
   await page.clock.pauseAt(new Date(now));
   const { header: h, instrument, request } = settlingReport;
   let last = now;
+  const poll = barrier();
   let reads = 0;
   let writes = 0;
   const path = '/simulations/' + h.id;
@@ -490,6 +492,7 @@ test('TC_018 - expire a running paper quote before the next snapshot poll', asyn
         return route.abort();
       }
       reads++;
+      if (reads === 2) await poll.ready;
       await route.fulfill({
         headers: { 'Access-Control-Allow-Origin': BASE_URL },
         json: {
@@ -530,7 +533,15 @@ test('TC_018 - expire a running paper quote before the next snapshot poll', asyn
   await expect(page.getByText('streaming', { exact: true })).toBeVisible();
   last = now + 2500;
   const second = response();
-  await page.clock.fastForward(1500);
+  // Timers queued inside a simulated tick run at least 1 ms later.
+  // Deliver the reply only after the tick that issued the poll has ended.
+  try {
+    await page.clock.fastForward(1500);
+    await expect.poll(() => reads).toBe(2);
+    await expect(send).toBeDisabled();
+  } finally {
+    poll.release();
+  }
   await (await second).finished();
   await waitForPausedRender(page, () => send.isEnabled());
   await page.clock.runFor(100);
