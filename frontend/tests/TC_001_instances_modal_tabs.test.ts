@@ -1,3 +1,4 @@
+import { barrier } from '../scripts/testing/barrier';
 import { test, expect, BASE_URL } from './test-helpers';
 
 test('TC_001 - Instances modal toggles JSON spec and Guided form', async ({ page }) => {
@@ -66,9 +67,9 @@ for (const width of [1280, 390]) {
     await page.goto(BASE_URL + '/instances?instance=prior-orders');
     const edit = page.getByRole('button', { name: 'Edit settings' });
     await expect(edit).toBeEnabled();
-    const providers = Promise.withResolvers<void>();
+    const providers = barrier();
     await page.route('**/providers', async (route) => {
-      await providers.promise;
+      await providers.ready;
       await route.fallback();
     });
     const form = page.getByRole('dialog', { name: 'Edit instance' });
@@ -85,7 +86,7 @@ for (const width of [1280, 390]) {
       await guided.hover();
       waiting = await targets();
     } finally {
-      providers.resolve();
+      providers.release();
     }
     await expect(review).toBeEnabled();
     await expect(loading).toHaveCount(0);
