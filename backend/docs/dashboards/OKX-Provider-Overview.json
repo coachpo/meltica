@@ -15,7 +15,7 @@
       }
     ]
   },
-  "editable": true,
+  "editable": false,
   "graphTooltip": 1,
   "links": [],
   "panels": [
@@ -24,14 +24,14 @@
         "uid": "$datasource"
       },
       "gridPos": {
-        "h": 2,
+        "h": 3,
         "w": 24,
         "x": 0,
         "y": 0
       },
       "id": 100,
       "options": {
-        "content": "# OKX Provider Overview",
+        "content": "## OKX spot · $provider\nCanonical bus traffic and extension payloads for one connection. Rates count events, not orders.",
         "mode": "markdown"
       },
       "type": "text"
@@ -40,6 +40,91 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 12,
+        "x": 0,
+        "y": 3
+      },
+      "id": 107,
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"$provider\"}[1m]))",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Extensions / s",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "unit": "bytes"
+        }
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 12,
+        "x": 12,
+        "y": 3
+      },
+      "id": 108,
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"$provider\"}[1m])) / (sum(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"$provider\"}[1m])) > 0)",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Mean extension size",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Canonical event throughput produced by OKX",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -63,7 +148,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 2
+        "y": 7
       },
       "id": 101,
       "options": {
@@ -87,112 +172,6 @@
         }
       ],
       "title": "Event Publish Rate by Type (OKX)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisPlacement": "auto",
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "axisLabel": "Events/sec"
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 2
-      },
-      "id": 102,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"$provider\"}[5m])) by (symbol)",
-          "legendFormat": "{{symbol}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Extension Events per Symbol",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisPlacement": "auto",
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "axisLabel": "Bytes"
-          },
-          "unit": "bytes"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 10
-      },
-      "id": 103,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"$provider\"}[5m])) / clamp_min(sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"$provider\"}[5m])), 1)",
-          "legendFormat": "{{symbol}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Average Extension Payload Size",
       "type": "timeseries"
     },
     {
@@ -223,7 +202,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 10
+        "y": 7
       },
       "id": 104,
       "options": {
@@ -253,6 +232,7 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Distribution of publish latency for OKX-scoped events",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -276,7 +256,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 18
+        "y": 15
       },
       "id": 105,
       "options": {
@@ -330,7 +310,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 18
+        "y": 15
       },
       "id": 106,
       "options": {
@@ -360,121 +340,109 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Custom extension payload rate per symbol for OKX",
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "palette-classic"
           },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 5
-              },
-              {
-                "color": "red",
-                "value": 15
-              }
-            ]
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisPlacement": "auto",
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "axisLabel": "Events/sec"
           },
           "unit": "ops"
         }
       },
       "gridPos": {
-        "h": 4,
-        "w": 6,
+        "h": 8,
+        "w": 12,
         "x": 0,
-        "y": 27
+        "y": 23
       },
-      "id": 107,
+      "id": 102,
       "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": {
+        "legend": {
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
-          "values": false
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
         },
-        "textMode": "value"
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"$provider\"}[1m]))",
+          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"$provider\"}[5m])) by (symbol)",
+          "legendFormat": "{{symbol}}",
           "refId": "A"
         }
       ],
-      "title": "Extension TPS (OKX)",
-      "type": "stat"
+      "title": "Extension Events per Symbol",
+      "type": "timeseries"
     },
     {
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Rolling average payload size derived from adapter_extension_payload_bytes_*",
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "palette-classic"
           },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 2048
-              },
-              {
-                "color": "red",
-                "value": 8192
-              }
-            ]
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisPlacement": "auto",
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "axisLabel": "Bytes"
           },
           "unit": "bytes"
         }
       },
       "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 6,
-        "y": 27
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 23
       },
-      "id": 108,
+      "id": 103,
       "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": {
+        "legend": {
           "calcs": [
             "lastNotNull"
           ],
-          "fields": "",
-          "values": false
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
         },
-        "textMode": "value"
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"$provider\"}[1m])) / clamp_min(sum(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"$provider\"}[1m])), 1)",
+          "expr": "sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"$provider\"}[5m])) / (sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"$provider\"}[5m])) > 0)",
+          "legendFormat": "{{symbol}}",
           "refId": "A"
         }
       ],
-      "title": "Avg Extension Payload (OKX)",
-      "type": "stat"
+      "title": "Average Extension Payload Size",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",
@@ -498,8 +466,8 @@
         "datasource": {
           "uid": "$datasource"
         },
-        "definition": "label_values(meltica_eventbus_events_published, environment)",
-        "query": "label_values(meltica_eventbus_events_published, environment)",
+        "definition": "label_values(meltica_pool_capacity, environment)",
+        "query": "label_values(meltica_pool_capacity, environment)",
         "refresh": 1,
         "hide": 0,
         "label": "Environment",
@@ -513,13 +481,19 @@
       },
       {
         "name": "provider",
-        "type": "constant",
-        "label": "Provider",
-        "query": "okx",
-        "current": {
-          "text": "okx",
-          "value": "okx"
-        }
+        "type": "query",
+        "datasource": {
+          "uid": "$datasource"
+        },
+        "definition": "label_values(meltica_provider_running{environment=\"$environment\",adapter=\"okx\"}, provider)",
+        "query": "label_values(meltica_provider_running{environment=\"$environment\",adapter=\"okx\"}, provider)",
+        "refresh": 1,
+        "hide": 0,
+        "label": "Connection",
+        "current": {},
+        "multi": false,
+        "options": [],
+        "sort": 1
       }
     ]
   },
@@ -538,5 +512,5 @@
   "timezone": "browser",
   "title": "OKX Provider Overview",
   "uid": "okx-provider-overview",
-  "version": 1
+  "version": 2
 }

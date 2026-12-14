@@ -1,58 +1,45 @@
-version: '3.8'
-
 services:
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.105.0
-    container_name: meltica-otel-collector
+    image: otel/opentelemetry-collector-contrib:0.167.0
     command: ["--config=/etc/otel-collector-config.yaml"]
     volumes:
-      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml
+      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
     ports:
-      - "4317:4317"    # OTLP gRPC
-      - "4318:4318"    # OTLP HTTP
-      - "8889:8889"    # Prometheus exporter
-      - "13133:13133"
-    networks:
-      - meltica-telemetry
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:13133:13133"
 
   prometheus:
-    image: prom/prometheus:v2.54.1
-    container_name: meltica-prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
-      - '--web.console.templates=/usr/share/prometheus/consoles'
+    image: prom/prometheus:v3.17.0
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
-      - prometheus-data:/prometheus
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-v3:/prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on:
       - otel-collector
-    networks:
-      - meltica-telemetry
 
   grafana:
-    image: grafana/grafana:11.2.0
-    container_name: meltica-grafana
+    image: grafana/grafana:13.4.0
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_USERS_ALLOW_SIGN_UP=false
+      GF_SECURITY_ADMIN_PASSWORD: ${MELTICA_GRAFANA_PASSWORD:?Set a local Grafana admin password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
     volumes:
-      - grafana-data:/var/lib/grafana
-      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+      - grafana-v13:/var/lib/grafana
+      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/meltica.yml:ro
+      - ../../docs/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3001:3000"
     depends_on:
       - prometheus
-    networks:
-      - meltica-telemetry
-
-networks:
-  meltica-telemetry:
-    driver: bridge
 
 volumes:
-  prometheus-data:
-  grafana-data:
+  prometheus-v3:
+  grafana-v13:

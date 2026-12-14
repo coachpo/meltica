@@ -15,7 +15,7 @@
       }
     ]
   },
-  "editable": true,
+  "editable": false,
   "graphTooltip": 1,
   "links": [],
   "panels": [
@@ -24,14 +24,14 @@
         "uid": "$datasource"
       },
       "gridPos": {
-        "h": 2,
+        "h": 3,
         "w": 24,
         "x": 0,
         "y": 0
       },
       "id": 100,
       "options": {
-        "content": "# Binance Provider Overview",
+        "content": "## Binance spot · $provider\nReports count REST and private stream messages, including successive updates to one order. Balances use asset units, not converted values.",
         "mode": "markdown"
       },
       "type": "text"
@@ -40,24 +40,9 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Execution reports per second, not unique orders. Submission failures without a report are excluded.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              },
-              {
-                "color": "green",
-                "value": 1
-              }
-            ]
-          },
           "unit": "ops"
         }
       },
@@ -65,53 +50,36 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 2
+        "y": 3
       },
       "id": 101,
       "options": {
-        "colorMode": "value",
-        "graphMode": "area",
+        "colorMode": "none",
+        "graphMode": "none",
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ]
         }
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\"}[1m]))",
-          "refId": "A"
+          "expr": "sum(rate(meltica_provider_binance_reports{environment=\"$environment\",provider=\"$provider\"}[1m]))",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
-      "title": "Binance Orders / sec",
+      "title": "Reports / s",
       "type": "stat"
     },
     {
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "REJECTED and EXPIRED execution reports only. This is not the fraction of all submitted orders.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 0.1
-              },
-              {
-                "color": "red",
-                "value": 0.3
-              }
-            ]
-          },
           "unit": "percentunit"
         }
       },
@@ -119,32 +87,188 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 2
+        "y": 3
       },
       "id": 102,
       "options": {
-        "colorMode": "value",
-        "graphMode": "area",
+        "colorMode": "none",
+        "graphMode": "none",
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ]
         }
       },
       "targets": [
         {
-          "expr": "100 * sum(rate(meltica_provider_binance_orders_rejected{environment=\"$environment\"}[5m])) / clamp_min(sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\"}[5m])), 1e-3)",
-          "refId": "A"
+          "expr": "sum(rate(meltica_provider_binance_reports{environment=\"$environment\",provider=\"$provider\",outcome=~\"rejected|expired\"}[5m])) / (sum(rate(meltica_provider_binance_reports{environment=\"$environment\",provider=\"$provider\"}[5m])) > 0)",
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
-      "title": "Binance Rejection %",
+      "title": "Reject / expire %",
       "type": "stat"
     },
     {
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Order latency quantiles",
+      "description": "Venue Faults",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 3
+      },
+      "id": 104,
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(meltica_provider_binance_venue_disruptions{environment=\"$environment\",provider=\"$provider\"})",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Venue faults",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Balance updates emitted per second",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 3
+      },
+      "id": 105,
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_provider_binance_balance_updates{environment=\"$environment\",provider=\"$provider\"}[1m]))",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "title": "Balances / s",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Event emission by type",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "id": 110,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_provider_binance_events_emitted{environment=\"$environment\",provider=\"$provider\"}[1m])) by (event_type)",
+          "legendFormat": "{{event_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Events by Type",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Execution reports per second, not unique orders. Submission failures without a report are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "id": 111,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\",provider=\"$provider\"}[1m])) by (symbol)",
+          "legendFormat": "{{symbol}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Reports by symbol",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Time from the exchange report timestamp to local ingestion in milliseconds.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -177,7 +301,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 15
       },
       "id": 103,
       "options": {
@@ -198,121 +322,29 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\"}[5m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\",provider=\"$provider\"}[5m])) by (le))",
           "refId": "A",
           "legendFormat": "p95"
         },
         {
-          "expr": "histogram_quantile(0.50, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\"}[5m])) by (le))",
+          "expr": "histogram_quantile(0.50, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\",provider=\"$provider\"}[5m])) by (le))",
           "refId": "B",
           "legendFormat": "p50"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\"}[5m])) by (le))",
+          "expr": "histogram_quantile(0.99, sum(rate(meltica_provider_binance_order_latency_bucket{environment=\"$environment\",provider=\"$provider\"}[5m])) by (le))",
           "refId": "C",
           "legendFormat": "p99"
         }
       ],
-      "title": "Order Latency",
+      "title": "Report arrival delay",
       "type": "timeseries"
     },
     {
       "datasource": {
         "uid": "$datasource"
       },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 1
-              },
-              {
-                "color": "red",
-                "value": 5
-              }
-            ]
-          },
-          "unit": "short"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 18,
-        "y": 2
-      },
-      "id": 104,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ]
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(meltica_provider_binance_venue_disruptions{environment=\"$environment\"})",
-          "refId": "A"
-        }
-      ],
-      "title": "Venue Faults",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 6
-      },
-      "id": 110,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_provider_binance_events_emitted{environment=\"$environment\"}[1m])) by (event_type)",
-          "legendFormat": "{{event_type}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Events by Type",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
+      "description": "Venue error injections",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -325,85 +357,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 6
-      },
-      "id": 111,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\"}[1m])) by (symbol)",
-          "legendFormat": "{{symbol}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Orders by Symbol",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 14
-      },
-      "id": 112,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_provider_binance_orders_rejected{environment=\"$environment\"}[5m])) by (reason)",
-          "legendFormat": "{{reason}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Rejections by Reason",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 14
+        "y": 15
       },
       "id": 113,
       "options": {
@@ -418,7 +372,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_provider_binance_venue_errors{environment=\"$environment\"}[5m])) by (result)",
+          "expr": "sum(rate(meltica_provider_binance_venue_errors{environment=\"$environment\",provider=\"$provider\"}[5m])) by (result)",
           "legendFormat": "{{result}}",
           "refId": "A"
         }
@@ -430,135 +384,7 @@
       "datasource": {
         "uid": "$datasource"
       },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              },
-              {
-                "color": "green",
-                "value": 1
-              }
-            ]
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 22
-      },
-      "id": 105,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ]
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_provider_binance_balance_updates{environment=\"$environment\"}[1m]))",
-          "refId": "A"
-        }
-      ],
-      "title": "Balance Updates / sec",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "short"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 26
-      },
-      "id": 114,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(meltica_provider_binance_balance_total{environment=\"$environment\"}) by (currency)",
-          "legendFormat": "{{currency}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Total Balance by Currency",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "short"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 26
-      },
-      "id": 115,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(meltica_provider_binance_balance_available{environment=\"$environment\"}) by (currency)",
-          "legendFormat": "{{currency}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Available Balance by Currency",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "description": "Orders by side (buy/sell)",
+      "description": "REJECTED and EXPIRED execution reports only. This is not the fraction of all submitted orders.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -571,9 +397,9 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 34
+        "y": 23
       },
-      "id": 116,
+      "id": 112,
       "options": {
         "legend": {
           "displayMode": "table",
@@ -586,19 +412,19 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\"}[1m])) by (order_side)",
-          "legendFormat": "{{order_side}}",
+          "expr": "sum(rate(meltica_provider_binance_orders_rejected{environment=\"$environment\",provider=\"$provider\"}[5m])) by (reason)",
+          "legendFormat": "{{reason}}",
           "refId": "A"
         }
       ],
-      "title": "Orders by Side",
+      "title": "Rejections and expiries by reason",
       "type": "timeseries"
     },
     {
       "datasource": {
         "uid": "$datasource"
       },
-      "description": "Orders by type (limit/market)",
+      "description": "REJECTED and EXPIRED execution reports only. This is not the fraction of all submitted orders.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -611,46 +437,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 34
-      },
-      "id": 117,
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\"}[1m])) by (order_type)",
-          "legendFormat": "{{order_type}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Orders by Type",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "unit": "ops"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 42
+        "y": 23
       },
       "id": 118,
       "options": {
@@ -665,24 +452,184 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_provider_binance_orders_rejected{environment=\"$environment\"}[5m])) by (order_state)",
+          "expr": "sum(rate(meltica_provider_binance_orders_rejected{environment=\"$environment\",provider=\"$provider\"}[5m])) by (order_state)",
           "legendFormat": "{{order_state}}",
           "refId": "A"
         }
       ],
-      "title": "Rejections by State",
+      "title": "Rejections and expiries by state",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Execution reports per second, not unique orders. Submission failures without a report are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 31
+      },
+      "id": 116,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\",provider=\"$provider\"}[1m])) by (order_side)",
+          "legendFormat": "{{order_side}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Reports by side",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Execution reports per second, not unique orders. Submission failures without a report are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 31
+      },
+      "id": 117,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meltica_provider_binance_orders_received{environment=\"$environment\",provider=\"$provider\"}[1m])) by (order_type)",
+          "legendFormat": "{{order_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Reports by order type",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Units of each currency, grouped by private connection start (UTC). Only valid observations from the same gateway collection are shown. A missing collection for 90 s means unknown, not zero. Never use as spendable funds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 39
+      },
+      "id": 114,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "meltica_provider_balance_total{environment=\"$environment\",adapter=\"binance\",provider=\"$provider\"} and on (provider, environment, adapter, session, currency) (meltica_provider_balance_observed{environment=\"$environment\",adapter=\"binance\",provider=\"$provider\"} == on (environment) group_left() (meltica_gateway_observed{environment=\"$environment\"} > (time() - 90) * 1000))",
+          "legendFormat": "{{currency}} · {{session}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Balance by Currency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "description": "Units of each currency, grouped by private connection start (UTC). Only valid observations from the same gateway collection are shown. A missing collection for 90 s means unknown, not zero. Never use as spendable funds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 39
+      },
+      "id": 115,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "meltica_provider_balance_available{environment=\"$environment\",adapter=\"binance\",provider=\"$provider\"} and on (provider, environment, adapter, session, currency) (meltica_provider_balance_observed{environment=\"$environment\",adapter=\"binance\",provider=\"$provider\"} == on (environment) group_left() (meltica_gateway_observed{environment=\"$environment\"} > (time() - 90) * 1000))",
+          "legendFormat": "{{currency}} · {{session}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Available Balance by Currency",
       "type": "timeseries"
     },
     {
       "id": 200,
       "type": "stat",
-      "title": "WS Reconnects (5m)",
-      "description": "Successful and failed reconnect attempts (5m rate)",
+      "title": "WS dial attempts / s",
+      "description": "Includes the initial dial. A successful connection alone does not confirm subscriptions.",
       "gridPos": {
         "h": 4,
-        "w": 12,
-        "x": 12,
-        "y": 6
+        "w": 8,
+        "x": 0,
+        "y": 47
       },
       "datasource": {
         "uid": "$datasource"
@@ -696,34 +643,121 @@
         "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
-            "sum"
+            "last"
           ],
           "fields": ""
         },
-        "textMode": "value_and_name"
+        "textMode": "value_and_name",
+        "colorMode": "none",
+        "graphMode": "none"
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(meltica_provider_binance_ws_reconnects{environment=\"$environment\",result=\"success\"}[5m]))",
-          "legendFormat": "success"
+          "expr": "sum(rate(meltica_provider_binance_ws_reconnects{environment=\"$environment\",provider=\"$provider\",result=\"success\"}[5m]))",
+          "legendFormat": "success",
+          "instant": true,
+          "range": false
         },
         {
           "refId": "B",
-          "expr": "sum(rate(meltica_provider_binance_ws_reconnects{environment=\"$environment\",result=\"error\"}[5m]))",
-          "legendFormat": "error"
+          "expr": "sum(rate(meltica_provider_binance_ws_reconnects{environment=\"$environment\",provider=\"$provider\",result=\"error\"}[5m]))",
+          "legendFormat": "error",
+          "instant": true,
+          "range": false
         }
       ]
+    },
+    {
+      "id": 204,
+      "type": "stat",
+      "title": "Configured streams",
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 8,
+        "y": 47
+      },
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": ""
+        },
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(meltica_provider_binance_ws_configured_subscriptions{environment=\"$environment\",provider=\"$provider\"})",
+          "legendFormat": "configured",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "description": "Requested streams, including those waiting for reconnection."
+    },
+    {
+      "id": 208,
+      "type": "stat",
+      "title": "Market sockets",
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 16,
+        "y": 47
+      },
+      "datasource": {
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": ""
+        },
+        "textMode": "value",
+        "colorMode": "none",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(meltica_provider_binance_ws_connected{environment=\"$environment\",provider=\"$provider\"})",
+          "legendFormat": "connected",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "description": "Transport is open after subscription requests. A socket count is not a feed freshness check."
     },
     {
       "id": 202,
       "type": "timeseries",
       "title": "WS Message Rate by Stream",
+      "description": "Incoming websocket messages by stream type",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 51
       },
       "datasource": {
         "uid": "$datasource"
@@ -749,56 +783,21 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(meltica_provider_binance_ws_messages{environment=\"$environment\"}[1m])) by (message_type)",
+          "expr": "sum(rate(meltica_provider_binance_ws_messages{environment=\"$environment\",provider=\"$provider\"}[1m])) by (message_type)",
           "legendFormat": "{{message_type}}"
-        }
-      ]
-    },
-    {
-      "id": 204,
-      "type": "stat",
-      "title": "Active WS Subscriptions",
-      "gridPos": {
-        "h": 4,
-        "w": 12,
-        "x": 0,
-        "y": 22
-      },
-      "datasource": {
-        "uid": "$datasource"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "streams"
-        }
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "last"
-          ],
-          "fields": ""
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum(meltica_provider_binance_ws_active_subscriptions{environment=\"$environment\"})",
-          "legendFormat": "active"
         }
       ]
     },
     {
       "id": 205,
       "type": "timeseries",
-      "title": "WS Ping Latency",
+      "title": "Successful WS ping RTT · p95",
       "description": "Ping RTT p95",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 22
+        "y": 51
       },
       "datasource": {
         "uid": "$datasource"
@@ -824,7 +823,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum(rate(meltica_provider_binance_ws_ping_latency_bucket{environment=\"$environment\"}[5m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(meltica_provider_binance_ws_ping_latency_bucket{result=\"success\",environment=\"$environment\",provider=\"$provider\"}[5m])) by (le))",
           "legendFormat": "ping p95"
         }
       ]
@@ -833,6 +832,7 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Per-symbol extension event throughput",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -856,7 +856,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 51
+        "y": 59
       },
       "id": 206,
       "options": {
@@ -874,7 +874,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"binance\"}[5m])) by (symbol)",
+          "expr": "sum(rate(meltica_adapter_extension_events{environment=\"$environment\",provider=\"$provider\"}[5m])) by (symbol)",
           "legendFormat": "{{symbol}}",
           "refId": "A"
         }
@@ -886,6 +886,7 @@
       "datasource": {
         "uid": "$datasource"
       },
+      "description": "Average payload size for Binance extension events",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -909,7 +910,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 51
+        "y": 59
       },
       "id": 207,
       "options": {
@@ -927,7 +928,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"binance\"}[5m])) / clamp_min(sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"binance\"}[5m])), 1)",
+          "expr": "sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_sum{environment=\"$environment\",provider=\"$provider\"}[5m])) / (sum by (symbol)(rate(meltica_adapter_extension_payload_bytes_count{environment=\"$environment\",provider=\"$provider\"}[5m])) > 0)",
           "legendFormat": "{{symbol}}",
           "refId": "A"
         }
@@ -959,14 +960,31 @@
         "datasource": {
           "uid": "$datasource"
         },
-        "definition": "label_values(meltica_provider_binance_events_emitted, environment)",
+        "definition": "label_values(meltica_pool_capacity, environment)",
         "hide": 0,
         "includeAll": false,
         "label": "Environment",
         "multi": false,
         "name": "environment",
         "options": [],
-        "query": "label_values(meltica_provider_binance_events_emitted, environment)",
+        "query": "label_values(meltica_pool_capacity, environment)",
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {},
+        "datasource": {
+          "uid": "$datasource"
+        },
+        "definition": "label_values(meltica_provider_running{environment=\"$environment\",adapter=\"binance\"}, provider)",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Connection",
+        "multi": false,
+        "name": "provider",
+        "options": [],
+        "query": "label_values(meltica_provider_running{environment=\"$environment\",adapter=\"binance\"}, provider)",
         "refresh": 1,
         "sort": 1,
         "type": "query"
@@ -988,5 +1006,5 @@
   "timezone": "browser",
   "title": "Binance Provider Overview",
   "uid": "binance-provider-overview",
-  "version": 2
+  "version": 3
 }

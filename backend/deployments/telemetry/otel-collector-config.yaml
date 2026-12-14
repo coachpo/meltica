@@ -1,3 +1,7 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
 receivers:
   otlp:
     protocols:
@@ -7,63 +11,31 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  resourcedetection:
-    detectors: [env, system, docker]
-    timeout: 5s
-    override: false
-
-  batch:
-    timeout: 10s
-    send_batch_size: 1024
-    send_batch_max_size: 2048
-
   memory_limiter:
     check_interval: 1s
     limit_mib: 512
     spike_limit_mib: 128
-
-  resource:
-    attributes:
-      - key: service.name
-        value: meltica
-        action: upsert
-      - key: deployment.environment
-        value: development
-        action: upsert
-
+  # Gateway instruments include both namespaced and unprefixed meters.
+  # Apply the project namespace exactly once at the Prometheus boundary.
   transform:
-    error_mode: ignore
+    error_mode: propagate
     metric_statements:
-      - context: resource
-        statements:
-          - set(attributes["deployment.environment"], attributes["environment"]) where attributes["environment"] != nil
+      - replace_pattern(metric.name, "^meltica_", "")
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+    send_batch_max_size: 2048
 
 exporters:
   prometheus:
-    endpoint: "0.0.0.0:8889"
+    endpoint: 0.0.0.0:8889
     namespace: meltica
-    enable_open_metrics: true
-    resource_to_telemetry_conversion:
-      enabled: true
-    add_metric_suffixes: false
-    const_labels:
-      cluster: meltica-development
-
-  logging:
-    verbosity: detailed
-    sampling_initial: 5
-    sampling_thereafter: 200
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
 
 service:
+  extensions: [health_check]
   pipelines:
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, resourcedetection, batch, transform, resource]
-      exporters: [prometheus, logging]
-
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      address: :8888
-      level: detailed
+      processors: [memory_limiter, transform, batch]
+      exporters: [prometheus]
