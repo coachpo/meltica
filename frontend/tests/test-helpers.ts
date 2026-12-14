@@ -148,6 +148,18 @@ export async function grant(page: Page, token: string) {
   await expect(page.getByRole('button', { name: 'Access · token set' })).toBeVisible();
 }
 
+// A finished HTTP response can still be waiting for client-side parsing
+// and a zero-delay render notification. Drain only the current instant:
+// advancing first shifts the next poll and the expiry being measured.
+export async function waitForPausedRender(page: Page, ready: () => Promise<boolean>) {
+  const instant = await page.evaluate(() => Date.now());
+  await expect.poll(async () => {
+    await page.clock.runFor(0);
+    return ready();
+  }).toBe(true);
+  expect(await page.evaluate(() => Date.now())).toBe(instant);
+}
+
 export async function discard(page: Page) {
   const confirm = page.getByRole('dialog', { name: 'Unsaved changes' });
   await expect(confirm).toBeVisible();

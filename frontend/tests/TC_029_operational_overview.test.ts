@@ -1,4 +1,4 @@
-import { test, expect, BASE_URL } from './test-helpers';
+import { test, expect, BASE_URL, waitForPausedRender } from './test-helpers';
 
 test.use({
   viewport: { width: 390, height: 844 },
@@ -190,6 +190,7 @@ test('TC_029 - a cooldown deadline invalidates the last observation without pred
   const initial = status();
   await page.goto(BASE_URL);
   await (await initial).finished();
+  await waitForPausedRender(page, () => gate.filter({ hasText: 'Circuit open' }).isVisible());
   await page.clock.runFor(100);
   await expect(gate).toContainText('Circuit open');
   const cooldown = page.getByRole('link', { name: /Circuit breaker open/ });
@@ -215,6 +216,7 @@ test('TC_029 - a cooldown deadline invalidates the last observation without pred
     release();
   }
 
+  await waitForPausedRender(page, () => gate.filter({ hasText: 'No active halt' }).isVisible());
   await page.clock.runFor(100);
   await expect(gate).toContainText('No active halt');
   await expect(page.getByRole('link', { name: /Open reservations/ })).toContainText('1');

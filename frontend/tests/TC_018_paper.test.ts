@@ -1,5 +1,5 @@
 import { settlingReport, localReport } from '../src/mocks/simulations';
-import { test, expect, BASE_URL, grant } from './test-helpers';
+import { test, expect, BASE_URL, grant, waitForPausedRender } from './test-helpers';
 
 test('TC_018 - use a controlled paper stream, inspect rejection, cancel, fill and stop without a gateway order', async ({
   page,
@@ -515,8 +515,10 @@ test('TC_018 - expire a running paper quote before the next snapshot poll', asyn
   const first = response();
   await page.goto(BASE_URL + '/lab?run=' + h.id);
   await (await first).finished();
+  const panel = page.getByText('Simulated order · ' + h.key, { exact: true });
+  await waitForPausedRender(page, () => panel.isVisible());
   await page.clock.runFor(100);
-  await page.getByText('Simulated order · ' + h.key, { exact: true }).click();
+  await panel.click();
   const send = page.getByRole('button', { name: 'Submit simulated order' });
   await expect(send).toBeEnabled();
   await page.clock.fastForward(900);
@@ -530,6 +532,7 @@ test('TC_018 - expire a running paper quote before the next snapshot poll', asyn
   const second = response();
   await page.clock.fastForward(1500);
   await (await second).finished();
+  await waitForPausedRender(page, () => send.isEnabled());
   await page.clock.runFor(100);
   await expect(send).toBeEnabled();
   expect(reads).toBe(2);
