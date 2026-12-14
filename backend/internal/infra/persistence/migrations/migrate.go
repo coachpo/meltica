@@ -73,10 +73,10 @@ func Apply(ctx context.Context, dsn, migrationsDir string, logger *log.Logger) e
 }
 
 // Rollback steps the database backwards by the requested number of migrations.
-// Steps defaults to 1 when zero or negative values are supplied.
+// An invalid step count never authorizes a rollback.
 func Rollback(ctx context.Context, dsn, migrationsDir string, steps int, logger *log.Logger) error {
 	if steps <= 0 {
-		steps = 1
+		return fmt.Errorf("rollback steps must be positive")
 	}
 
 	m, cleanup, resolvedDir, err := prepareMigrator(ctx, dsn, migrationsDir, logger)

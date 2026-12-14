@@ -60,6 +60,7 @@ func RegisterFactory(reg *provider.Registry) {
 		}
 		return provider, nil
 	}, okxAdapterMetadata)
+	reg.RegisterWallet(okxPublicMetadata.identifier, []string{"api_key", "api_secret", "passphrase"}, newWallet)
 }
 
 func stringFromConfig(cfg map[string]any, key string) (string, bool) {

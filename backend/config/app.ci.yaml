@@ -1,7 +1,7 @@
 environment: ci
 
 database:
-  dsn: postgresql://postgres:root@localhost:5432/meltica?sslmode=disable
+  dsn: "" # Set DATABASE_URL or provide database.dsn in a private local file.
   maxConns: 8
   minConns: 1
   maxConnLifetime: 30m
@@ -22,8 +22,10 @@ pools:
     waitQueueSize: 2048
 
 apiServer:
-  addr: ":8880"
-  authToken: ci-placeholder-token
+  manualTransfers: false # Explicit operator transfers require a bearer token even in dev.
+  addr: "127.0.0.1:8880"
+  authToken: "" # Set MELTICA_API_AUTH_TOKEN; required outside dev.
+  allowedOrigins: ["http://127.0.0.1:3000", "http://localhost:3000"]
 
 telemetry:
   otlpEndpoint: ""
@@ -32,5 +34,5 @@ telemetry:
   enableMetrics: false
 
 strategies:
-  directory: strategies
-  requireRegistry: false
+  marketplaceGitConfig: ""
+  directory: ../data/strategies

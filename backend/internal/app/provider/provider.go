@@ -11,10 +11,10 @@ import (
 type Instance interface {
 	Name() string
 	Start(ctx context.Context) error
+	// Events closes promptly on cancellation; ownership of queued events remains with the dispatcher.
 	Events() <-chan *schema.Event
 	Errors() <-chan error
-	SubmitOrder(ctx context.Context, req schema.OrderRequest) error
 	SubscribeRoute(route dispatcher.Route) error
 	UnsubscribeRoute(route dispatcher.Route) error
-	Instruments() []schema.Instrument
+	Catalog() InstrumentCatalog
 }

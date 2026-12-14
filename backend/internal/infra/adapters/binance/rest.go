@@ -7,8 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+
+	"github.com/coachpo/meltica/internal/infra/marketwire"
 
 	json "github.com/goccy/go-json"
 
@@ -16,35 +17,26 @@ import (
 )
 
 type exchangeInfoResponse struct {
-	Symbols []exchangeInfoSymbol `json:"symbols"`
+	ExchangeFilters []marketwire.BinanceFilter `json:"exchangeFilters"`
+	Symbols         []exchangeInfoSymbol       `json:"symbols"`
 }
 
 type exchangeInfoSymbol struct {
-	Symbol                 string               `json:"symbol"`
-	Status                 string               `json:"status"`
-	BaseAsset              string               `json:"baseAsset"`
-	QuoteAsset             string               `json:"quoteAsset"`
-	BaseAssetPrecision     int                  `json:"baseAssetPrecision"`
-	QuoteAssetPrecision    int                  `json:"quotePrecision"`
-	QuoteAssetPrecisionAlt int                  `json:"quoteAssetPrecision"`
-	Filters                []exchangeInfoFilter `json:"filters"`
-	Permissions            []string             `json:"permissions"`
-	OrderTypes             []string             `json:"orderTypes"`
-	IsSpotTradingAllowed   bool                 `json:"isSpotTradingAllowed"`
-	IsMarginTradingAllowed bool                 `json:"isMarginTradingAllowed"`
-	BaseCommissionPrec     int                  `json:"baseCommissionPrecision"`
-	QuoteCommissionPrec    int                  `json:"quoteCommissionPrecision"`
-}
-
-type exchangeInfoFilter struct {
-	FilterType  string `json:"filterType"`
-	MinPrice    string `json:"minPrice"`
-	MaxPrice    string `json:"maxPrice"`
-	TickSize    string `json:"tickSize"`
-	MinQty      string `json:"minQty"`
-	MaxQty      string `json:"maxQty"`
-	StepSize    string `json:"stepSize"`
-	MinNotional string `json:"minNotional"`
+	PermissionSets         [][]string                 `json:"permissionSets"`
+	Symbol                 string                     `json:"symbol"`
+	Status                 string                     `json:"status"`
+	BaseAsset              string                     `json:"baseAsset"`
+	QuoteAsset             string                     `json:"quoteAsset"`
+	BaseAssetPrecision     int                        `json:"baseAssetPrecision"`
+	QuoteAssetPrecision    int                        `json:"quotePrecision"`
+	QuoteAssetPrecisionAlt int                        `json:"quoteAssetPrecision"`
+	Filters                []marketwire.BinanceFilter `json:"filters"`
+	Permissions            []string                   `json:"permissions"`
+	OrderTypes             []string                   `json:"orderTypes"`
+	IsSpotTradingAllowed   bool                       `json:"isSpotTradingAllowed"`
+	IsMarginTradingAllowed bool                       `json:"isMarginTradingAllowed"`
+	BaseCommissionPrec     int                        `json:"baseCommissionPrecision"`
+	QuoteCommissionPrec    int                        `json:"quoteCommissionPrecision"`
 }
 
 type depthSnapshotResponse struct {
@@ -53,12 +45,13 @@ type depthSnapshotResponse struct {
 	Asks         [][]string `json:"asks"`
 }
 
-type listenKeyResponse struct {
-	ListenKey string `json:"listenKey"`
-}
-
 type accountInfoResponse struct {
-	Balances []accountBalance `json:"balances"`
+	UID         json.Number      `json:"uid"`
+	CanTrade    *bool            `json:"canTrade"`
+	Permissions []string         `json:"permissions"`
+	AccountType string           `json:"accountType"`
+	UpdatedAt   binanceTimestamp `json:"updateTime"`
+	Balances    []accountBalance `json:"balances"`
 }
 
 type accountBalance struct {
@@ -76,7 +69,7 @@ func (p *Provider) fetchExchangeInfo(ctx context.Context) ([]schema.Instrument, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("create exchangeInfo request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request exchangeInfo: %w", err)
 	}
@@ -147,22 +140,22 @@ func (p *Provider) buildInstrument(sym exchangeInfoSymbol) (schema.Instrument, s
 	}
 
 	for _, filter := range sym.Filters {
-		switch strings.ToUpper(strings.TrimSpace(filter.FilterType)) {
+		switch strings.ToUpper(strings.TrimSpace(filter.Type)) {
 		case "PRICE_FILTER":
-			if strings.TrimSpace(filter.TickSize) != "" {
-				inst.PriceIncrement = filter.TickSize
+			if strings.TrimSpace(filter.Tick) != "" {
+				inst.PriceIncrement = filter.Tick
 			}
 		case "LOT_SIZE":
-			if strings.TrimSpace(filter.StepSize) != "" {
-				inst.QuantityIncrement = filter.StepSize
+			if strings.TrimSpace(filter.Step) != "" {
+				inst.QuantityIncrement = filter.Step
 			}
-			if strings.TrimSpace(filter.MinQty) != "" {
-				inst.MinQuantity = filter.MinQty
+			if strings.TrimSpace(filter.Min) != "" {
+				inst.MinQuantity = filter.Min
 			}
-			if strings.TrimSpace(filter.MaxQty) != "" {
-				inst.MaxQuantity = filter.MaxQty
+			if strings.TrimSpace(filter.Max) != "" {
+				inst.MaxQuantity = filter.Max
 			}
-		case "MIN_NOTIONAL":
+		case "NOTIONAL", "MIN_NOTIONAL":
 			if strings.TrimSpace(filter.MinNotional) != "" {
 				inst.MinNotional = filter.MinNotional
 			}
@@ -191,7 +184,7 @@ func (p *Provider) fetchDepthSnapshot(ctx context.Context, symbol string) (depth
 	if err != nil {
 		return depthSnapshotResponse{}, fmt.Errorf("create depth request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return depthSnapshotResponse{}, fmt.Errorf("request depth snapshot: %w", err)
 	}
@@ -208,121 +201,6 @@ func (p *Provider) fetchDepthSnapshot(ctx context.Context, symbol string) (depth
 		return depthSnapshotResponse{}, fmt.Errorf("decode depth snapshot: %w", err)
 	}
 	return snapshot, nil
-}
-
-func (p *Provider) createListenKey(ctx context.Context) (string, error) {
-	if !p.hasTradingCredentials() {
-		return "", errors.New("binance: missing api credentials for listen key")
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, p.opts.httpTimeoutDuration())
-	defer cancel()
-	endpoint := p.opts.listenKeyEndpoint()
-	if strings.TrimSpace(endpoint) == "" {
-		return "", errors.New("binance: listen key endpoint not configured")
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return "", fmt.Errorf("create listen key request: %w", err)
-	}
-	req.Header.Set("X-MBX-APIKEY", p.opts.Config.APIKey)
-	resp, err := p.httpClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("request listen key: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return "", fmt.Errorf("listen key status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var payload listenKeyResponse
-	decoder := json.NewDecoder(resp.Body)
-	if err := decoder.Decode(&payload); err != nil {
-		return "", fmt.Errorf("decode listen key: %w", err)
-	}
-	if strings.TrimSpace(payload.ListenKey) == "" {
-		return "", errors.New("binance: empty listen key")
-	}
-	return payload.ListenKey, nil
-}
-
-func (p *Provider) keepAliveListenKey(ctx context.Context, listenKey string) error {
-	if strings.TrimSpace(listenKey) == "" {
-		return errors.New("binance: empty listen key for keepalive")
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, p.opts.httpTimeoutDuration())
-	defer cancel()
-	params := url.Values{}
-	params.Set("listenKey", strings.TrimSpace(listenKey))
-	endpoint := p.opts.listenKeyEndpoint()
-	if strings.TrimSpace(endpoint) == "" {
-		return errors.New("binance: listen key endpoint not configured")
-	}
-	fullEndpoint := endpoint + "?" + params.Encode()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, fullEndpoint, nil)
-	if err != nil {
-		return fmt.Errorf("create keepalive request: %w", err)
-	}
-	req.Header.Set("X-MBX-APIKEY", p.opts.Config.APIKey)
-	resp, err := p.httpClient().Do(req)
-	if err != nil {
-		return fmt.Errorf("keepalive listen key: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("listen key keepalive status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-func (p *Provider) fetchAccountBalances(ctx context.Context) ([]accountBalance, error) {
-	if !p.hasTradingCredentials() {
-		return nil, errors.New("binance: missing api credentials for account balances")
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, p.opts.httpTimeoutDuration())
-	defer cancel()
-	params := url.Values{}
-	if p.opts.recvWindowDuration() > 0 {
-		params.Set("recvWindow", strconv.FormatInt(p.opts.recvWindowDuration().Milliseconds(), 10))
-	}
-	params.Set("timestamp", strconv.FormatInt(p.clock().UTC().UnixMilli(), 10))
-	query := params.Encode()
-	signature := signPayload(query, p.opts.Config.APISecret)
-	if query != "" {
-		query += "&"
-	}
-	query += "signature=" + signature
-	endpoint := p.opts.accountInfoEndpoint()
-	if strings.TrimSpace(endpoint) == "" {
-		return nil, errors.New("binance: account endpoint not configured")
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint+"?"+query, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create account request: %w", err)
-	}
-	req.Header.Set("X-MBX-APIKEY", p.opts.Config.APIKey)
-	resp, err := p.httpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request account: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, fmt.Errorf("account status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var payload accountInfoResponse
-	decoder := json.NewDecoder(resp.Body)
-	if err := decoder.Decode(&payload); err != nil {
-		return nil, fmt.Errorf("decode account: %w", err)
-	}
-	return payload.Balances, nil
 }
 
 func ptr[T any](v T) *T {

@@ -1,170 +1,98 @@
 package js
 
 import (
+	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/dop251/goja"
 )
 
-// Instance represents an isolated Goja VM for a strategy module.
+// Instance serializes all access to a single Goja VM. Cancellation must not
+// need the execution lock, since a callback may be occupying it indefinitely.
 type Instance struct {
-	module *Module
+	mu     sync.Mutex
+	ctx    context.Context
+	cancel context.CancelFunc
 	rt     *goja.Runtime
 	export *goja.Object
-	queue  chan func(*goja.Runtime)
-	wg     sync.WaitGroup
-	mu     sync.RWMutex
-	closed bool
-	once   sync.Once
 }
 
-// NewInstance creates an isolated runtime for the provided module.
-func NewInstance(module *Module) (*Instance, error) {
+// NewInstance evaluates a module in an isolated runtime tied to ctx.
+func NewInstance(ctx context.Context, module *Module) (*Instance, error) {
+	return newInstance(ctx, module, nil)
+}
+
+func newInstance(ctx context.Context, module *Module, configure func(*goja.Runtime)) (*Instance, error) {
 	if module == nil {
 		return nil, fmt.Errorf("strategy instance: module required")
 	}
-	rt := goja.New()
-	export, err := runModule(rt, module.Program)
-	if err != nil {
-		return nil, fmt.Errorf("strategy instance: execute %s: %w", module.Path, err)
+	i := new(Instance)
+	i.ctx, i.cancel = context.WithCancel(ctx)
+	i.rt = goja.New()
+	if configure != nil {
+		configure(i.rt)
 	}
-	instance := &Instance{
-		module: module,
-		rt:     rt,
-		export: export,
-		queue:  make(chan func(*goja.Runtime)),
-		wg:     sync.WaitGroup{},
-		mu:     sync.RWMutex{},
-		closed: false,
-		once:   sync.Once{},
-	}
-	instance.wg.Add(1)
-	go instance.loop()
-	return instance, nil
-}
-
-func (i *Instance) loop() {
-	defer i.wg.Done()
-	for cb := range i.queue {
-		func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					// goja panics when JS throws - propagate as runtime panic so callers can surface.
-					panic(rec)
-				}
-			}()
-			cb(i.rt)
-		}()
-	}
-}
-
-// Execute runs the provided function on the instance goroutine.
-func (i *Instance) Execute(fn func(rt *goja.Runtime, exports *goja.Object) (goja.Value, error)) (goja.Value, error) {
-	if i == nil {
-		return nil, fmt.Errorf("strategy instance: nil receiver")
-	}
-	if fn == nil {
-		return nil, fmt.Errorf("strategy instance: callback required")
-	}
-
-	wait := make(chan result, 1)
-
-	i.mu.RLock()
-	if i.closed {
-		i.mu.RUnlock()
-		return nil, fmt.Errorf("strategy instance: closed")
-	}
-	i.queue <- func(rt *goja.Runtime) {
-		val, err := fn(rt, i.export)
-		wait <- result{value: val, err: err}
-	}
-	i.mu.RUnlock()
-
-	outcome := <-wait
-	return outcome.value, outcome.err
-}
-
-// Call invokes the named export with the provided arguments on the instance goroutine.
-func (i *Instance) Call(function string, args ...any) (goja.Value, error) {
-	if i == nil {
-		return nil, fmt.Errorf("strategy instance: nil receiver")
-	}
-	fn := strings.TrimSpace(function)
-	if fn == "" {
-		return nil, fmt.Errorf("strategy instance: function name required")
-	}
-
-	return i.Execute(func(rt *goja.Runtime, exports *goja.Object) (goja.Value, error) {
-		value := exports.Get(fn)
-		if goja.IsUndefined(value) || goja.IsNull(value) {
-			return nil, ErrFunctionMissing
-		}
-		callable, ok := goja.AssertFunction(value)
-		if !ok {
-			return nil, fmt.Errorf("strategy instance: export %q not callable", fn)
-		}
-		params := make([]goja.Value, len(args))
-		for idx, arg := range args {
-			params[idx] = rt.ToValue(arg)
-		}
-		res, err := callable(goja.Undefined(), params...)
+	context.AfterFunc(i.ctx, func() { i.rt.Interrupt(i.ctx.Err()) })
+	_, err := i.Execute(func(rt *goja.Runtime, _ *goja.Object) (goja.Value, error) {
+		exports, err := runModule(rt, module.Program)
 		if err != nil {
 			return nil, err
 		}
-		return res, nil
+		i.export = exports
+		return exports, nil
+	})
+	if err != nil {
+		i.Close()
+		return nil, fmt.Errorf("strategy instance: execute %s: %w", module.Path, err)
+	}
+	return i, nil
+}
+
+// Execute runs fn with exclusive access to the VM. Property access can itself
+// run JavaScript, so catch exceptions from getters as well as function calls.
+func (i *Instance) Execute(fn func(*goja.Runtime, *goja.Object) (goja.Value, error)) (goja.Value, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if err := i.ctx.Err(); err != nil {
+		return nil, fmt.Errorf("strategy instance closed: %w", err)
+	}
+	var value goja.Value
+	var err error
+	if ex := i.rt.Try(func() { value, err = fn(i.rt, i.export) }); ex != nil {
+		return nil, fmt.Errorf("strategy exception: %w", ex)
+	}
+	return value, err
+}
+
+// Call invokes a named module export.
+func (i *Instance) Call(name string, args ...any) (goja.Value, error) {
+	return i.Execute(func(rt *goja.Runtime, exports *goja.Object) (goja.Value, error) {
+		return invokeFunction(rt, exports, goja.Undefined(), name, args)
 	})
 }
 
-// CallMethod invokes a method on the provided object within the instance goroutine.
-func (i *Instance) CallMethod(target *goja.Object, method string, args ...any) (goja.Value, error) {
-	if i == nil {
-		return nil, fmt.Errorf("strategy instance: nil receiver")
+// invokeFunction runs only while Execute holds the VM lock.
+func invokeFunction(rt *goja.Runtime, exports *goja.Object, receiver goja.Value, name string, args []any) (goja.Value, error) {
+	value := exports.Get(name)
+	if value == nil || goja.IsUndefined(value) || goja.IsNull(value) {
+		return nil, ErrFunctionMissing
 	}
-	if target == nil {
-		return nil, fmt.Errorf("strategy instance: target required")
+	callable, ok := goja.AssertFunction(value)
+	if !ok {
+		return nil, fmt.Errorf("strategy instance: %q not callable", name)
 	}
-	name := strings.TrimSpace(method)
-	if name == "" {
-		return nil, fmt.Errorf("strategy instance: method name required")
+	params := make([]goja.Value, len(args))
+	for j, arg := range args {
+		params[j] = rt.ToValue(arg)
 	}
-	return i.Execute(func(rt *goja.Runtime, _ *goja.Object) (goja.Value, error) {
-		value := target.Get(name)
-		if goja.IsUndefined(value) || goja.IsNull(value) {
-			return nil, ErrFunctionMissing
-		}
-		callable, ok := goja.AssertFunction(value)
-		if !ok {
-			return nil, fmt.Errorf("strategy instance: method %q not callable", name)
-		}
-		params := make([]goja.Value, len(args))
-		for idx, arg := range args {
-			params[idx] = rt.ToValue(arg)
-		}
-		return callable(target, params...)
-	})
+	return callable(receiver, params...)
 }
 
-// Close stops the instance goroutine and releases resources.
+// Close interrupts the current call and waits for it to leave the VM.
 func (i *Instance) Close() {
-	if i == nil {
-		return
-	}
-	i.once.Do(func() {
-		i.mu.Lock()
-		if i.closed {
-			i.mu.Unlock()
-			return
-		}
-		i.closed = true
-		close(i.queue)
-		i.mu.Unlock()
-		i.wg.Wait()
-	})
-}
-
-type result struct {
-	value goja.Value
-	err   error
+	i.cancel()
+	i.mu.Lock()
+	i.export = nil
+	i.mu.Unlock()
 }

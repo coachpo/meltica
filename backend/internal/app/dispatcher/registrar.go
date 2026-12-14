@@ -5,36 +5,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
+// RouteChange distinguishes normal changes from in-memory compensation
+// after an unverified write has frozen the durable configuration.
+type RouteChange struct {
+	Route       Route
+	Active      bool
+	RuntimeOnly bool
+}
+
 // ProviderRouter defines the capabilities required to activate or deactivate provider routes.
 type ProviderRouter interface {
-	ActivateRoute(ctx context.Context, route Route) error
-	DeactivateRoute(ctx context.Context, route Route) error
+	ApplyRoute(ctx context.Context, change RouteChange) error
 }
 
 // RouteDeclaration captures a lambda's routing requirement.
 type RouteDeclaration struct {
-	Type    schema.RouteType
-	Filters map[string]any
-}
-
-type lambdaRegistration struct {
-	Providers []string
-	Routes    []RouteDeclaration
+	Provider string
+	Type     schema.RouteType
+	Filters  map[string]any
 }
 
 // LambdaBatchRegistration captures a lambda registration to be applied in bulk.
 type LambdaBatchRegistration struct {
-	ID        string
-	Providers []string
-	Routes    []RouteDeclaration
+	ID     string
+	Routes []RouteDeclaration
 }
 
 // Registrar coordinates dynamic routing updates based on active lambdas.
@@ -42,16 +45,7 @@ type Registrar struct {
 	mu      sync.Mutex
 	table   *Table
 	router  ProviderRouter
-	lambdas map[string]lambdaRegistration
-
-	updates      chan struct{}
-	workerOnce   sync.Once
-	workerCtx    context.Context
-	workerCancel context.CancelFunc
-	wg           sync.WaitGroup
-
-	errMu   sync.RWMutex
-	onError func(error)
+	lambdas map[string][]RouteDeclaration
 }
 
 // NewRegistrar constructs a dynamic route registrar.
@@ -59,46 +53,15 @@ func NewRegistrar(table *Table, router ProviderRouter) *Registrar {
 	if table == nil {
 		table = NewTable()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-
-	return &Registrar{
-		mu:           sync.Mutex{},
-		table:        table,
-		router:       router,
-		lambdas:      make(map[string]lambdaRegistration),
-		updates:      make(chan struct{}, 1),
-		workerOnce:   sync.Once{},
-		workerCtx:    ctx,
-		workerCancel: cancel,
-		wg:           sync.WaitGroup{},
-		errMu:        sync.RWMutex{},
-		onError: func(err error) {
-			if err != nil {
-				log.Printf("dispatcher registrar: %v", err)
-			}
-		},
-	}
+	return &Registrar{mu: sync.Mutex{}, table: table, router: router, lambdas: make(map[string][]RouteDeclaration)}
 }
 
 // RegisterLambda declares or updates the routing requirements for a lambda instance.
-func (r *Registrar) RegisterLambda(ctx context.Context, lambdaID string, providers []string, routes []RouteDeclaration) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("register lambda context: %w", err)
-	}
-	id, reg, err := normalizeLambdaRegistration(lambdaID, providers, routes)
-	if err != nil {
-		return err
-	}
-
-	r.mu.Lock()
-	r.lambdas[id] = reg
-	r.mu.Unlock()
-
-	r.scheduleRebuild()
-	return nil
+func (r *Registrar) RegisterLambda(ctx context.Context, lambdaID string, routes []RouteDeclaration) error {
+	return r.RegisterLambdaBatch(ctx, []LambdaBatchRegistration{{ID: lambdaID, Routes: routes}})
 }
 
-// RegisterLambdaBatch stores multiple lambda registrations and schedules a single rebuild.
+// RegisterLambdaBatch returns only after all route changes are acknowledged.
 func (r *Registrar) RegisterLambdaBatch(ctx context.Context, regs []LambdaBatchRegistration) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("register lambda batch context: %w", err)
@@ -107,23 +70,35 @@ func (r *Registrar) RegisterLambdaBatch(ctx context.Context, regs []LambdaBatchR
 		return nil
 	}
 
-	normalized := make(map[string]lambdaRegistration, len(regs))
+	normalized := make(map[string][]RouteDeclaration, len(regs))
 	for i, entry := range regs {
-		id, reg, err := normalizeLambdaRegistration(entry.ID, entry.Providers, entry.Routes)
-		if err != nil {
-			return fmt.Errorf("lambda batch[%d]: %w", i, err)
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			return fmt.Errorf("lambda batch[%d]: id required", i)
 		}
-		normalized[id] = reg
+		if _, duplicate := normalized[id]; duplicate {
+			return fmt.Errorf("duplicate registration for %s", id)
+		}
+		routes := make([]RouteDeclaration, len(entry.Routes))
+		for j, route := range entry.Routes {
+			route.Provider = strings.TrimSpace(route.Provider)
+			if route.Provider == "" {
+				return fmt.Errorf("lambda %s route[%d]: provider required", id, j)
+			}
+			if err := route.Type.Validate(); err != nil {
+				return fmt.Errorf("lambda %s route[%d]: %w", id, j, err)
+			}
+			route.Filters = schema.CloneMap(route.Filters)
+			routes[j] = route
+		}
+		normalized[id] = routes
 	}
 
 	r.mu.Lock()
-	for id, reg := range normalized {
-		r.lambdas[id] = reg
-	}
-	r.mu.Unlock()
-
-	r.scheduleRebuild()
-	return nil
+	defer r.mu.Unlock()
+	next := maps.Clone(r.lambdas)
+	maps.Copy(next, normalized)
+	return r.applyRoutes(ctx, next)
 }
 
 // UnregisterLambda removes routing requirements for a lambda instance.
@@ -136,242 +111,119 @@ func (r *Registrar) UnregisterLambda(ctx context.Context, lambdaID string) error
 		return nil
 	}
 	r.mu.Lock()
-	delete(r.lambdas, lambdaID)
-	r.mu.Unlock()
-
-	r.scheduleRebuild()
-	return nil
-}
-
-func (r *Registrar) scheduleRebuild() {
-	r.startWorker()
-	select {
-	case r.updates <- struct{}{}:
-	default:
-	}
-}
-
-func (r *Registrar) startWorker() {
-	r.workerOnce.Do(func() {
-		r.wg.Add(1)
-		go r.run()
-	})
-}
-
-func (r *Registrar) run() {
-	defer r.wg.Done()
-
-	for {
-		select {
-		case <-r.workerCtx.Done():
-			return
-		case <-r.updates:
-			// coalesce bursty signals so we only rebuild once per batch.
-			for {
-				select {
-				case <-r.updates:
-					continue
-				default:
-				}
-				break
-			}
-			snapshot := r.snapshot()
-			if err := r.applyRoutes(r.workerCtx, snapshot); err != nil {
-				r.reportError(err)
-			}
-		}
-	}
-}
-
-func (r *Registrar) snapshot() map[string]lambdaRegistration {
-	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	if len(r.lambdas) == 0 {
-		return nil
-	}
-
-	out := make(map[string]lambdaRegistration, len(r.lambdas))
-	for id, reg := range r.lambdas {
-		providers := append([]string(nil), reg.Providers...)
-		copiedRoutes := make([]RouteDeclaration, len(reg.Routes))
-		for i, route := range reg.Routes {
-			copiedRoutes[i] = RouteDeclaration{
-				Type:    route.Type,
-				Filters: cloneFilterMap(route.Filters),
-			}
-		}
-		out[id] = lambdaRegistration{
-			Providers: providers,
-			Routes:    copiedRoutes,
-		}
-	}
-	return out
+	next := maps.Clone(r.lambdas)
+	delete(next, lambdaID)
+	return r.applyRoutes(ctx, next)
 }
 
-func (r *Registrar) applyRoutes(ctx context.Context, state map[string]lambdaRegistration) error {
+func (r *Registrar) applyRoutes(ctx context.Context, state map[string][]RouteDeclaration) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply routes context: %w", err)
 	}
 
 	desired := make(map[RouteKey]Route)
 
-	for _, reg := range state {
-		if len(reg.Providers) == 0 {
-			continue
+	for _, routes := range state {
+		for _, decl := range routes {
+			key := RouteKey{Provider: decl.Provider, Type: decl.Type}.normalize()
+			route := desired[key]
+			route.Provider = decl.Provider
+			route.Type = decl.Type
+			route.Filters = mergeFilters(route.Filters, decl.Filters)
+			desired[key] = route
 		}
-		for _, provider := range reg.Providers {
-			for _, decl := range reg.Routes {
-				if err := decl.Type.Validate(); err != nil {
-					return fmt.Errorf("lambda route type: %w", err)
-				}
-				key := RouteKey{Provider: provider, Type: decl.Type}.normalize()
-				route, ok := desired[key]
-				if !ok {
-					route = Route{
-						Provider: provider,
-						Type:     decl.Type,
-						WSTopics: []string{},
-						RestFns:  []RestFn{},
-						Filters:  []FilterRule{},
+	}
+
+	// Validate the full target before touching adapters. Readers see one
+	// table version even when several producers must acknowledge changes.
+	staged := NewTable()
+	for _, route := range desired {
+		if err := staged.Upsert(route); err != nil {
+			return err
+		}
+	}
+	current := r.table.Routes()
+	keys := make([]RouteKey, 0, len(current)+len(desired))
+	for key, route := range desired {
+		if prev, ok := current[key]; !ok || !EqualRoutes(prev, route) {
+			keys = append(keys, key)
+		}
+	}
+	for key := range current {
+		if _, ok := desired[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Provider != keys[j].Provider {
+			return keys[i].Provider < keys[j].Provider
+		}
+		return keys[i].Type < keys[j].Type
+	})
+	if r.router != nil {
+		for i, key := range keys {
+			if err := r.changeRoute(ctx, key, current, desired, false); err != nil {
+				cancelSafe := context.WithoutCancel(ctx)
+				for j := i - 1; j >= 0; j-- {
+					prevKey := keys[j]
+					if restoreErr := r.changeRoute(cancelSafe, prevKey, desired, current, errors.Is(err, contextstore.ErrUnverified)); restoreErr != nil {
+						err = errors.Join(err, fmt.Errorf("restore route: %w", restoreErr))
+						// Keep the last acknowledged state retryable.
+						if route, exists := desired[prevKey]; exists {
+							current[prevKey] = route
+						} else {
+							delete(current, prevKey)
+						}
+						r.table.replace(maps.Clone(current))
 					}
 				}
-				merged := mergeFilters(route.Filters, decl.Filters)
-				route.Filters = merged
-				desired[key] = route
+				return err
 			}
 		}
 	}
+	if len(keys) > 0 {
+		r.table.replace(staged.routes)
+	}
+	r.lambdas = state
+	return nil
+}
 
-	current := r.table.Routes()
+func (r *Registrar) changeRoute(ctx context.Context, key RouteKey, from, to map[RouteKey]Route, runtimeOnly bool) error {
+	route, active := to[key]
+	if !active {
+		route = from[key]
+	}
+	change := RouteChange{Route: route, Active: active, RuntimeOnly: runtimeOnly}
+	if err := r.router.ApplyRoute(ctx, change); err != nil {
+		action := "activate"
+		if !active {
+			action = "deactivate"
+		}
+		return fmt.Errorf("%s %s/%s: %w", action, route.Provider, route.Type, err)
+	}
+	return nil
+}
 
-	var errs []error
-	changed := false
-
-	// Remove obsolete routes.
-	for key, existing := range current {
-		if _, ok := desired[key]; ok {
+// Instruments returns the sorted symbols of the provider-scoped route.
+func (r Route) Instruments() []string {
+	set := make(map[string]struct{})
+	for _, filter := range r.Filters {
+		if !strings.EqualFold(filter.Field, "instrument") {
 			continue
 		}
-		if r.router != nil {
-			if err := r.router.DeactivateRoute(ctx, existing); err != nil {
-				errs = append(errs, fmt.Errorf("deactivate %s/%s: %w", existing.Provider, existing.Type, err))
-				continue
+		for _, raw := range flattenValues(filter.Value) {
+			if symbol := strings.ToUpper(strings.TrimSpace(raw)); symbol != "" {
+				set[symbol] = struct{}{}
 			}
 		}
-		r.table.Remove(existing.Provider, existing.Type)
-		changed = true
 	}
-
-	// Add or update desired routes.
-	for key, route := range desired {
-		existing, ok := current[key]
-		if ok && EqualRoutes(existing, route) {
-			continue
-		}
-		if r.router != nil {
-			if err := r.router.ActivateRoute(ctx, route); err != nil {
-				errs = append(errs, fmt.Errorf("activate %s/%s: %w", route.Provider, route.Type, err))
-				continue
-			}
-		}
-		if err := r.table.Upsert(route); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		changed = true
+	result := make([]string, 0, len(set))
+	for symbol := range set {
+		result = append(result, symbol)
 	}
-
-	if changed {
-		r.table.NextVersion()
-	}
-
-	return errors.Join(errs...)
-}
-
-// Close terminates background workers and waits for in-flight updates to finish.
-func (r *Registrar) Close() {
-	r.workerCancel()
-	r.wg.Wait()
-}
-
-// SetErrorHandler installs a callback invoked when asynchronous rebuilds fail.
-func (r *Registrar) SetErrorHandler(handler func(error)) {
-	r.errMu.Lock()
-	r.onError = handler
-	r.errMu.Unlock()
-}
-
-func (r *Registrar) reportError(err error) {
-	if err == nil {
-		return
-	}
-	r.errMu.RLock()
-	handler := r.onError
-	r.errMu.RUnlock()
-	if handler != nil {
-		handler(err)
-	}
-}
-
-func normalizeLambdaRegistration(lambdaID string, providers []string, routes []RouteDeclaration) (string, lambdaRegistration, error) {
-	lambdaID = strings.TrimSpace(lambdaID)
-	if lambdaID == "" {
-		return "", lambdaRegistration{}, fmt.Errorf("lambda id required")
-	}
-
-	normalizedProviders := normalizeProviders(providers)
-	if len(normalizedProviders) == 0 {
-		return "", lambdaRegistration{}, fmt.Errorf("providers required")
-	}
-
-	copied := make([]RouteDeclaration, len(routes))
-	for i, route := range routes {
-		if err := route.Type.Validate(); err != nil {
-			return "", lambdaRegistration{}, fmt.Errorf("lambda route[%d]: %w", i, err)
-		}
-		normalized := schema.NormalizeRouteType(route.Type)
-		copied[i] = RouteDeclaration{
-			Type:    normalized,
-			Filters: cloneFilterMap(route.Filters),
-		}
-	}
-
-	return lambdaID, lambdaRegistration{
-		Providers: normalizedProviders,
-		Routes:    copied,
-	}, nil
-}
-
-func normalizeProviders(providers []string) []string {
-	if len(providers) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(providers))
-	out := make([]string, 0, len(providers))
-	for _, raw := range providers {
-		candidate := strings.TrimSpace(raw)
-		if candidate == "" {
-			continue
-		}
-		if _, exists := seen[candidate]; exists {
-			continue
-		}
-		seen[candidate] = struct{}{}
-		out = append(out, candidate)
-	}
-	return out
-}
-
-func cloneFilterMap(filters map[string]any) map[string]any {
-	if len(filters) == 0 {
-		return nil
-	}
-	out := make(map[string]any, len(filters))
-	for k, v := range filters {
-		out[k] = v
-	}
-	return out
+	sort.Strings(result)
+	return result
 }
 
 func mergeFilters(existing []FilterRule, overrides map[string]any) []FilterRule {

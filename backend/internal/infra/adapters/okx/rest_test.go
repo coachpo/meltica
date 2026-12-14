@@ -3,19 +3,21 @@ package okx
 import (
 	"testing"
 
+	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/domain/schema"
+	"github.com/coachpo/meltica/internal/infra/marketwire"
 )
 
 func TestBuildInstrument(t *testing.T) {
-	record := instrumentRecord{
-		InstID:   "btc-usdt",
-		InstType: "SPOT",
-		BaseCcy:  "btc",
-		QuoteCcy: "usdt",
-		TickSz:   "0.1",
-		LotSz:    "0.0001",
-		MinSz:    "0.0001",
-		State:    "live",
+	record := marketwire.OKXInstrument{
+		ID:      "btc-usdt",
+		Type:    "SPOT",
+		Base:    "btc",
+		Quote:   "usdt",
+		Tick:    "0.1",
+		Step:    "0.0001",
+		Minimum: "0.0001",
+		State:   "live",
 	}
 	inst, meta, err := buildInstrument(record, "OKX")
 	if err != nil {
@@ -29,6 +31,10 @@ func TestBuildInstrument(t *testing.T) {
 	}
 	if inst.PriceIncrement != "0.1" {
 		t.Fatalf("unexpected price increment: %s", inst.PriceIncrement)
+	}
+	p := &Provider{instruments: provider.NewInstrumentCatalog([]schema.Instrument{inst})}
+	if got := p.PriceIncrement("BTC-USDT"); got != "0.1" || p.PriceIncrement("ETH-USDT") != "" {
+		t.Fatal(got)
 	}
 	if inst.QuantityIncrement != "0.0001" {
 		t.Fatalf("unexpected qty increment: %s", inst.QuantityIncrement)

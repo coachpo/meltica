@@ -18,7 +18,7 @@ import (
 )
 
 func TestSanitizedProviderSpecsRemovesSensitiveFields(t *testing.T) {
-	manager := NewManager(nil, nil, nil, nil, nil)
+	manager := NewManager(t.Context(), nil, nil, nil, nil, nil)
 
 	spec := config.ProviderSpec{
 		Name:    "binance",
@@ -80,7 +80,7 @@ func TestSanitizedProviderSpecsRemovesSensitiveFields(t *testing.T) {
 
 func TestCreatePersistsProviderSnapshot(t *testing.T) {
 	store := &recordingStore{}
-	manager := NewManager(nil, nil, nil, nil, nil, WithPersistence(store))
+	manager := NewManager(t.Context(), nil, nil, nil, nil, nil, WithPersistence(store))
 
 	spec := config.ProviderSpec{
 		Name:    "binance",
@@ -117,7 +117,7 @@ func TestManagerWarnsWhenPersistingRawSecretConfig(t *testing.T) {
 	store := &recordingStore{}
 	var logs bytes.Buffer
 	logger := log.New(&logs, "", 0)
-	manager := NewManager(nil, nil, nil, nil, logger, WithPersistence(store))
+	manager := NewManager(t.Context(), nil, nil, nil, nil, logger, WithPersistence(store))
 
 	spec := config.ProviderSpec{
 		Name:    "binance",
@@ -175,7 +175,7 @@ func TestManagerWarnsWhenPersistingRawSecretConfig(t *testing.T) {
 func TestRestoreProviderSnapshot(t *testing.T) {
 	store := &recordingStore{}
 	logger := log.New(io.Discard, "", 0)
-	manager := NewManager(nil, nil, nil, dispatcher.NewTable(), logger, WithPersistence(store))
+	manager := NewManager(t.Context(), nil, nil, nil, dispatcher.NewTable(), logger, WithPersistence(store))
 
 	snapshot := providerstore.Snapshot{
 		Name:    "binance",
@@ -187,7 +187,9 @@ func TestRestoreProviderSnapshot(t *testing.T) {
 		Status: string(StatusRunning),
 	}
 
-	manager.Restore(snapshot)
+	if err := manager.Restore(snapshot); err != nil {
+		t.Fatal(err)
+	}
 	if !manager.HasProvider("binance") {
 		t.Fatalf("expected restored provider to exist")
 	}
@@ -210,7 +212,7 @@ func TestRestoreProviderSnapshot(t *testing.T) {
 func TestStopProviderPersistsRoutes(t *testing.T) {
 	store := &recordingStore{}
 	logger := log.New(io.Discard, "", 0)
-	manager := NewManager(nil, nil, nil, dispatcher.NewTable(), logger, WithPersistence(store))
+	manager := NewManager(t.Context(), nil, nil, nil, dispatcher.NewTable(), logger, WithPersistence(store))
 
 	spec := config.ProviderSpec{
 		Name:    "binance",
@@ -282,7 +284,7 @@ func TestStartProviderAsyncTransitionsToRunning(t *testing.T) {
 	})
 
 	logger := log.New(io.Discard, "", 0)
-	manager := NewManager(registry, nil, nil, dispatcher.NewTable(), logger)
+	manager := NewManager(t.Context(), registry, nil, nil, dispatcher.NewTable(), logger)
 
 	spec := config.ProviderSpec{
 		Name:    "stub",
@@ -304,7 +306,7 @@ func TestStartProviderAsyncTransitionsToRunning(t *testing.T) {
 		t.Fatalf("expected provider not running after create")
 	}
 
-	if _, err := manager.StartProviderAsync("stub"); err != nil {
+	if _, err := manager.StartProviderAsync("stub", nil); err != nil {
 		t.Fatalf("start async: %v", err)
 	}
 
@@ -341,7 +343,7 @@ func TestStartProviderAsyncFailureRecordsError(t *testing.T) {
 	})
 
 	logger := log.New(io.Discard, "", 0)
-	manager := NewManager(registry, nil, nil, dispatcher.NewTable(), logger)
+	manager := NewManager(t.Context(), registry, nil, nil, dispatcher.NewTable(), logger)
 
 	spec := config.ProviderSpec{
 		Name:    "failing",
@@ -356,7 +358,7 @@ func TestStartProviderAsyncFailureRecordsError(t *testing.T) {
 		t.Fatalf("create provider: %v", err)
 	}
 
-	if _, err := manager.StartProviderAsync("failing"); err != nil {
+	if _, err := manager.StartProviderAsync("failing", nil); err != nil {
 		t.Fatalf("start async: %v", err)
 	}
 
@@ -384,16 +386,13 @@ type testProviderInstance struct {
 	name string
 }
 
-func (i *testProviderInstance) Name() string                    { return i.name }
-func (i *testProviderInstance) Start(ctx context.Context) error { return nil }
-func (i *testProviderInstance) Events() <-chan *schema.Event    { return nil }
-func (i *testProviderInstance) Errors() <-chan error            { return nil }
-func (i *testProviderInstance) SubmitOrder(ctx context.Context, req schema.OrderRequest) error {
-	return nil
-}
+func (i *testProviderInstance) Name() string                                  { return i.name }
+func (i *testProviderInstance) Start(ctx context.Context) error               { return nil }
+func (i *testProviderInstance) Events() <-chan *schema.Event                  { return nil }
+func (i *testProviderInstance) Errors() <-chan error                          { return nil }
 func (i *testProviderInstance) SubscribeRoute(route dispatcher.Route) error   { return nil }
 func (i *testProviderInstance) UnsubscribeRoute(route dispatcher.Route) error { return nil }
-func (i *testProviderInstance) Instruments() []schema.Instrument              { return nil }
+func (i *testProviderInstance) Catalog() InstrumentCatalog                    { return InstrumentCatalog{} }
 
 type recordingStore struct {
 	saved       []providerstore.Snapshot
@@ -440,4 +439,50 @@ func (r *recordingStore) DeleteRoutes(ctx context.Context, provider string) erro
 		delete(r.savedRoutes, provider)
 	}
 	return nil
+}
+
+type failingStopStore struct {
+	recordingStore
+	offline bool
+}
+
+func (s *failingStopStore) SaveProvider(ctx context.Context, snapshot providerstore.Snapshot) error {
+	if s.offline {
+		return errors.New("db offline")
+	}
+	return s.recordingStore.SaveProvider(ctx, snapshot)
+}
+func TestProviderStopFailureIsVisibleAndRetriable(t *testing.T) {
+	ctx := t.Context()
+	registry := NewRegistry()
+	registry.Register("local", func(context.Context, *pool.PoolManager, map[string]any) (Instance, error) {
+		return &testProviderInstance{name: "a"}, nil
+	})
+	store := new(failingStopStore)
+	m := NewManager(ctx, registry, nil, nil, nil, nil, WithPersistence(store))
+	spec := config.ProviderSpec{Name: "a", Adapter: "local", Config: map[string]any{}}
+	first, err := m.Create(ctx, spec, true)
+	if err != nil || first.Revision == "" || first.ExecutionReady {
+		t.Fatal(first, err)
+	}
+	store.offline = true
+	if _, err := m.StopProvider("a"); err == nil {
+		t.Fatal("hidden stop failure")
+	}
+	d, ok := m.ProviderMetadataFor("a")
+	if !ok || d.Running || !d.PendingStop || !m.ProviderMetadataSnapshot()[0].PendingStop {
+		t.Fatal(d)
+	}
+	if _, err := m.StartProvider(ctx, "a"); !errors.Is(err, ErrStopPending) {
+		t.Fatal(err)
+	}
+	store.offline = false
+	d, err = m.StopProvider("a")
+	if err != nil || d.PendingStop || d.Revision != first.Revision {
+		t.Fatal(d, err)
+	}
+	d, err = m.Update(ctx, spec, false)
+	if err != nil || d.Revision == first.Revision {
+		t.Fatal("configuration replacement not observable", err)
+	}
 }

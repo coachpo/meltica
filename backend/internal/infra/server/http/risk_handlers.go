@@ -1,128 +1,144 @@
 package httpserver
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
-	json "github.com/goccy/go-json"
+	"github.com/coachpo/meltica/internal/app/provider"
+	execution "github.com/coachpo/meltica/internal/app/spot"
+
+	"github.com/coachpo/meltica/internal/domain/spot"
 
 	"github.com/coachpo/meltica/internal/app/risk"
-	"github.com/coachpo/meltica/internal/infra/config"
+
+	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
 func (s *httpServer) getRiskLimits(w http.ResponseWriter, _ *http.Request) {
-	limits := s.manager.RiskLimits()
-	writeJSON(w, http.StatusOK, map[string]any{"limits": riskConfigFromLimits(limits)})
+	limits, state := s.manager.RiskSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"limits": limits, "state": state, "manualControl": s.manualGate})
 }
 
 func (s *httpServer) updateRiskLimits(w http.ResponseWriter, r *http.Request) {
-	limitRequestBody(w, r)
-	cfg, err := decodeRiskConfig(r)
+	var cfg schema.RiskConfig
+	err := decodeBody(r, &cfg, false)
 	if err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	limits, err := s.manager.ApplyRiskConfig(cfg)
+	_, err = s.manager.ApplyRiskConfig(cfg)
 	if err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "limits": riskConfigFromLimits(limits)})
+	limits, state := s.manager.RiskSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "limits": limits, "state": state, "manualControl": s.manualGate})
 }
 
-func decodeRiskConfig(r *http.Request) (config.RiskConfig, error) {
-	defer func() {
-		_ = r.Body.Close()
-	}()
-	var cfg config.RiskConfig
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&cfg); err != nil {
-		return cfg, fmt.Errorf("decode payload: %w", err)
+func (s *httpServer) halt(w http.ResponseWriter, r *http.Request) {
+	if !s.manualGate {
+		writeError(w, http.StatusForbidden, "configure gateway authentication before controlling the order gate")
+		return
 	}
-	cfg.MaxPositionSize = strings.TrimSpace(cfg.MaxPositionSize)
-	cfg.MaxNotionalValue = strings.TrimSpace(cfg.MaxNotionalValue)
-	cfg.NotionalCurrency = strings.TrimSpace(cfg.NotionalCurrency)
-	if len(cfg.AllowedOrderTypes) > 0 {
-		normalized := make([]string, 0, len(cfg.AllowedOrderTypes))
-		seen := make(map[string]struct{}, len(cfg.AllowedOrderTypes))
-		for _, ot := range cfg.AllowedOrderTypes {
-			trimmed := strings.TrimSpace(ot)
-			if trimmed == "" {
-				continue
-			}
-			key := strings.ToLower(trimmed)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			normalized = append(normalized, trimmed)
+	var input struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := decodeBody(r, &input, false); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if !input.Confirm {
+		writeError(w, 400, "confirm the halt of new orders")
+		return
+	}
+	state, err := s.manager.HaltOrders()
+	writeGate(w, state, err)
+}
+func (s *httpServer) resume(w http.ResponseWriter, r *http.Request) {
+	if !s.manualGate {
+		writeError(w, http.StatusForbidden, "configure gateway authentication before controlling the order gate")
+		return
+	}
+	var input struct {
+		Confirm  bool   `json:"confirm"`
+		Revision string `json:"revision"`
+	}
+	if err := decodeBody(r, &input, false); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if !input.Confirm || input.Revision == "" {
+		writeError(w, 400, "confirm the reviewed halt revision")
+		return
+	}
+	if r.Context().Err() != nil {
+		writeError(w, http.StatusRequestTimeout, "request canceled")
+		return
+	}
+	if !s.requireReview(w, r) {
+		return
+	}
+	state, err := s.manager.ResumeOrders(input.Revision)
+	writeGate(w, state, err)
+}
+func writeGate(w http.ResponseWriter, state risk.State, err error) {
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, state)
+	case errors.Is(err, risk.ErrGateChanged), errors.Is(err, risk.ErrInvalidResume):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusServiceUnavailable, risk.ErrGateStorage.Error())
+	}
+}
+
+func (s *httpServer) reconcileOrders(w http.ResponseWriter, r *http.Request) {
+	if !s.manualGate {
+		writeError(w, http.StatusForbidden, "configure gateway authentication before reconciling orders")
+		return
+	}
+	var input struct {
+		Provider string `json:"provider"`
+		Revision string `json:"revision"`
+		Confirm  bool   `json:"confirm"`
+	}
+	if err := decodeBody(r, &input, false); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	name := strings.TrimSpace(input.Provider)
+	if name == "" || input.Revision == "" || !input.Confirm {
+		writeError(w, http.StatusBadRequest, "confirm a provider for reconciliation")
+		return
+	}
+	if s.providers == nil || !s.providers.HasProvider(name) {
+		writeError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+	venue, err := s.providers.ReviewedSpot(name, input.Revision)
+	if err != nil {
+		if errors.Is(err, provider.ErrProviderNotRunning) {
+			writeError(w, http.StatusConflict, "running spot provider required")
+		} else {
+			writeError(w, http.StatusConflict, "gateway state changed; review this action again")
 		}
-		cfg.AllowedOrderTypes = normalized
+		return
 	}
-	if err := validateRiskConfig(cfg); err != nil {
-		return cfg, err
-	}
-	return cfg, nil
-}
-
-func riskConfigFromLimits(limits risk.Limits) config.RiskConfig {
-	allowed := make([]string, 0, len(limits.AllowedOrderTypes))
-	for _, ot := range limits.AllowedOrderTypes {
-		allowed = append(allowed, string(ot))
-	}
-	cooldown := ""
-	if limits.CircuitBreaker.Cooldown > 0 {
-		cooldown = limits.CircuitBreaker.Cooldown.String()
-	}
-	return config.RiskConfig{
-		MaxPositionSize:     limits.MaxPositionSize.String(),
-		MaxNotionalValue:    limits.MaxNotionalValue.String(),
-		NotionalCurrency:    limits.NotionalCurrency,
-		OrderThrottle:       limits.OrderThrottle,
-		OrderBurst:          limits.OrderBurst,
-		MaxConcurrentOrders: limits.MaxConcurrentOrders,
-		PriceBandPercent:    limits.PriceBandPercent,
-		AllowedOrderTypes:   allowed,
-		KillSwitchEnabled:   limits.KillSwitchEnabled,
-		MaxRiskBreaches:     limits.MaxRiskBreaches,
-		CircuitBreaker: config.CircuitBreakerConfig{
-			Enabled:   limits.CircuitBreaker.Enabled,
-			Threshold: limits.CircuitBreaker.Threshold,
-			Cooldown:  cooldown,
-		},
-	}
-}
-
-func parseRiskConfigLimits(cfg config.RiskConfig) (risk.Limits, error) {
-	limits, err := risk.ParseLimits(riskLimitsConfigFromConfig(cfg))
-	if err != nil {
-		return risk.Limits{}, fmt.Errorf("parse risk config: %w", err)
-	}
-	return limits, nil
-}
-
-func validateRiskConfig(cfg config.RiskConfig) error {
-	_, err := parseRiskConfigLimits(cfg)
-	return err
-}
-
-func riskLimitsConfigFromConfig(cfg config.RiskConfig) risk.LimitsConfig {
-	return risk.LimitsConfig{
-		MaxPositionSize:     cfg.MaxPositionSize,
-		MaxNotionalValue:    cfg.MaxNotionalValue,
-		NotionalCurrency:    cfg.NotionalCurrency,
-		OrderThrottle:       cfg.OrderThrottle,
-		OrderBurst:          cfg.OrderBurst,
-		MaxConcurrentOrders: cfg.MaxConcurrentOrders,
-		PriceBandPercent:    cfg.PriceBandPercent,
-		AllowedOrderTypes:   cfg.AllowedOrderTypes,
-		KillSwitchEnabled:   cfg.KillSwitchEnabled,
-		MaxRiskBreaches:     cfg.MaxRiskBreaches,
-		CircuitBreaker: risk.CircuitBreakerConfig{
-			Enabled:   cfg.CircuitBreaker.Enabled,
-			Threshold: cfg.CircuitBreaker.Threshold,
-			Cooldown:  cfg.CircuitBreaker.Cooldown,
-		},
+	result, err := s.manager.ReconcileOrders(r.Context(), name, venue)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, struct {
+			execution.Result
+			Revision string `json:"revision"`
+			Checked  int64  `json:"checked"`
+		}{Result: result, Revision: input.Revision, Checked: time.Now().UnixMilli()})
+	case errors.Is(err, spot.ErrPrivate):
+		writeError(w, http.StatusConflict, "running spot provider required")
+	case errors.Is(err, spot.ErrAccount):
+		writeError(w, http.StatusBadGateway, "account identity unverified")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "order reconciliation unavailable")
 	}
 }

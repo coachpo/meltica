@@ -1,10 +1,30 @@
 package schema
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrOrderOutcomeUnknown means the venue may have accepted the order.
+// Keep its risk reservation until a definitive report arrives.
+var ErrOrderOutcomeUnknown = errors.New("order outcome unknown")
+
+// Signal binds a strategy callback to its originating feed and event time.
+// These fields are copied before entering the VM; scripts cannot choose a newer stamp.
+type Signal struct {
+	Symbol   string
+	Provider string
+	At       time.Time
+	Feed     EventType
+	Stream   uint64
+	Private  uint64
+}
 
 // OrderRequest represents an order submission from a consumer.
 type OrderRequest struct {
 	returned      bool
+	Signal        Signal    `json:"-"`
+	GateVersion   uint64    `json:"-"`
 	ClientOrderID string    `json:"clientOrderId"`
 	ConsumerID    string    `json:"consumerId"`
 	Provider      string    `json:"provider"`
@@ -22,16 +42,10 @@ func (o *OrderRequest) Reset() {
 	if o == nil {
 		return
 	}
-	o.ClientOrderID = ""
-	o.ConsumerID = ""
-	o.Provider = ""
-	o.Symbol = ""
-	o.Side = ""
-	o.OrderType = ""
-	o.Price = nil
-	o.Quantity = ""
-	o.TIF = ""
-	o.Timestamp = time.Time{}
+	returned := o.returned
+	var empty OrderRequest
+	*o = empty
+	o.returned = returned
 }
 
 // SetReturned toggles the pool ownership flag.

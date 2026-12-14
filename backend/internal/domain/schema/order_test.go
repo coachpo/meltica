@@ -8,6 +8,7 @@ import (
 func TestOrderRequestReset(t *testing.T) {
 	price := "50000.00"
 	order := &OrderRequest{
+		Signal: Signal{Provider: "binance", Stream: 4, Private: 5, At: time.Now()}, GateVersion: 7,
 		ClientOrderID: "order-123",
 		ConsumerID:    "consumer-1",
 		Provider:      "binance",
@@ -20,6 +21,9 @@ func TestOrderRequestReset(t *testing.T) {
 	}
 
 	order.Reset()
+	if order.Signal != (Signal{}) || order.GateVersion != 0 {
+		t.Fatal("reused signal authorization")
+	}
 
 	if order.ClientOrderID != "" {
 		t.Errorf("ClientOrderID not reset, got %q", order.ClientOrderID)

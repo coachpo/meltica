@@ -13,6 +13,7 @@ import (
 	"github.com/coachpo/meltica/internal/domain/outboxstore"
 	"github.com/coachpo/meltica/internal/infra/persistence/postgres/sqlc"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -49,52 +50,78 @@ func (s *OutboxStore) ensureQueries() (*sqlc.Queries, error) {
 	return s.queries, nil
 }
 
-// Enqueue inserts a new event into the outbox.
-func (s *OutboxStore) Enqueue(ctx context.Context, evt outboxstore.Event) (outboxstore.EventRecord, error) {
-	q, err := s.ensureQueries()
+// Enqueue persists one handoff in a single statement. The database, not
+// RETURNING order or consecutive sequence numbers, assigns each ID.
+func (s *OutboxStore) Enqueue(ctx context.Context, events ...outboxstore.Event) ([]int64, error) {
+	if _, err := s.ensureQueries(); err != nil {
+		return nil, err
+	}
+	n := len(events)
+	positions := make(map[string]int, n)
+	args := sqlc.EnqueueEventsParams{
+		Kinds: make([]string, n), Identifiers: make([]string, n), EventTypes: make([]string, n),
+		Payloads: make([]string, n), Headers: make([]string, n), Available: make([]pgtype.Timestamptz, n),
+	}
+	for i, e := range events {
+		args.Kinds[i] = strings.TrimSpace(e.AggregateType)
+		id := strings.TrimSpace(e.AggregateID)
+		args.Identifiers[i] = id
+		args.EventTypes[i] = strings.TrimSpace(e.EventType)
+		args.Payloads[i] = strings.TrimSpace(string(e.Payload))
+		if args.Kinds[i] == "" || id == "" || args.EventTypes[i] == "" || args.Payloads[i] == "" {
+			return nil, fmt.Errorf("outbox store: aggregate type, id, event type and payload required: %w", outboxstore.ErrInvalidBatch)
+		}
+		if _, exists := positions[id]; exists {
+			return nil, fmt.Errorf("outbox store: repeated aggregate id: %w", outboxstore.ErrInvalidBatch)
+		}
+		positions[id] = i
+		headers, err := encodeMap(e.Headers)
+		if err != nil {
+			return nil, fmt.Errorf("outbox store: encode headers: %w: %w", err, outboxstore.ErrInvalidBatch)
+		}
+		args.Headers[i] = string(headers)
+		at := e.AvailableAt
+		if at.IsZero() {
+			at = time.Now()
+		}
+		args.Available[i] = pgtype.Timestamptz{Time: at, InfinityModifier: pgtype.Finite, Valid: true}
+	}
+	// Acquire explicitly: a pool outage before the first statement must
+	// not turn a single failed attempt into a loss of the remaining trades.
+	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
-		return outboxstore.EventRecord{}, err
+		return nil, fmt.Errorf("outbox store: acquire: %w: %w", err, outboxstore.ErrNotSent)
 	}
-	aggregateType := strings.TrimSpace(evt.AggregateType)
-	if aggregateType == "" {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: aggregate type required")
-	}
-	aggregateID := strings.TrimSpace(evt.AggregateID)
-	if aggregateID == "" {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: aggregate id required")
-	}
-	eventType := strings.TrimSpace(evt.EventType)
-	if eventType == "" {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: event type required")
-	}
-	payload := strings.TrimSpace(string(evt.Payload))
-	if payload == "" {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: payload required")
-	}
-	headers, err := encodeMap(evt.Headers)
+	defer conn.Release()
+	rows, err := sqlc.New(conn).EnqueueEvents(ctx, args)
 	if err != nil {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: encode headers: %w", err)
+		if pgconn.SafeToRetry(err) {
+			return nil, fmt.Errorf("outbox store: send: %w: %w", err, outboxstore.ErrNotSent)
+		}
+		// SQLSTATE class 22 is a server-side data exception. A transport
+		// failure or an incomplete reply is not proof of rollback.
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) && strings.HasPrefix(pg.Code, "22") {
+			return nil, fmt.Errorf("outbox store: enqueue: %w: %w", err, outboxstore.ErrInvalidBatch)
+		}
+		return nil, fmt.Errorf("outbox store: enqueue: %w", err)
 	}
-	availableAt := evt.AvailableAt
-	if availableAt.IsZero() {
-		availableAt = time.Now()
+	return matchOutboxIDs(positions, rows)
+}
+
+func matchOutboxIDs(positions map[string]int, rows []sqlc.EnqueueEventsRow) ([]int64, error) {
+	ids := make([]int64, len(positions))
+	for _, row := range rows {
+		i, ok := positions[row.AggregateID]
+		if !ok || ids[i] != 0 || row.ID == 0 {
+			return nil, fmt.Errorf("outbox store: unmatched enqueue result")
+		}
+		ids[i] = row.ID
 	}
-	record, err := q.EnqueueEvent(ctx, sqlc.EnqueueEventParams{
-		AggregateType: aggregateType,
-		AggregateID:   aggregateID,
-		EventType:     eventType,
-		Payload:       []byte(payload),
-		Headers:       headers,
-		AvailableAt: pgtype.Timestamptz{
-			Time:             availableAt,
-			InfinityModifier: pgtype.Finite,
-			Valid:            true,
-		},
-	})
-	if err != nil {
-		return outboxstore.EventRecord{}, fmt.Errorf("outbox store: enqueue: %w", err)
+	if len(ids) != len(rows) {
+		return nil, fmt.Errorf("outbox store: incomplete enqueue result")
 	}
-	return convertOutboxRecord(record)
+	return ids, nil
 }
 
 // ClaimPending atomically claims replay-ready events for one replay worker lease.
@@ -148,14 +175,31 @@ func (s *OutboxStore) ClaimPending(ctx context.Context, limit int, lease time.Du
 	return records, nil
 }
 
-// MarkDelivered flags a stored event as successfully published.
-func (s *OutboxStore) MarkDelivered(ctx context.Context, id int64) error {
+// MarkDelivered confirms a set of published rows without reopening quarantined rows.
+func (s *OutboxStore) MarkDelivered(ctx context.Context, ids ...int64) error {
 	q, err := s.ensureQueries()
 	if err != nil {
 		return err
 	}
-	if _, err := q.MarkEventDelivered(ctx, id); err != nil {
+	n, err := q.MarkEventsDelivered(ctx, ids)
+	if err != nil {
 		return fmt.Errorf("outbox store: mark delivered: %w", err)
+	}
+	if n != int64(len(ids)) {
+		return fmt.Errorf("outbox store: confirmed %d of %d markers: %w", n, len(ids), pgx.ErrNoRows)
+	}
+	return nil
+}
+
+// Quarantine retains contradictory evidence outside the delivery queue.
+// A stale attempt cannot reopen an already delivered or quarantined row.
+func (s *OutboxStore) Quarantine(ctx context.Context, id int64, lastError string) error {
+	q, err := s.ensureQueries()
+	if err != nil {
+		return err
+	}
+	if err := q.QuarantineEvent(ctx, sqlc.QuarantineEventParams{ID: id, LastError: strings.TrimSpace(lastError)}); err != nil {
+		return fmt.Errorf("outbox store: quarantine: %w", err)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -85,7 +86,7 @@ func (u *revisionUsage) snapshot() RevisionUsageSummary {
 	out := RevisionUsageSummary{
 		Strategy:  u.strategy,
 		Hash:      u.hash,
-		Instances: nil,
+		Instances: []string{},
 		Count:     len(u.instances),
 		FirstSeen: u.firstSeen,
 		LastSeen:  u.lastSeen,
@@ -159,12 +160,6 @@ func (m *Manager) markInstanceStoppedLocked(revisionKey, instanceID string) {
 	}
 }
 
-func (m *Manager) revisionUsageSummary(spec config.LambdaSpec) *RevisionUsageSummary {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.revisionUsageSummaryLocked(spec)
-}
-
 func (m *Manager) revisionUsageSummaryLocked(spec config.LambdaSpec) *RevisionUsageSummary {
 	strategy, hash, key := revisionSignatureForSpec(spec)
 	if usage, ok := m.revisionUsage[key]; ok {
@@ -174,7 +169,7 @@ func (m *Manager) revisionUsageSummaryLocked(spec config.LambdaSpec) *RevisionUs
 	summary := RevisionUsageSummary{
 		Strategy:  strategy,
 		Hash:      hash,
-		Instances: nil,
+		Instances: []string{},
 		Count:     0,
 		FirstSeen: time.Time{},
 		LastSeen:  time.Time{},
@@ -217,13 +212,7 @@ func (m *Manager) revisionUsageSnapshotLocked() []RevisionUsageSummary {
 func (m *Manager) RevisionUsageSnapshot() []RevisionUsageSummary {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	snapshot := m.revisionUsageSnapshotLocked()
-	if len(snapshot) == 0 {
-		return nil
-	}
-	out := make([]RevisionUsageSummary, len(snapshot))
-	copy(out, snapshot)
-	return out
+	return m.revisionUsageSnapshotLocked()
 }
 
 func revisionSignatureForSpec(spec config.LambdaSpec) (strategy string, hash string, key string) {
@@ -243,10 +232,6 @@ func normalizeRevisionHash(hash string) string {
 
 func buildRevisionKey(strategy, hash string) string {
 	return strategy + revisionKeySeparator + hash
-}
-
-func normalizeSelector(selector string) string {
-	return strings.ToLower(strings.TrimSpace(selector))
 }
 
 func cloneRevisionUsage(src *RevisionUsageSummary) *RevisionUsageSummary {
@@ -269,7 +254,7 @@ func convertModuleUsageSnapshots(usages []RevisionUsageSummary) []js.ModuleUsage
 		snapshot := js.ModuleUsageSnapshot{
 			Name:      usage.Strategy,
 			Hash:      usage.Hash,
-			Instances: append([]string(nil), usage.Instances...),
+			Instances: append([]string{}, usage.Instances...),
 			Count:     usage.Count,
 			FirstSeen: usage.FirstSeen,
 			LastSeen:  usage.LastSeen,
@@ -281,40 +266,27 @@ func convertModuleUsageSnapshots(usages []RevisionUsageSummary) []js.ModuleUsage
 
 // RevisionUsageFor returns usage metadata for the specified strategy revision.
 func (m *Manager) RevisionUsageFor(strategy, hash string) RevisionUsageSummary {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.usageForLocked(strategy, hash)
+}
+
+func (m *Manager) usageForLocked(strategy, hash string) RevisionUsageSummary {
 	spec := config.LambdaSpec{
+		OriginID:        "",
 		ID:              "",
-		Strategy:        config.LambdaStrategySpec{Identifier: strategy, Config: nil, Selector: "", Tag: "", Hash: hash},
+		Strategy:        config.LambdaStrategySpec{Identifier: strategy, Config: nil, Selector: "", Tag: "", Hash: hash, Contract: 0},
 		ProviderSymbols: nil,
 		Providers:       nil,
 	}
-	summary := m.revisionUsageSummary(spec)
-	if summary == nil {
-		return RevisionUsageSummary{
-			Strategy:  normalizeStrategyName(strategy),
-			Hash:      normalizeRevisionHash(hash),
-			Instances: nil,
-			Count:     0,
-			FirstSeen: time.Time{},
-			LastSeen:  time.Time{},
-			IsRunning: false,
-		}
-	}
-	cloned := cloneRevisionUsage(summary)
-	if cloned == nil {
-		var empty RevisionUsageSummary
-		return empty
-	}
-	return *cloned
+	return *m.revisionUsageSummaryLocked(spec)
 }
 
-// RevisionInstances returns instance summaries pinned to the specified revision.
-func (m *Manager) RevisionInstances(strategy, hash string, includeStopped bool) []InstanceSummary {
+func (m *Manager) revisionInstancesLocked(strategy, hash string, includeStopped bool) []InstanceSummary {
 	normalizedStrategy := normalizeStrategyName(strategy)
 	normalizedHash := normalizeRevisionHash(hash)
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
+	counts := m.riskManager.Reservations()
 	out := make([]InstanceSummary, 0)
 	for id, spec := range m.specs {
 		specStrategy := normalizeStrategyName(spec.Strategy.Identifier)
@@ -327,7 +299,7 @@ func (m *Manager) RevisionInstances(strategy, hash string, includeStopped bool) 
 			continue
 		}
 		usage := m.revisionUsageSummaryLocked(spec)
-		out = append(out, summaryOf(spec, running, usage))
+		out = append(out, summaryOf(spec, running, m.pendingStops[id], counts[spec.OriginID], usage))
 	}
 	if len(out) == 0 {
 		return nil
@@ -345,11 +317,17 @@ func (m *Manager) RevisionUsageDetail(selector string, includeStopped bool) (Rev
 		var empty RevisionUsageSummary
 		return empty, "", nil, err
 	}
-	summary := m.RevisionUsageFor(resolution.Name, resolution.Hash)
-	canonical := canonicalSelector(selector, resolution)
-	if canonical == "" {
-		canonical = selector
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	summary := m.usageForLocked(resolution.Name, resolution.Hash)
+	ref, err := js.ParseSelector(selector)
+	if err != nil {
+		return summary, "", nil, fmt.Errorf("usage selector: %w", err)
 	}
-	instances := m.RevisionInstances(resolution.Name, resolution.Hash, includeStopped)
+	if ref.Name == "" {
+		ref.Name = resolution.Name
+	}
+	canonical := ref.String()
+	instances := m.revisionInstancesLocked(resolution.Name, resolution.Hash, includeStopped)
 	return summary, canonical, instances, nil
 }

@@ -2,14 +2,15 @@ package config
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
 // ProviderSpec describes a single provider instance and its configuration payload.
 type ProviderSpec struct {
-	Name    string
-	Adapter string
-	Config  map[string]any
+	Name    string         `json:"name"`
+	Adapter string         `json:"adapter"`
+	Config  map[string]any `json:"config"`
 }
 
 // BuildProviderSpecs converts provider entries from the application configuration into provider specifications.
@@ -54,6 +55,7 @@ func BuildProviderSpecs(providers map[Provider]map[string]any) ([]ProviderSpec, 
 			config[k] = v
 		}
 		config["provider_name"] = name
+		config["identifier"] = canonical
 
 		specs = append(specs, ProviderSpec{
 			Name:    name,
@@ -61,5 +63,6 @@ func BuildProviderSpecs(providers map[Provider]map[string]any) ([]ProviderSpec, 
 			Config:  config,
 		})
 	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
 	return specs, nil
 }

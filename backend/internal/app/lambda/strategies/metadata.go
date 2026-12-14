@@ -41,13 +41,16 @@ func WithDryRunField(fields []ConfigField) []ConfigField {
 	return append(out, dryRunConfigField)
 }
 
-// CloneConfigFields returns a shallow copy of the provided configuration fields.
+// CloneConfigFields isolates mutable JSON defaults as well as the field list.
 func CloneConfigFields(fields []ConfigField) []ConfigField {
 	if len(fields) == 0 {
 		return nil
 	}
 	out := make([]ConfigField, len(fields))
-	copy(out, fields)
+	for i, field := range fields {
+		out[i] = field
+		out[i].Default = schema.CloneValue(field.Default)
+	}
 	return out
 }
 

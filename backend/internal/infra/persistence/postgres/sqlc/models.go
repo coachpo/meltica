@@ -54,6 +54,68 @@ type Execution struct {
 	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
 }
 
+type InternalTransfer struct {
+	RequestID   pgtype.UUID `db:"request_id" json:"request_id"`
+	Terms       []byte      `db:"terms" json:"terms"`
+	OwnerKey    string      `db:"owner_key" json:"owner_key"`
+	ClaimHash   string      `db:"claim_hash" json:"claim_hash"`
+	RequestedMs int64       `db:"requested_ms" json:"requested_ms"`
+	UpdatedMs   int64       `db:"updated_ms" json:"updated_ms"`
+	State       string      `db:"state" json:"state"`
+	VenueID     string      `db:"venue_id" json:"venue_id"`
+	Code        string      `db:"code" json:"code"`
+	Version     int64       `db:"version" json:"version"`
+}
+
+type MarketBreak struct {
+	InstrumentKey string `db:"instrument_key" json:"instrument_key"`
+	Feed          string `db:"feed" json:"feed"`
+	FirstID       int64  `db:"first_id" json:"first_id"`
+	LastID        int64  `db:"last_id" json:"last_id"`
+	StartMs       int64  `db:"start_ms" json:"start_ms"`
+	EndMs         int64  `db:"end_ms" json:"end_ms"`
+}
+
+type MarketCapture struct {
+	InstrumentKey string `db:"instrument_key" json:"instrument_key"`
+	Feed          string `db:"feed" json:"feed"`
+	Sequence      int64  `db:"sequence" json:"sequence"`
+}
+
+type MarketCoverage struct {
+	InstrumentKey string                                       `db:"instrument_key" json:"instrument_key"`
+	Feed          string                                       `db:"feed" json:"feed"`
+	Covered       pgtype.Multirange[pgtype.Range[pgtype.Int8]] `db:"covered" json:"covered"`
+}
+
+type MarketEvent struct {
+	InstrumentKey string `db:"instrument_key" json:"instrument_key"`
+	Feed          string `db:"feed" json:"feed"`
+	Sequence      int64  `db:"sequence" json:"sequence"`
+	EventMs       int64  `db:"event_ms" json:"event_ms"`
+	ReceivedMs    int64  `db:"received_ms" json:"received_ms"`
+	Origin        string `db:"origin" json:"origin"`
+	Price         string `db:"price" json:"price"`
+	Quantity      string `db:"quantity" json:"quantity"`
+	Side          string `db:"side" json:"side"`
+	OpenPx        string `db:"open_px" json:"open_px"`
+	HighPx        string `db:"high_px" json:"high_px"`
+	LowPx         string `db:"low_px" json:"low_px"`
+	FirstID       string `db:"first_id" json:"first_id"`
+	LastID        string `db:"last_id" json:"last_id"`
+}
+
+type MarketInstrument struct {
+	InstrumentKey string `db:"instrument_key" json:"instrument_key"`
+	Venue         string `db:"venue" json:"venue"`
+	Segment       string `db:"segment" json:"segment"`
+	Family        string `db:"family" json:"family"`
+	NativeID      string `db:"native_id" json:"native_id"`
+	Definition    []byte `db:"definition" json:"definition"`
+	ObservedMs    int64  `db:"observed_ms" json:"observed_ms"`
+	Listed        bool   `db:"listed" json:"listed"`
+}
+
 type Order struct {
 	ID                 pgtype.UUID        `db:"id" json:"id"`
 	ProviderID         int64              `db:"provider_id" json:"provider_id"`
@@ -72,6 +134,17 @@ type Order struct {
 	Metadata           []byte             `db:"metadata" json:"metadata"`
 	CreatedAt          pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	OwnerKey           string             `db:"owner_key" json:"owner_key"`
+}
+
+type OrderGate struct {
+	Singleton     bool   `db:"singleton" json:"singleton"`
+	Latch         string `db:"latch" json:"latch"`
+	Breaches      int64  `db:"breaches" json:"breaches"`
+	CooldownUntil string `db:"cooldown_until" json:"cooldown_until"`
+	Revision      string `db:"revision" json:"revision"`
+	Dirty         bool   `db:"dirty" json:"dirty"`
+	Pending       []byte `db:"pending" json:"pending"`
 }
 
 type Provider struct {
@@ -97,6 +170,13 @@ type ProviderRoute struct {
 	UpdatedAt  pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
+type SimulationRun struct {
+	RunID     pgtype.UUID `db:"run_id" json:"run_id"`
+	StartedMs int64       `db:"started_ms" json:"started_ms"`
+	Summary   []byte      `db:"summary" json:"summary"`
+	Report    []byte      `db:"report" json:"report"`
+}
+
 type StrategyInstance struct {
 	ID                 pgtype.UUID        `db:"id" json:"id"`
 	StrategyIdentifier string             `db:"strategy_identifier" json:"strategy_identifier"`
@@ -108,4 +188,27 @@ type StrategyInstance struct {
 	CreatedAt          pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 	InstanceID         string             `db:"instance_id" json:"instance_id"`
+	RetiredAt          pgtype.Timestamptz `db:"retired_at" json:"retired_at"`
+}
+
+type StrategySource struct {
+	SourceID      pgtype.UUID `db:"source_id" json:"source_id"`
+	RepositoryUrl string      `db:"repository_url" json:"repository_url"`
+	RequestedRef  string      `db:"requested_ref" json:"requested_ref"`
+	GitRef        string      `db:"git_ref" json:"git_ref"`
+	DisplayName   string      `db:"display_name" json:"display_name"`
+	CommitID      string      `db:"commit_id" json:"commit_id"`
+	SyncedMs      int64       `db:"synced_ms" json:"synced_ms"`
+	SyncError     string      `db:"sync_error" json:"sync_error"`
+	SyncRevision  int64       `db:"sync_revision" json:"sync_revision"`
+}
+
+type StrategySourceRevision struct {
+	SourceID pgtype.UUID `db:"source_id" json:"source_id"`
+	Name     string      `db:"name" json:"name"`
+	Hash     string      `db:"hash" json:"hash"`
+	Tag      string      `db:"tag" json:"tag"`
+	Contract int32       `db:"contract" json:"contract"`
+	Aliases  []string    `db:"aliases" json:"aliases"`
+	Script   []byte      `db:"script" json:"script"`
 }

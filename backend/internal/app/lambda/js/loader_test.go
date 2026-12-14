@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,9 @@ func writeRegistry(t *testing.T, root, name, tag, path string) {
     "hashes": {
       "sha256:%[3]s": {
         "tag": "%s",
-        "path": "%s"
+        "path": "%s",
+        "contract": 1,
+        "origin": {"kind":"local"}
       }
     }
   }
@@ -156,7 +159,7 @@ func TestInstanceCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get module: %v", err)
 	}
-	instance, err := NewInstance(module)
+	instance, err := NewInstance(t.Context(), module)
 	if err != nil {
 		t.Fatalf("NewInstance: %v", err)
 	}
@@ -212,7 +215,7 @@ func TestDeleteIgnoresUnregisteredFiles(t *testing.T) {
 	if err := loader.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
-	if err := loader.Delete("noop"); !errors.Is(err, ErrModuleNotFound) {
+	if err := loader.Delete("noop", t.Context().Err); !errors.Is(err, ErrModuleNotFound) {
 		t.Fatalf("expected ErrModuleNotFound deleting unregistered file, got %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -235,14 +238,7 @@ module.exports = {
   // missing closing braces
 `
 	path := filepath.Join(dir, "broken.js")
-	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
-		t.Fatalf("write module: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat module: %v", err)
-	}
-	if _, err := compileModule(path, info); err == nil {
+	if _, err := compileModule(t.Context(), path, []byte(source)); err == nil {
 		t.Fatalf("expected compile error")
 	} else {
 		diagErr, ok := AsDiagnosticError(err)
@@ -276,14 +272,7 @@ module.exports = {
 };
 `
 	path := filepath.Join(dir, "missing.js")
-	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
-		t.Fatalf("write module: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat module: %v", err)
-	}
-	if _, err := compileModule(path, info); err == nil {
+	if _, err := compileModule(t.Context(), path, []byte(source)); err == nil {
 		t.Fatalf("expected metadata error when metadata export missing")
 	} else {
 		diagErr, ok := AsDiagnosticError(err)
@@ -315,14 +304,7 @@ module.exports = {
 };
 `
 	path := filepath.Join(dir, "validator.js")
-	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
-		t.Fatalf("write module: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat module: %v", err)
-	}
-	if _, err := compileModule(path, info); err == nil {
+	if _, err := compileModule(t.Context(), path, []byte(source)); err == nil {
 		t.Fatalf("expected metadata validation error")
 	} else {
 		diagErr, ok := AsDiagnosticError(err)
@@ -365,14 +347,7 @@ module.exports = {
 };
 `
 	path := filepath.Join(dir, "threshold.js")
-	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
-		t.Fatalf("write module: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat module: %v", err)
-	}
-	module, err := compileModule(path, info)
+	module, err := compileModule(t.Context(), path, []byte(source))
 	if err != nil {
 		t.Fatalf("compileModule: %v", err)
 	}
@@ -521,7 +496,7 @@ func TestWriteWithRegistryCreatesVersionedLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	if err := loader.Write([]byte(sampleModule)); err != nil {
+	if _, err := loader.Store(t.Context(), []byte(sampleModule), Upload{}); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
 
@@ -536,7 +511,7 @@ func TestWriteWithRegistryCreatesVersionedLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read registry: %v", err)
 	}
-	var reg registry
+	var reg RegistrySnapshot
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("unmarshal registry: %v", err)
 	}
@@ -574,7 +549,7 @@ func TestDeleteWithRegistrySelector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	if err := loader.Delete("noop:v1.0.0"); err != nil {
+	if err := loader.Delete("noop:v1.0.0", t.Context().Err); err != nil {
 		t.Fatalf("Delete by tag: %v", err)
 	}
 
@@ -587,7 +562,7 @@ func TestDeleteWithRegistrySelector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read registry: %v", err)
 	}
-	var reg registry
+	var reg RegistrySnapshot
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("unmarshal registry: %v", err)
 	}
@@ -605,15 +580,12 @@ func TestStoreAllowsTagReassignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	first, err := loader.Store([]byte(sampleModule), ModuleWriteOptions{PromoteLatest: true})
+	first, err := loader.Store(t.Context(), []byte(sampleModule), Upload{})
 	if err != nil {
 		t.Fatalf("Store v1: %v", err)
 	}
 	updatedSource := strings.Replace(sampleModule, "\"ok\"", "\"updated\"", 1)
-	second, err := loader.Store([]byte(updatedSource), ModuleWriteOptions{PromoteLatest: true})
-	if err != nil {
-		t.Fatalf("Store updated: %v", err)
-	}
+	second := reviewedUpload(t, loader, []byte(updatedSource), Upload{MoveTag: true})
 	if first.Hash == second.Hash {
 		t.Fatalf("expected distinct hashes for updated module")
 	}
@@ -621,7 +593,7 @@ func TestStoreAllowsTagReassignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read registry: %v", err)
 	}
-	var reg registry
+	var reg RegistrySnapshot
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("decode registry: %v", err)
 	}
@@ -658,7 +630,7 @@ func TestAssignTagUpdatesSummariesWithoutRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveReference noop: %v", err)
 	}
-	if _, err := loader.AssignTag("noop", "prod", resolution.Hash); err != nil {
+	if _, err := loader.AssignTag("noop", "prod", resolution.Hash, TagReview{Verify: t.Context().Err}); err != nil {
 		t.Fatalf("AssignTag prod: %v", err)
 	}
 	modules := loader.List()
@@ -672,7 +644,7 @@ func TestAssignTagUpdatesSummariesWithoutRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read registry: %v", err)
 	}
-	var reg registry
+	var reg RegistrySnapshot
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("decode registry: %v", err)
 	}
@@ -690,33 +662,30 @@ func TestDeleteTagGuardRails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	first, err := loader.Store([]byte(sampleModule), ModuleWriteOptions{PromoteLatest: true})
+	first, err := loader.Store(t.Context(), []byte(sampleModule), Upload{})
 	if err != nil {
 		t.Fatalf("Store v1: %v", err)
 	}
 	v2Source := strings.Replace(sampleModule, "tag: \"v1.0.0\"", "tag: \"v2.0.0\"", 1)
 	v2Source = strings.Replace(v2Source, "No operation strategy", "Updated release", 1)
-	second, err := loader.Store([]byte(v2Source), ModuleWriteOptions{PromoteLatest: true})
-	if err != nil {
-		t.Fatalf("Store v2: %v", err)
-	}
-	if _, err := loader.AssignTag(first.Name, "prod", second.Hash); err != nil {
+	second := reviewedUpload(t, loader, []byte(v2Source), Upload{MoveLatest: true})
+	if _, err := loader.AssignTag(first.Name, "prod", second.Hash, TagReview{Verify: t.Context().Err}); err != nil {
 		t.Fatalf("AssignTag prod -> v2: %v", err)
 	}
-	if _, err := loader.DeleteTag(first.Name, "latest"); err == nil {
+	if _, err := loader.DeleteTag(first.Name, "latest", false, t.Context().Err); err == nil {
 		t.Fatalf("expected error deleting latest tag")
 	}
-	if _, err := loader.DeleteTag(first.Name, first.Tag); err == nil {
+	if _, err := loader.DeleteTag(first.Name, first.Tag, false, t.Context().Err); err == nil {
 		t.Fatalf("expected error deleting sole selector for %s", first.Hash)
 	}
-	if _, err := loader.DeleteTag(first.Name, "prod"); err != nil {
+	if _, err := loader.DeleteTag(first.Name, "prod", false, t.Context().Err); err != nil {
 		t.Fatalf("DeleteTag prod: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "registry.json"))
 	if err != nil {
 		t.Fatalf("read registry: %v", err)
 	}
-	var reg registry
+	var reg RegistrySnapshot
 	if err := json.Unmarshal(data, &reg); err != nil {
 		t.Fatalf("decode registry: %v", err)
 	}
@@ -807,40 +776,23 @@ func TestLoaderRegistrySnapshot(t *testing.T) {
 	}
 }
 
-func TestCloneTagsWithFallback(t *testing.T) {
-	tests := []struct {
-		name     string
-		src      []string
-		fallback string
-		want     []string
-	}{
-		{
-			name:     "inject fallback when tags empty",
-			fallback: "v1.0.0",
-			want:     []string{"v1.0.0"},
-		},
-		{
-			name:     "dedupe source and fallback",
-			src:      []string{"latest", "v1.0.0", "", "LATEST"},
-			fallback: "v1.0.0",
-			want:     []string{"latest", "v1.0.0"},
-		},
-		{
-			name: "no tags when both empty",
-			want: []string{},
-		},
+func TestSummaryShowsOnlyActualCaseSensitiveAliases(t *testing.T) {
+	l := newRegistryLoader(t)
+	res := storeModule(t, l, sampleModule)
+	if err := l.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := cloneTagsWithFallback(tt.src, tt.fallback)
-			if len(got) != len(tt.want) {
-				t.Fatalf("expected %v, got %v", tt.want, got)
-			}
-			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Fatalf("expected %v, got %v", tt.want, got)
-				}
-			}
-		})
+	if _, err := l.AssignTag("noop", "LATEST", res.Hash, TagReview{Verify: t.Context().Err}); err != nil {
+		t.Fatal(err)
+	}
+	mod, err := l.Module("noop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(mod.Tags, "latest") || !slices.Contains(mod.Tags, "LATEST") {
+		t.Fatalf("alias lost: %v", mod.Tags)
+	}
+	if filepath.IsAbs(mod.Path) || filepath.IsAbs(mod.Revisions[0].Path) {
+		t.Fatal("host filesystem paths must not be public")
 	}
 }

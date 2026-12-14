@@ -2,6 +2,8 @@ package eventbus
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +115,7 @@ func TestMemoryBusSubscribeAndPublish(t *testing.T) {
 	defer cancel()
 
 	// Subscribe
-	subID, eventsCh, err := bus.Subscribe(ctx, schema.EventTypeTrade)
+	subID, inbox, err := bus.Subscribe(ctx, schema.EventTypeTrade)
 	if err != nil {
 		t.Fatalf("Subscribe() error = %v", err)
 	}
@@ -135,20 +137,16 @@ func TestMemoryBusSubscribeAndPublish(t *testing.T) {
 		t.Fatalf("Publish() error = %v", err)
 	}
 
-	// Receive
-	select {
-	case received := <-eventsCh:
-		if received == nil {
-			t.Fatal("received nil event")
-		}
-		if received.EventID != expectedEventID {
-			t.Errorf("expected EventID %s, got %s", expectedEventID, received.EventID)
-		}
-		// Recycle the received event
-		poolMgr.ReturnEventInst(received)
-	case <-time.After(1 * time.Second):
-		t.Fatal("timeout waiting for event")
+	wait, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	received, err := inbox.Next(wait)
+	if err != nil || received == nil {
+		t.Fatalf("missing event: %v", err)
 	}
+	if received.EventID != expectedEventID {
+		t.Errorf("expected EventID %s, got %s", expectedEventID, received.EventID)
+	}
+	poolMgr.ReturnEventInst(received)
 }
 
 func TestMemoryBusSubscribeEmptyType(t *testing.T) {
@@ -168,21 +166,17 @@ func TestMemoryBusUnsubscribe(t *testing.T) {
 	defer bus.Close()
 
 	ctx := context.Background()
-	subID, eventsCh, err := bus.Subscribe(ctx, schema.EventTypeTrade)
+	subID, inbox, err := bus.Subscribe(ctx, schema.EventTypeTrade)
 	if err != nil {
 		t.Fatalf("Subscribe() error = %v", err)
 	}
 
 	bus.Unsubscribe(subID)
 
-	// Channel should be closed
-	select {
-	case _, ok := <-eventsCh:
-		if ok {
-			t.Error("expected channel to be closed")
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Error("timeout waiting for channel close")
+	wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if e, err := inbox.Next(wait); !errors.Is(err, io.EOF) || e != nil {
+		t.Fatalf("expected closed subscription, got %v, %v", e, err)
 	}
 }
 
@@ -190,20 +184,17 @@ func TestMemoryBusClose(t *testing.T) {
 	bus := NewMemoryBus(MemoryConfig{BufferSize: 10})
 
 	ctx := context.Background()
-	_, eventsCh, err := bus.Subscribe(ctx, schema.EventTypeTrade)
+	_, inbox, err := bus.Subscribe(ctx, schema.EventTypeTrade)
 	if err != nil {
 		t.Fatalf("Subscribe() error = %v", err)
 	}
 
 	bus.Close()
 
-	select {
-	case _, ok := <-eventsCh:
-		if ok {
-			t.Fatal("expected channel to be closed after bus close")
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("timeout waiting for channel close after bus close")
+	wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if e, err := inbox.Next(wait); !errors.Is(err, io.EOF) || e != nil {
+		t.Fatalf("expected closed subscription after bus close: %v, %v", e, err)
 	}
 }
 
@@ -230,7 +221,7 @@ func TestMemoryBusBackpressureDropsOldestEvent(t *testing.T) {
 	}()
 
 	ctx := context.Background()
-	subID, eventsCh, err := bus.Subscribe(ctx, schema.EventTypeTrade)
+	subID, inbox, err := bus.Subscribe(ctx, schema.EventTypeTrade)
 	if err != nil {
 		t.Fatalf("Subscribe() error = %v", err)
 	}
@@ -251,29 +242,23 @@ func TestMemoryBusBackpressureDropsOldestEvent(t *testing.T) {
 		}
 	}
 
-	select {
-	case received, ok := <-eventsCh:
-		if !ok {
-			t.Fatal("subscription closed before receiving backpressure survivor")
-		}
-		if received.EventID != "newest" {
-			t.Fatalf("expected newest event to survive backpressure, got %s", received.EventID)
-		}
-		poolMgr.ReturnEventInst(received)
-	case <-time.After(1 * time.Second):
-		t.Fatal("timeout waiting for backpressure survivor")
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	received, err := inbox.Next(wait)
+	if err != nil {
+		t.Fatalf("missing backpressure survivor: %v", err)
 	}
-
-	select {
-	case unexpected, ok := <-eventsCh:
-		if ok {
-			if unexpected != nil {
-				poolMgr.ReturnEventInst(unexpected)
-			}
-			t.Fatal("expected drop-oldest policy to leave only the newest event buffered")
-		}
-		t.Fatal("subscription closed unexpectedly after backpressure assertion")
-	default:
+	if received.EventID != "newest" {
+		t.Fatalf("expected newest event to survive backpressure, got %s", received.EventID)
+	}
+	poolMgr.ReturnEventInst(received)
+	if inbox.Pending() != 0 {
+		t.Fatal("expected drop-oldest policy to leave only the newest event buffered")
+	}
+	idle, end := context.WithTimeout(ctx, time.Millisecond)
+	defer end()
+	if extra, err := inbox.Next(idle); extra != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected open, empty subscription: %v %v", extra, err)
 	}
 }
 
@@ -313,32 +298,17 @@ func TestMemoryBusMultipleSubscribers(t *testing.T) {
 		t.Fatalf("Publish() error = %v", err)
 	}
 
-	// Both should receive
-	timeout := time.After(1 * time.Second)
-	received1 := false
-	received2 := false
-
-	for !received1 || !received2 {
-		select {
-		case evt := <-ch1:
-			if evt != nil && evt.EventID == expectedEventID {
-				received1 = true
-				poolMgr.ReturnEventInst(evt)
-			}
-		case evt := <-ch2:
-			if evt != nil && evt.EventID == expectedEventID {
-				received2 = true
-				poolMgr.ReturnEventInst(evt)
-			}
-		case <-timeout:
-			if !received1 {
-				t.Error("subscriber 1 did not receive event")
-			}
-			if !received2 {
-				t.Error("subscriber 2 did not receive event")
-			}
-			return
+	wait, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	for i, sub := range []*Subscription{ch1, ch2} {
+		evt, err := sub.Next(wait)
+		if err != nil || evt == nil {
+			t.Fatalf("subscriber %d did not receive event: %v", i, err)
 		}
+		if evt.EventID != expectedEventID {
+			t.Errorf("subscriber %d received %q", i, evt.EventID)
+		}
+		poolMgr.ReturnEventInst(evt)
 	}
 }
 

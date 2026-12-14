@@ -8,17 +8,18 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coachpo/meltica/internal/app/risk"
+	"github.com/coachpo/meltica/internal/app/spot"
 	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/domain/schema"
+	checks "github.com/coachpo/meltica/internal/domain/spot"
 	"github.com/coachpo/meltica/internal/infra/bus/eventbus"
 	"github.com/coachpo/meltica/internal/infra/pool"
-	"github.com/shopspring/decimal"
 	"github.com/sourcegraph/conc"
 )
 
@@ -59,50 +60,32 @@ type ExtensionEventConsumer interface {
 	OnExtensionEvent(ctx context.Context, evt *schema.Event, payload any)
 }
 
-// MarketState represents the current market state for a symbol.
-type MarketState struct {
-	LastPrice float64
-	BidPrice  float64
-	AskPrice  float64
-	Spread    float64
-	SpreadPct float64
-	UpdatedAt time.Time
-}
-
 // BaseLambda provides the core infrastructure for trading lambdas.
 // Extend this by embedding it in your custom lambda and providing a TradingStrategy.
 type BaseLambda struct {
-	id                string
-	config            Config
-	bus               eventbus.Bus
-	orderSubmitter    OrderSubmitter
-	orderStore        orderstore.Store
-	pools             *pool.PoolManager
-	logger            *log.Logger
-	strategy          TradingStrategy
-	riskManager       *risk.Manager
-	baseCurrency      string
-	quoteCurrency     string
+	id             string
+	config         Config
+	bus            eventbus.Bus
+	orderSubmitter OrderSubmitter
+	orderStore     orderstore.Store
+	pools          *pool.PoolManager
+	logger         *log.Logger
+	strategy       TradingStrategy
+	riskManager    *risk.Manager
+
 	providerSet       map[string]struct{}
 	providerSymbols   map[string]map[string]struct{}
-	defaultSymbols    map[string]string
-	allSymbols        map[string]struct{}
-	globalPrimary     string
-	balanceCurrencies map[string]struct{}
-
-	// Market state (thread-safe via atomic)
-	lastPrice atomic.Value // float64
-	bidPrice  atomic.Value // float64
-	askPrice  atomic.Value // float64
-
-	// Trading state
-	tradingActive atomic.Bool
-	orderCount    atomic.Int64
-	dryRun        atomic.Bool
+	balanceCurrencies map[string]map[string]struct{}
+	marketMu          sync.RWMutex
+	markets           map[schema.MarketKey]MarketState
+	active            atomic.Bool
+	orderCount        atomic.Int64
 }
 
 // Config defines configuration for a lambda trading bot instance.
 type Config struct {
+	QuoteSource     func(provider string) QuoteSource
+	OriginID        string
 	Providers       []string
 	ProviderSymbols map[string][]string
 	DryRun          bool
@@ -110,51 +93,28 @@ type Config struct {
 
 // OrderSubmitter defines the interface for submitting orders to a provider.
 type OrderSubmitter interface {
-	SubmitOrder(ctx context.Context, req schema.OrderRequest) error
+	Prepare(ctx context.Context, req schema.OrderRequest) (spot.Admission, error)
 }
 
 // NewBaseLambda creates a new base lambda with the provided strategy.
 func NewBaseLambda(id string, config Config, bus eventbus.Bus, orderSubmitter OrderSubmitter, pools *pool.PoolManager, strategy TradingStrategy, riskManager *risk.Manager, orderStore orderstore.Store) *BaseLambda {
-	config.Providers = normalizeProviders(config.Providers)
-	config.ProviderSymbols = normalizeProviderSymbols(config.ProviderSymbols)
 	providerSet := make(map[string]struct{}, len(config.Providers))
 	for _, provider := range config.Providers {
 		providerSet[provider] = struct{}{}
 	}
-	globalPrimary := primarySymbolFromConfig(config.Providers, config.ProviderSymbols)
-	if id == "" {
-		id = buildLambdaID(config.Providers, config.ProviderSymbols)
-	}
-	var providerSymbolSets map[string]map[string]struct{}
-	defaultSymbols := make(map[string]string, len(config.ProviderSymbols))
-	allSymbols := make(map[string]struct{})
-	if len(config.ProviderSymbols) > 0 {
-		providerSymbolSets = make(map[string]map[string]struct{}, len(config.ProviderSymbols))
-		for provider, symbols := range config.ProviderSymbols {
-			set := make(map[string]struct{}, len(symbols))
-			for _, sym := range symbols {
-				set[sym] = struct{}{}
-				allSymbols[sym] = struct{}{}
-			}
-			providerSymbolSets[provider] = set
-			if len(symbols) > 0 {
-				defaultSymbols[provider] = symbols[0]
-			}
+	instruments := make(map[string]map[string]struct{}, len(config.ProviderSymbols))
+	currencies := make(map[string]map[string]struct{}, len(config.ProviderSymbols))
+	for name, symbols := range config.ProviderSymbols {
+		instruments[name] = make(map[string]struct{}, len(symbols))
+		currencies[name] = make(map[string]struct{})
+		for _, symbol := range symbols {
+			instruments[name][symbol] = struct{}{}
 		}
-		for _, provider := range config.Providers {
-			if _, ok := providerSymbolSets[provider]; !ok {
-				providerSymbolSets[provider] = make(map[string]struct{})
-			}
+		for _, asset := range schema.ScopeCurrencies(symbols) {
+			currencies[name][asset] = struct{}{}
 		}
 	}
-	if globalPrimary == "" {
-		for sym := range allSymbols {
-			globalPrimary = sym
-			break
-		}
-	}
-
-	lambda := &BaseLambda{
+	return &BaseLambda{
 		id:                id,
 		config:            config,
 		bus:               bus,
@@ -164,154 +124,14 @@ func NewBaseLambda(id string, config Config, bus eventbus.Bus, orderSubmitter Or
 		logger:            log.New(os.Stdout, "", log.LstdFlags),
 		strategy:          strategy,
 		riskManager:       riskManager,
-		baseCurrency:      "",
-		quoteCurrency:     "",
 		providerSet:       providerSet,
-		providerSymbols:   providerSymbolSets,
-		defaultSymbols:    defaultSymbols,
-		allSymbols:        allSymbols,
-		globalPrimary:     globalPrimary,
-		balanceCurrencies: make(map[string]struct{}),
-		lastPrice:         atomic.Value{},
-		bidPrice:          atomic.Value{},
-		askPrice:          atomic.Value{},
-		tradingActive:     atomic.Bool{},
+		providerSymbols:   instruments,
+		balanceCurrencies: currencies,
+		marketMu:          sync.RWMutex{},
+		markets:           make(map[schema.MarketKey]MarketState),
+		active:            atomic.Bool{},
 		orderCount:        atomic.Int64{},
-		dryRun:            atomic.Bool{},
 	}
-
-	if lambda.globalPrimary != "" {
-		if base, quote, err := schema.InstrumentCurrencies(lambda.globalPrimary); err == nil {
-			lambda.baseCurrency = strings.ToUpper(base)
-			lambda.quoteCurrency = strings.ToUpper(quote)
-		} else {
-			lambda.logger.Printf("[%s] unable to derive currencies from symbol %q: %v", lambda.id, lambda.globalPrimary, err)
-		}
-	}
-	for sym := range lambda.allSymbols {
-		if base, quote, err := schema.InstrumentCurrencies(sym); err == nil {
-			if trimmed := strings.ToUpper(strings.TrimSpace(base)); trimmed != "" {
-				lambda.balanceCurrencies[trimmed] = struct{}{}
-			}
-			if trimmed := strings.ToUpper(strings.TrimSpace(quote)); trimmed != "" {
-				lambda.balanceCurrencies[trimmed] = struct{}{}
-			}
-		}
-	}
-
-	lambda.lastPrice.Store(float64(0))
-	lambda.bidPrice.Store(float64(0))
-	lambda.askPrice.Store(float64(0))
-	lambda.tradingActive.Store(false)
-	lambda.dryRun.Store(config.DryRun)
-
-	return lambda
-}
-
-func buildLambdaID(providers []string, providerSymbols map[string][]string) string {
-	primary := strings.TrimSpace(primarySymbolFromConfig(providers, providerSymbols))
-	if len(providers) == 0 {
-		if primary == "" {
-			return "lambda-unassigned"
-		}
-		return fmt.Sprintf("lambda-%s", primary)
-	}
-	joined := strings.Join(providers, "-")
-	if primary == "" {
-		return fmt.Sprintf("lambda-%s", joined)
-	}
-	return fmt.Sprintf("lambda-%s-%s", primary, joined)
-}
-
-func normalizeProviders(providers []string) []string {
-	if len(providers) == 0 {
-		return nil
-	}
-	set := make(map[string]struct{}, len(providers))
-	out := make([]string, 0, len(providers))
-	for _, raw := range providers {
-		candidate := strings.TrimSpace(raw)
-		if candidate == "" {
-			continue
-		}
-		if _, seen := set[candidate]; seen {
-			continue
-		}
-		set[candidate] = struct{}{}
-		out = append(out, candidate)
-	}
-	return out
-}
-
-func normalizeProviderSymbols(input map[string][]string) map[string][]string {
-	if len(input) == 0 {
-		return nil
-	}
-	out := make(map[string][]string, len(input))
-	for rawProvider, symbols := range input {
-		provider := strings.TrimSpace(rawProvider)
-		if provider == "" {
-			continue
-		}
-		if len(symbols) == 0 {
-			out[provider] = nil
-			continue
-		}
-		seen := make(map[string]struct{}, len(symbols))
-		normalized := make([]string, 0, len(symbols))
-		for _, raw := range symbols {
-			symbol := strings.ToUpper(strings.TrimSpace(raw))
-			if symbol == "" {
-				continue
-			}
-			if _, exists := seen[symbol]; exists {
-				continue
-			}
-			seen[symbol] = struct{}{}
-			normalized = append(normalized, symbol)
-		}
-		if len(normalized) == 0 {
-			out[provider] = nil
-		} else {
-			out[provider] = normalized
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func copyProviderSymbolMap(src map[string][]string) map[string][]string {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(map[string][]string, len(src))
-	for provider, symbols := range src {
-		if len(symbols) == 0 {
-			dst[provider] = nil
-			continue
-		}
-		copied := make([]string, len(symbols))
-		copy(copied, symbols)
-		dst[provider] = copied
-	}
-	return dst
-}
-
-func primarySymbolFromConfig(providers []string, providerSymbols map[string][]string) string {
-	for _, provider := range providers {
-		symbols := providerSymbols[provider]
-		if len(symbols) > 0 {
-			return symbols[0]
-		}
-	}
-	for _, symbols := range providerSymbols {
-		if len(symbols) > 0 {
-			return symbols[0]
-		}
-	}
-	return ""
 }
 
 // Start begins consuming market data and executing trading logic.
@@ -323,44 +143,21 @@ func (l *BaseLambda) Start(ctx context.Context) (<-chan error, error) {
 		ctx = context.Background()
 	}
 
-	eventTypes := []schema.EventType{
-		schema.EventTypeTrade,
-		schema.EventTypeTicker,
-		schema.EventTypeBookSnapshot,
-		schema.EventTypeExecReport,
-		schema.EventTypeKlineSummary,
-		schema.EventTypeInstrumentUpdate,
-		schema.EventTypeBalanceUpdate,
-		schema.EventTypeRiskControl,
-	}
-	seenEvents := make(map[schema.EventType]struct{}, len(eventTypes))
-	for _, typ := range eventTypes {
-		seenEvents[typ] = struct{}{}
-	}
-	if l.strategy != nil {
-		for _, requested := range l.strategy.SubscribedEvents() {
-			normalized := schema.EventType(strings.TrimSpace(string(requested)))
-			if normalized == "" {
-				continue
-			}
-			if normalized == schema.ExtensionEventType {
-				if _, ok := l.strategy.(ExtensionEventConsumer); !ok {
-					continue
-				}
-			}
-			if _, exists := seenEvents[normalized]; exists {
-				continue
-			}
-			seenEvents[normalized] = struct{}{}
-			eventTypes = append(eventTypes, normalized)
+	// Metadata defines the consumer contract, not just the provider routes.
+	// Another instance subscribing to a feed must not opt this VM into it.
+	eventTypes := make([]schema.EventType, 0)
+	seen := make(map[schema.EventType]bool)
+	for _, typ := range l.strategy.SubscribedEvents() {
+		if !seen[typ] {
+			eventTypes = append(eventTypes, typ)
+			seen[typ] = true
 		}
 	}
-
 	errs := make(chan error, len(eventTypes))
 	subs := make([]subscription, 0, len(eventTypes))
 
 	for _, typ := range eventTypes {
-		subID, ch, err := l.bus.Subscribe(ctx, typ)
+		subID, inbox, err := l.bus.Subscribe(ctx, typ)
 		if err != nil {
 			close(errs)
 			for _, sub := range subs {
@@ -368,9 +165,10 @@ func (l *BaseLambda) Start(ctx context.Context) (<-chan error, error) {
 			}
 			return nil, fmt.Errorf("subscribe to %s: %w", typ, err)
 		}
-		subs = append(subs, subscription{id: subID, typ: typ, ch: ch})
+		subs = append(subs, subscription{id: subID, typ: typ, inbox: inbox})
 	}
 
+	l.active.Store(true)
 	go l.consume(ctx, subs, errs)
 
 	l.logger.Printf("[%s] started for providers=%v scope=%v", l.id, l.config.Providers, l.config.ProviderSymbols)
@@ -378,39 +176,24 @@ func (l *BaseLambda) Start(ctx context.Context) (<-chan error, error) {
 }
 
 type subscription struct {
-	id  eventbus.SubscriptionID
-	typ schema.EventType
-	ch  <-chan *schema.Event
+	id    eventbus.SubscriptionID
+	typ   schema.EventType
+	inbox *eventbus.Subscription
 }
 
 func (l *BaseLambda) consume(ctx context.Context, subs []subscription, errs chan<- error) {
 	defer close(errs)
+	defer l.active.Store(false)
 
 	var wg conc.WaitGroup
 	for _, sub := range subs {
-		subscription := sub
 		wg.Go(func() {
 			for {
-				select {
-				case <-ctx.Done():
-					// Drain any buffered events to prevent pool leaks.
-					for {
-						select {
-						case evt, ok := <-subscription.ch:
-							if !ok {
-								return
-							}
-							l.recycleEvent(evt)
-						default:
-							return
-						}
-					}
-				case evt, ok := <-subscription.ch:
-					if !ok {
-						return
-					}
-					l.handleEvent(ctx, subscription.typ, evt)
+				evt, err := sub.inbox.Next(ctx)
+				if err != nil {
+					return
 				}
+				l.handleEvent(ctx, sub.typ, evt)
 			}
 		})
 	}
@@ -426,7 +209,17 @@ func (l *BaseLambda) handleEvent(ctx context.Context, typ schema.EventType, evt 
 		return
 	}
 
-	defer l.recycleEvent(evt)
+	// Transfer the payload before invoking callbacks. A synchronous order
+	// acknowledgement must not wait on the market event that triggered it.
+	local := *evt
+	l.recycleEvent(evt)
+	evt = &local
+
+	// Replayed events repair ledger projections and remain available to
+	// archive subscribers. They are never new signals to live strategy VMs.
+	if evt.Replayed {
+		return
+	}
 
 	// Filter by provider and symbol
 	if !l.matchesProvider(evt) {
@@ -437,7 +230,7 @@ func (l *BaseLambda) handleEvent(ctx context.Context, typ schema.EventType, evt 
 	// Extension events bypass symbol filtering to allow arbitrary payloads.
 	if !extensionEvent {
 		if typ == schema.EventTypeBalanceUpdate {
-			if !l.matchesBalanceCurrency(evt.Symbol) {
+			if _, ok := l.balanceCurrencies[evt.Provider][strings.ToUpper(strings.TrimSpace(evt.Symbol))]; !ok {
 				return
 			}
 		} else if !l.matchesSymbol(evt) {
@@ -467,100 +260,14 @@ func (l *BaseLambda) handleEvent(ctx context.Context, typ schema.EventType, evt 
 	}
 }
 
-func (l *BaseLambda) handleTrade(ctx context.Context, evt *schema.Event) {
-	payload, ok := evt.Payload.(schema.TradePayload)
-	if !ok {
-		return
-	}
-
-	price, err := strconv.ParseFloat(payload.Price, 64)
-	if err != nil {
-		return
-	}
-
-	l.lastPrice.Store(price)
-	if l.riskManager != nil {
-		if decPrice, convErr := decimal.NewFromString(payload.Price); convErr == nil {
-			l.riskManager.ObserveMarketPrice(evt.Symbol, decPrice)
-		}
-	}
-
-	if l.strategy != nil {
-		l.strategy.OnTrade(ctx, evt, payload, price)
-	}
-}
-
-func (l *BaseLambda) handleTicker(ctx context.Context, evt *schema.Event) {
-	payload, ok := evt.Payload.(schema.TickerPayload)
-	if !ok {
-		return
-	}
-
-	lastPrice, _ := strconv.ParseFloat(payload.LastPrice, 64)
-	bidPrice, _ := strconv.ParseFloat(payload.BidPrice, 64)
-	askPrice, _ := strconv.ParseFloat(payload.AskPrice, 64)
-
-	l.lastPrice.Store(lastPrice)
-	l.bidPrice.Store(bidPrice)
-	l.askPrice.Store(askPrice)
-	if l.riskManager != nil {
-		if decPrice, convErr := decimal.NewFromString(payload.LastPrice); convErr == nil {
-			l.riskManager.ObserveMarketPrice(evt.Symbol, decPrice)
-		}
-	}
-
-	if l.strategy != nil {
-		l.strategy.OnTicker(ctx, evt, payload)
-	}
-}
-
-func (l *BaseLambda) handleBookSnapshot(ctx context.Context, evt *schema.Event) {
-	payload, ok := evt.Payload.(schema.BookSnapshotPayload)
-	if !ok {
-		return
-	}
-
-	if len(payload.Bids) > 0 {
-		bidPrice, _ := strconv.ParseFloat(payload.Bids[0].Price, 64)
-		l.bidPrice.Store(bidPrice)
-	}
-
-	if len(payload.Asks) > 0 {
-		askPrice, _ := strconv.ParseFloat(payload.Asks[0].Price, 64)
-		l.askPrice.Store(askPrice)
-	}
-
-	if l.riskManager != nil {
-		if len(payload.Bids) > 0 && len(payload.Asks) > 0 {
-			if bidDec, errBid := decimal.NewFromString(payload.Bids[0].Price); errBid == nil {
-				if askDec, errAsk := decimal.NewFromString(payload.Asks[0].Price); errAsk == nil {
-					mid := bidDec.Add(askDec).Div(decimal.NewFromInt(2))
-					l.riskManager.ObserveMarketPrice(evt.Symbol, mid)
-				}
-			}
-		}
-	}
-
-	if l.strategy != nil {
-		l.strategy.OnBookSnapshot(ctx, evt, payload)
-	}
-}
-
 func (l *BaseLambda) handleExecReport(ctx context.Context, evt *schema.Event) {
 	payload, ok := evt.Payload.(schema.ExecReportPayload)
 	if !ok {
 		return
 	}
 
-	// Only process ExecReports for orders submitted by this lambda
-	if !l.IsMyOrder(payload.ClientOrderID) {
+	if evt.ConsumerID == "" || evt.ConsumerID != l.config.OriginID {
 		return
-	}
-
-	l.persistExecReport(ctx, evt, payload)
-
-	if l.riskManager != nil {
-		l.riskManager.HandleExecution(evt.Symbol, payload)
 	}
 
 	// Delegate to strategy based on state
@@ -626,7 +333,6 @@ func (l *BaseLambda) handleBalanceUpdate(ctx context.Context, evt *schema.Event)
 	if !ok {
 		return
 	}
-	l.persistBalance(ctx, evt, payload)
 	l.strategy.OnBalanceUpdate(ctx, evt, payload)
 }
 
@@ -644,6 +350,9 @@ func (l *BaseLambda) handleRiskControl(ctx context.Context, evt *schema.Event) {
 		}
 		payload = *v
 	default:
+		return
+	}
+	if payload.StrategyID != "" && payload.StrategyID != l.id && !payload.KillSwitchEngaged && !payload.CircuitBreakerOpen {
 		return
 	}
 	if payload.Provider == "" {
@@ -666,214 +375,6 @@ func (l *BaseLambda) handleExtension(ctx context.Context, evt *schema.Event) {
 	consumer.OnExtensionEvent(ctx, evt, evt.Payload)
 }
 
-// SubmitOrder submits an order request to the specified provider.
-func (l *BaseLambda) SubmitOrder(ctx context.Context, provider string, side schema.TradeSide, quantity string, price *string) error {
-	provider = strings.TrimSpace(provider)
-	if provider == "" {
-		return fmt.Errorf("order provider required")
-	}
-	if len(l.config.Providers) > 0 {
-		if _, ok := l.providerSet[provider]; !ok {
-			return fmt.Errorf("order provider %q not configured for lambda %s", provider, l.id)
-		}
-	}
-
-	if l.IsDryRun() {
-		var priceStr string
-		if price != nil {
-			priceStr = *price
-		} else {
-			priceStr = "market"
-		}
-		l.logger.Printf("[%s] dry-run: skip submit order provider=%s side=%s qty=%s price=%s", l.id, provider, side, quantity, priceStr)
-		return nil
-	}
-
-	if l.orderSubmitter == nil {
-		return fmt.Errorf("order submitter not configured")
-	}
-	if l.pools == nil {
-		return fmt.Errorf("pool manager not configured")
-	}
-
-	orderID := fmt.Sprintf("%s-%d-%d", l.id, time.Now().UnixNano(), l.orderCount.Load())
-
-	orderReq, release, err := pool.AcquireOrderRequest(ctx, l.pools)
-	if err != nil {
-		return fmt.Errorf("acquire order request from pool: %w", err)
-	}
-	defer release()
-
-	orderReq.ClientOrderID = orderID
-	orderReq.ConsumerID = l.id
-	orderReq.Provider = provider
-	orderReq.Symbol = l.symbolForProvider(provider)
-	orderReq.Side = side
-	orderReq.OrderType = schema.OrderTypeLimit
-	orderReq.Price = price
-	orderReq.Quantity = quantity
-	orderReq.TIF = "GTC"
-	orderReq.Timestamp = time.Now().UTC()
-
-	if l.riskManager != nil {
-		if err := l.riskManager.CheckOrder(ctx, orderReq); err != nil {
-			l.emitRiskControlEvent(ctx, l.buildRiskControlPayload(provider, err))
-			return fmt.Errorf("risk check failed: %w", err)
-		}
-	}
-
-	if err := l.persistNewOrder(ctx, orderReq); err != nil {
-		return err
-	}
-
-	if err := l.orderSubmitter.SubmitOrder(ctx, *orderReq); err != nil {
-		l.persistOrderFailure(ctx, orderReq.ClientOrderID, err)
-		return fmt.Errorf("submit order: %w", err)
-	}
-
-	l.orderCount.Add(1)
-	return nil
-}
-
-// SubmitMarketOrder submits a market order.
-func (l *BaseLambda) SubmitMarketOrder(ctx context.Context, provider string, side schema.TradeSide, quantity string) error {
-	provider = strings.TrimSpace(provider)
-	if provider == "" {
-		return fmt.Errorf("order provider required")
-	}
-	if len(l.config.Providers) > 0 {
-		if _, ok := l.providerSet[provider]; !ok {
-			return fmt.Errorf("order provider %q not configured for lambda %s", provider, l.id)
-		}
-	}
-
-	if l.IsDryRun() {
-		l.logger.Printf("[%s] dry-run: skip submit market order provider=%s side=%s qty=%s", l.id, provider, side, quantity)
-		return nil
-	}
-
-	if l.orderSubmitter == nil {
-		return fmt.Errorf("order submitter not configured")
-	}
-	if l.pools == nil {
-		return fmt.Errorf("pool manager not configured")
-	}
-
-	orderID := fmt.Sprintf("%s-%d-%d", l.id, time.Now().UnixNano(), l.orderCount.Load())
-
-	orderReq, release, err := pool.AcquireOrderRequest(ctx, l.pools)
-	if err != nil {
-		return fmt.Errorf("acquire order request from pool: %w", err)
-	}
-	defer release()
-
-	orderReq.ClientOrderID = orderID
-	orderReq.ConsumerID = l.id
-	orderReq.Provider = provider
-	orderReq.Symbol = l.symbolForProvider(provider)
-	orderReq.Side = side
-	orderReq.OrderType = schema.OrderTypeMarket
-	orderReq.Quantity = quantity
-	orderReq.TIF = "IOC"
-	orderReq.Timestamp = time.Now().UTC()
-
-	if l.riskManager != nil {
-		if err := l.riskManager.CheckOrder(ctx, orderReq); err != nil {
-			l.emitRiskControlEvent(ctx, l.buildRiskControlPayload(provider, err))
-			return fmt.Errorf("risk check failed: %w", err)
-		}
-	}
-
-	if err := l.persistNewOrder(ctx, orderReq); err != nil {
-		return err
-	}
-
-	if err := l.orderSubmitter.SubmitOrder(ctx, *orderReq); err != nil {
-		l.persistOrderFailure(ctx, orderReq.ClientOrderID, err)
-		return fmt.Errorf("submit market order: %w", err)
-	}
-
-	l.orderCount.Add(1)
-	return nil
-}
-
-// Protected accessor methods for subclasses
-
-// ID returns the lambda instance ID.
-func (l *BaseLambda) ID() string {
-	return l.id
-}
-
-// Config returns the lambda configuration.
-func (l *BaseLambda) Config() Config {
-	copyCfg := Config{
-		Providers:       make([]string, len(l.config.Providers)),
-		ProviderSymbols: copyProviderSymbolMap(l.config.ProviderSymbols),
-		DryRun:          l.config.DryRun,
-	}
-	copy(copyCfg.Providers, l.config.Providers)
-	return copyCfg
-}
-
-// Logger returns the logger instance.
-func (l *BaseLambda) Logger() *log.Logger {
-	return l.logger
-}
-
-// GetMarketState returns the current market state.
-func (l *BaseLambda) GetMarketState() MarketState {
-	lastPrice := l.lastPrice.Load().(float64)
-	bidPrice := l.bidPrice.Load().(float64)
-	askPrice := l.askPrice.Load().(float64)
-
-	spread := askPrice - bidPrice
-	spreadPct := float64(0)
-	if bidPrice > 0 {
-		spreadPct = (spread / bidPrice) * 100
-	}
-
-	return MarketState{
-		LastPrice: lastPrice,
-		BidPrice:  bidPrice,
-		AskPrice:  askPrice,
-		Spread:    spread,
-		SpreadPct: spreadPct,
-		UpdatedAt: time.Now(),
-	}
-}
-
-// GetLastPrice returns the last traded price.
-func (l *BaseLambda) GetLastPrice() float64 {
-	return l.lastPrice.Load().(float64)
-}
-
-// GetBidPrice returns the current best bid price.
-func (l *BaseLambda) GetBidPrice() float64 {
-	return l.bidPrice.Load().(float64)
-}
-
-// GetAskPrice returns the current best ask price.
-func (l *BaseLambda) GetAskPrice() float64 {
-	return l.askPrice.Load().(float64)
-}
-
-// GetSpread returns the current bid-ask spread.
-func (l *BaseLambda) GetSpread() float64 {
-	bid := l.bidPrice.Load().(float64)
-	ask := l.askPrice.Load().(float64)
-	return ask - bid
-}
-
-// GetSpreadPercent returns the spread as a percentage of the bid price.
-func (l *BaseLambda) GetSpreadPercent() float64 {
-	bid := l.bidPrice.Load().(float64)
-	if bid <= 0 {
-		return 0
-	}
-	spread := l.GetSpread()
-	return (spread / bid) * 100
-}
-
 // GetOrderCount returns the total number of orders submitted.
 func (l *BaseLambda) GetOrderCount() int64 {
 	return l.orderCount.Load()
@@ -886,18 +387,9 @@ func (l *BaseLambda) Providers() []string {
 	return providers
 }
 
-func (l *BaseLambda) symbolForProvider(provider string) string {
-	provider = strings.TrimSpace(provider)
-	if provider != "" {
-		if sym, ok := l.defaultSymbols[provider]; ok && sym != "" {
-			return sym
-		}
-	}
-	if l.globalPrimary != "" {
-		return l.globalPrimary
-	}
-	for sym := range l.allSymbols {
-		return sym
+func (l *BaseLambda) singleSymbol(provider string) string {
+	if symbols := l.config.ProviderSymbols[provider]; len(symbols) == 1 {
+		return symbols[0]
 	}
 	return ""
 }
@@ -911,37 +403,21 @@ func (l *BaseLambda) SelectProvider(seed uint64) (string, error) {
 	return l.config.Providers[idx], nil
 }
 
-// IsTradingActive returns whether trading is currently enabled.
+// IsTradingActive reports whether a running VM may evaluate signals. This
+// is independent of dry-run mode; submissions still pass through risk checks.
 func (l *BaseLambda) IsTradingActive() bool {
-	return l.tradingActive.Load()
-}
-
-// IsDryRun reports whether the lambda is operating in dry-run mode.
-func (l *BaseLambda) IsDryRun() bool {
-	return l.dryRun.Load()
-}
-
-// EnableTrading enables or disables trading for this lambda instance.
-func (l *BaseLambda) EnableTrading(enabled bool) {
-	l.tradingActive.Store(enabled)
-	status := "DISABLED"
-	if enabled {
-		status = "ENABLED"
-	}
-	l.logger.Printf("[%s] Trading %s", l.id, status)
-}
-
-// IsMyOrder checks if the ClientOrderID belongs to this lambda instance.
-// Order IDs are formatted as: "{lambda-id}-{timestamp}-{count}"
-func (l *BaseLambda) IsMyOrder(clientOrderID string) bool {
-	if clientOrderID == "" {
+	if !l.active.Load() {
 		return false
 	}
-	prefix := l.id + "-"
-	return len(clientOrderID) > len(prefix) && clientOrderID[:len(prefix)] == prefix
+	if l.riskManager != nil {
+		halted, _ := l.riskManager.KillSwitchStatus()
+		return !halted
+	}
+	return true
 }
 
-// Private helper methods
+// IsDryRun reports whether orders stop before reservation and routing.
+func (l *BaseLambda) IsDryRun() bool { return l.config.DryRun }
 
 func (l *BaseLambda) matchesSymbol(evt *schema.Event) bool {
 	if evt == nil {
@@ -950,13 +426,6 @@ func (l *BaseLambda) matchesSymbol(evt *schema.Event) bool {
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	if symbol == "" {
 		return false
-	}
-	if len(l.providerSymbols) == 0 {
-		if len(l.allSymbols) == 0 {
-			return true
-		}
-		_, ok := l.allSymbols[symbol]
-		return ok
 	}
 	provider := strings.TrimSpace(evt.Provider)
 	if provider == "" {
@@ -996,231 +465,14 @@ func (l *BaseLambda) recycleEvent(evt *schema.Event) {
 	}
 }
 
-func (l *BaseLambda) matchesBalanceCurrency(symbol string) bool {
-	currency := strings.ToUpper(strings.TrimSpace(symbol))
-	if currency == "" {
-		return false
-	}
-	if l.baseCurrency != "" && currency == l.baseCurrency {
-		return true
-	}
-	if l.quoteCurrency != "" && currency == l.quoteCurrency {
-		return true
-	}
-	if len(l.balanceCurrencies) > 0 {
-		_, ok := l.balanceCurrencies[currency]
-		return ok
-	}
-	return false
-}
-
-func (l *BaseLambda) persistNewOrder(ctx context.Context, req *schema.OrderRequest) error {
-	if l == nil || l.orderStore == nil || l.IsDryRun() {
-		return nil
-	}
-	metadata := map[string]any{}
-	if strings.TrimSpace(req.TIF) != "" {
-		metadata["tif"] = strings.ToUpper(strings.TrimSpace(req.TIF))
-	}
-	if req.Price != nil {
-		metadata["price"] = *req.Price
-	}
-	if len(metadata) == 0 {
-		metadata = nil
-	}
-	placedAt := req.Timestamp
-	if placedAt.IsZero() {
-		placedAt = time.Now()
-	}
-	order := orderstore.Order{
-		ID:                req.ClientOrderID,
-		Provider:          strings.TrimSpace(req.Provider),
-		StrategyInstance:  l.id,
-		ClientOrderID:     req.ClientOrderID,
-		Symbol:            req.Symbol,
-		Side:              string(req.Side),
-		Type:              string(req.OrderType),
-		Quantity:          req.Quantity,
-		Price:             req.Price,
-		State:             "PENDING",
-		PlacedAt:          placedAt.Unix(),
-		ExternalReference: "",
-		Metadata:          metadata,
-	}
-	if err := l.orderStore.CreateOrder(ctx, order); err != nil {
-		return fmt.Errorf("persist order: %w", err)
-	}
-	return nil
-}
-
-func (l *BaseLambda) persistOrderFailure(ctx context.Context, orderID string, submitErr error) {
-	if l == nil || l.orderStore == nil || l.IsDryRun() {
-		return
-	}
-	meta := map[string]any{"error": submitErr.Error()}
-	now := time.Now()
-	update := orderstore.OrderUpdate{
-		ID:             orderID,
-		State:          string(schema.ExecReportStateREJECTED),
-		AcknowledgedAt: nil,
-		CompletedAt:    unixPtr(now),
-		Metadata:       meta,
-	}
-	if err := l.orderStore.UpdateOrder(ctx, update); err != nil && l.logger != nil {
-		l.logger.Printf("[%s] persist order failure: %v", l.id, err)
-	}
-}
-
-func (l *BaseLambda) persistExecReport(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	if l == nil || l.orderStore == nil || l.IsDryRun() {
-		return
-	}
-	meta := map[string]any{
-		"exchangeOrderId": payload.ExchangeOrderID,
-		"filledQuantity":  payload.FilledQuantity,
-		"remainingQty":    payload.RemainingQty,
-		"avgFillPrice":    payload.AvgFillPrice,
-	}
-	if payload.RejectReason != nil {
-		meta["rejectReason"] = *payload.RejectReason
-	}
-	if strings.TrimSpace(payload.CommissionAmount) != "" {
-		meta["commissionAmount"] = payload.CommissionAmount
-	}
-	if strings.TrimSpace(payload.CommissionAsset) != "" {
-		meta["commissionAsset"] = payload.CommissionAsset
-	}
-	timestamp := payload.Timestamp
-	if timestamp.IsZero() && evt != nil {
-		timestamp = evt.EmitTS
-	}
-	if timestamp.IsZero() {
-		timestamp = time.Now()
-	}
-	update := orderstore.OrderUpdate{
-		ID:             payload.ClientOrderID,
-		State:          string(payload.State),
-		AcknowledgedAt: nil,
-		CompletedAt:    nil,
-		Metadata:       meta,
-	}
-	ack := unixPtr(timestamp)
-	switch payload.State {
-	case schema.ExecReportStateACK, schema.ExecReportStatePARTIAL:
-		update.AcknowledgedAt = ack
-	case schema.ExecReportStateFILLED, schema.ExecReportStateCANCELLED, schema.ExecReportStateREJECTED, schema.ExecReportStateEXPIRED:
-		update.AcknowledgedAt = ack
-		update.CompletedAt = ack
-	}
-	var exec *orderstore.Execution
-	if payload.State == schema.ExecReportStateFILLED || payload.State == schema.ExecReportStatePARTIAL {
-		execution := l.buildExecutionSnapshot(evt, payload)
-		exec = &execution
-	}
-	if err := l.orderStore.WithTransaction(ctx, func(txCtx context.Context, tx orderstore.Tx) error {
-		if err := tx.UpdateOrder(txCtx, update); err != nil {
-			return fmt.Errorf("order update: %w", err)
-		}
-		if exec != nil {
-			if err := tx.RecordExecution(txCtx, *exec); err != nil {
-				return fmt.Errorf("record execution: %w", err)
-			}
-		}
-		return nil
-	}); err != nil && l.logger != nil {
-		l.logger.Printf("[%s] persist order update: %v", l.id, err)
-	}
-}
-
-func (l *BaseLambda) buildExecutionSnapshot(evt *schema.Event, payload schema.ExecReportPayload) orderstore.Execution {
-	exec := orderstore.Execution{
-		OrderID:     payload.ClientOrderID,
-		Provider:    "",
-		ExecutionID: "",
-		Quantity:    payload.FilledQuantity,
-		Price:       payload.AvgFillPrice,
-		Fee:         nil,
-		FeeAsset:    nil,
-		Liquidity:   "",
-		TradedAt:    0,
-		Metadata: map[string]any{
-			"remainingQty": payload.RemainingQty,
-			"state":        payload.State,
-		},
-	}
-	if evt != nil {
-		exec.ExecutionID = evt.EventID
-		exec.Provider = evt.Provider
-		exec.Metadata["eventSymbol"] = evt.Symbol
-	}
-	if strings.TrimSpace(exec.ExecutionID) == "" {
-		exec.ExecutionID = fmt.Sprintf("%s-%d", payload.ClientOrderID, payload.Timestamp.UnixNano())
-	}
-	tradedAt := payload.Timestamp
-	if tradedAt.IsZero() && evt != nil {
-		tradedAt = evt.EmitTS
-	}
-	if tradedAt.IsZero() {
-		tradedAt = time.Now()
-	}
-	exec.TradedAt = tradedAt.Unix()
-	if strings.TrimSpace(payload.CommissionAmount) != "" {
-		fee := payload.CommissionAmount
-		exec.Fee = &fee
-	}
-	if strings.TrimSpace(payload.CommissionAsset) != "" {
-		asset := payload.CommissionAsset
-		exec.FeeAsset = &asset
-	}
-	return exec
-}
-
-func (l *BaseLambda) persistBalance(ctx context.Context, evt *schema.Event, payload schema.BalanceUpdatePayload) {
-	if l == nil || l.orderStore == nil {
-		return
-	}
-	timestamp := payload.Timestamp
-	if timestamp.IsZero() {
-		timestamp = time.Now()
-	}
-	meta := map[string]any{}
-	if evt != nil {
-		meta["symbol"] = evt.Symbol
-	}
-	balance := orderstore.BalanceSnapshot{
-		Provider:   evt.Provider,
-		Asset:      strings.ToUpper(strings.TrimSpace(payload.Currency)),
-		Total:      payload.Total,
-		Available:  payload.Available,
-		SnapshotAt: timestamp.Unix(),
-		Metadata:   meta,
-	}
-	if err := l.orderStore.UpsertBalance(ctx, balance); err != nil && l.logger != nil {
-		l.logger.Printf("[%s] persist balance: %v", l.id, err)
-	}
-}
-
-func unixPtr(t time.Time) *int64 {
-	if t.IsZero() {
-		return nil
-	}
-	v := t.Unix()
-	return &v
-}
-
-func (l *BaseLambda) buildRiskControlPayload(provider string, err error) schema.RiskControlPayload {
-	provider = strings.TrimSpace(provider)
-	if provider == "" && len(l.config.Providers) == 1 {
-		provider = l.config.Providers[0]
-	}
-	primarySymbol := l.symbolForProvider(provider)
+func (l *BaseLambda) buildRiskControlPayload(provider, symbol string, err error) schema.RiskControlPayload {
 	payload := schema.RiskControlPayload{
 		StrategyID:         l.id,
 		Provider:           provider,
-		Symbol:             primarySymbol,
+		Symbol:             symbol,
 		Status:             schema.RiskControlStatusTriggered,
 		Reason:             err.Error(),
-		BreachType:         "UNKNOWN",
+		BreachType:         "PRE_TRADE",
 		Metrics:            nil,
 		KillSwitchEngaged:  false,
 		CircuitBreakerOpen: false,
@@ -1240,13 +492,18 @@ func (l *BaseLambda) buildRiskControlPayload(provider string, err error) schema.
 		}
 		payload.KillSwitchEngaged = breach.KillSwitchEngaged
 		payload.CircuitBreakerOpen = breach.CircuitBreakerOpen
+	} else if errors.Is(err, checks.ErrUnresolved) {
+		payload.BreachType = "UNRESOLVED"
+	} else if errors.Is(err, checks.ErrFunds) || errors.Is(err, checks.ErrDebit) || errors.Is(err, checks.ErrBalance) {
+		payload.BreachType = "FUNDS"
+	} else if errors.Is(err, checks.ErrPrivate) || errors.Is(err, checks.ErrMarket) || errors.Is(err, checks.ErrSignal) {
+		payload.BreachType = "STREAM"
 	} else if errors.Is(err, risk.ErrKillSwitchEngaged) {
 		payload.BreachType = string(risk.BreachTypeKillSwitch)
 		payload.KillSwitchEngaged = true
 		payload.Reason = "kill switch engaged"
 	} else if errors.Is(err, risk.ErrCircuitBreakerOpen) {
 		payload.BreachType = string(risk.BreachTypeKillSwitch)
-		payload.KillSwitchEngaged = true
 		payload.CircuitBreakerOpen = true
 		payload.Reason = "circuit breaker open"
 	}
@@ -1255,6 +512,9 @@ func (l *BaseLambda) buildRiskControlPayload(provider string, err error) schema.
 }
 
 func (l *BaseLambda) emitRiskControlEvent(ctx context.Context, payload schema.RiskControlPayload) {
+	if l.riskManager != nil {
+		l.riskManager.NoteDenial(l.config.OriginID, payload)
+	}
 	if l.bus == nil {
 		return
 	}
@@ -1267,9 +527,10 @@ func (l *BaseLambda) emitRiskControlEvent(ctx context.Context, payload schema.Ri
 		return
 	}
 
-	evt, err := l.pools.BorrowEventInst(ctx)
-	if err != nil {
-		l.logger.Printf("[%s] unable to borrow event from pool: %v", l.id, err)
+	// A strategy callback may already hold the last event in this pool.
+	evt, available, err := l.pools.TryBorrowEventInst()
+	if err != nil || !available {
+		l.logger.Printf("[%s] risk control event not published: event pool unavailable (%v); %s", l.id, err, payload.Reason)
 		return
 	}
 	evt.EventID = fmt.Sprintf("risk:%s:%d", l.id, payload.Timestamp.UnixNano())
@@ -1281,7 +542,7 @@ func (l *BaseLambda) emitRiskControlEvent(ctx context.Context, payload schema.Ri
 	if payload.Symbol != "" {
 		evt.Symbol = payload.Symbol
 	} else {
-		evt.Symbol = l.symbolForProvider(evt.Provider)
+		evt.Symbol = l.singleSymbol(evt.Provider)
 	}
 	evt.Type = schema.EventTypeRiskControl
 	evt.IngestTS = payload.Timestamp

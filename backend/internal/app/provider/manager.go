@@ -11,7 +11,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/coachpo/meltica/internal/domain/spot"
+	"github.com/google/uuid"
+
 	"github.com/coachpo/meltica/internal/app/dispatcher"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/providerstore"
 	"github.com/coachpo/meltica/internal/domain/schema"
 	"github.com/coachpo/meltica/internal/infra/adapters/shared"
@@ -26,6 +30,7 @@ import (
 
 // Manager owns provider instances materialised from the manifest.
 type Manager struct {
+	changes  sync.Mutex
 	mu       sync.RWMutex
 	registry *Registry
 	pools    *pool.PoolManager
@@ -33,18 +38,26 @@ type Manager struct {
 	table    *dispatcher.Table
 	logger   *log.Logger
 
-	lifecycleMu  sync.RWMutex
 	lifecycleCtx context.Context
+	workers      sync.WaitGroup
+	closing      bool
 
-	persistence providerstore.Store
-	states      map[string]*providerState
+	accountFailure func()
+	persistence    providerstore.Store
+	unverified     contextstore.PendingChanges
+	states         map[string]*providerState
 
+	observations     metric.Registration
 	cacheHitCounter  metric.Int64Counter
 	cacheMissCounter metric.Int64Counter
 }
 
 // Option configures optional manager behaviour.
 type Option func(*Manager)
+
+// WithAccountLoss notifies the gateway when an accepted account event
+// cannot be handed off durably, including during shutdown.
+func WithAccountLoss(f func()) Option { return func(m *Manager) { m.accountFailure = f } }
 
 // WithPersistence wires a provider persistence store into the manager.
 func WithPersistence(store providerstore.Store) Option {
@@ -54,15 +67,22 @@ func WithPersistence(store providerstore.Store) Option {
 }
 
 type providerState struct {
-	spec              config.ProviderSpec
-	instance          Instance
-	subscriptions     *shared.SubscriptionManager
-	cancel            context.CancelFunc
-	cachedRoutes      []dispatcher.Route
-	cachedInstruments []schema.Instrument
-	running           bool
-	status            Status
-	startupErr        error
+	revision      string
+	pendingStop   bool
+	spec          config.ProviderSpec
+	instance      Instance
+	subscriptions *shared.SubscriptionManager
+	cancel        context.CancelFunc
+	cachedRoutes  []dispatcher.Route
+	cachedCatalog InstrumentCatalog
+	running       bool
+	status        Status
+	startupErr    error
+}
+
+func (s *providerState) clearCache() {
+	s.cachedCatalog = InstrumentCatalog{revision: "", rows: nil, index: nil}
+	s.cachedRoutes = nil
 }
 
 func statusFromString(value string) Status {
@@ -101,6 +121,10 @@ const (
 const providerMetadataCacheName = "provider_metadata"
 
 var (
+	// ErrStopPending indicates that a durable stop must be retried first.
+	ErrStopPending = errors.New("retry pending provider stop first")
+	// ErrPersistence identifies a failed durable provider operation.
+	ErrPersistence = errors.New("provider persistence failed")
 	// ErrProviderExists indicates that a provider with the given name already exists.
 	ErrProviderExists = errors.New("provider already exists")
 	// ErrProviderNotFound indicates that the requested provider was not found.
@@ -114,7 +138,7 @@ var (
 )
 
 // NewManager creates a new provider manager.
-func NewManager(reg *Registry, pools *pool.PoolManager, bus eventbus.Bus, table *dispatcher.Table, logger *log.Logger, opts ...Option) *Manager {
+func NewManager(ctx context.Context, reg *Registry, pools *pool.PoolManager, bus eventbus.Bus, table *dispatcher.Table, logger *log.Logger, opts ...Option) *Manager {
 	if reg == nil {
 		reg = NewRegistry()
 	}
@@ -125,46 +149,37 @@ func NewManager(reg *Registry, pools *pool.PoolManager, bus eventbus.Bus, table 
 		table = dispatcher.NewTable()
 	}
 	manager := &Manager{
+		changes:          sync.Mutex{},
 		mu:               sync.RWMutex{},
 		registry:         reg,
 		pools:            pools,
 		bus:              bus,
 		table:            table,
 		logger:           logger,
-		lifecycleMu:      sync.RWMutex{},
-		lifecycleCtx:     context.Background(),
+		lifecycleCtx:     ctx,
+		workers:          sync.WaitGroup{},
+		closing:          false,
 		states:           make(map[string]*providerState),
 		persistence:      nil,
+		unverified:       contextstore.PendingChanges{},
+		accountFailure:   nil,
+		observations:     nil,
 		cacheHitCounter:  nil,
 		cacheMissCounter: nil,
 	}
 	manager.initCacheMetrics()
+	observation, err := manager.observeRuntime(otel.Meter("provider.manager"))
+	if err != nil {
+		logger.Printf("provider metrics unavailable: %v", err)
+	} else {
+		manager.observations = observation
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(manager)
 		}
 	}
 	return manager
-}
-
-// SetLifecycleContext configures the parent context for provider lifecycles.
-func (m *Manager) SetLifecycleContext(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m.lifecycleMu.Lock()
-	m.lifecycleCtx = ctx
-	m.lifecycleMu.Unlock()
-}
-
-func (m *Manager) parentContext() context.Context {
-	m.lifecycleMu.RLock()
-	ctx := m.lifecycleCtx
-	m.lifecycleMu.RUnlock()
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
 }
 
 // Registry exposes the underlying factory registry.
@@ -194,52 +209,40 @@ func (m *Manager) Start(ctx context.Context, specs []config.ProviderSpec) (map[s
 	return m.Providers(), nil
 }
 
-// Create registers a new provider specification and optionally starts it.
+// Create durably registers a provider and optionally starts it synchronously.
 func (m *Manager) Create(ctx context.Context, spec config.ProviderSpec, start bool) (RuntimeDetail, error) {
+	return m.configure(ctx, spec, true, start, false)
+}
+
+// Update replaces the entire configuration, including credentials from YAML.
+func (m *Manager) Update(ctx context.Context, spec config.ProviderSpec, start bool) (RuntimeDetail, error) {
+	return m.configure(ctx, spec, false, start, false)
+}
+
+// UpdateSettings applies an operator edit. Read APIs redact credentials; an
+// omitted key on the same adapter is not a request to discard its value.
+func (m *Manager) UpdateSettings(ctx context.Context, spec config.ProviderSpec) (RuntimeDetail, error) {
+	return m.configure(ctx, spec, false, false, true)
+}
+
+func (m *Manager) configure(ctx context.Context, spec config.ProviderSpec, create, start, redacted bool) (RuntimeDetail, error) {
 	var empty RuntimeDetail
+	if err := ctx.Err(); err != nil {
+		return empty, fmt.Errorf("configure provider: %w", err)
+	}
 	spec = normalizeProviderSpec(spec)
-	if spec.Name == "" {
-		return empty, fmt.Errorf("provider name required")
+	if err := ValidateSpec(spec); err != nil {
+		return empty, err
 	}
-
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return empty, fmt.Errorf("context error: %w", err)
-		}
+	m.changes.Lock()
+	err := m.configureLocked(ctx, spec, create, redacted)
+	m.changes.Unlock()
+	if err != nil {
+		return empty, err
 	}
-
-	m.mu.Lock()
-	if _, exists := m.states[spec.Name]; exists {
-		m.mu.Unlock()
-		return empty, fmt.Errorf("%w: %s", ErrProviderExists, spec.Name)
-	}
-	state := &providerState{
-		spec:              spec,
-		instance:          nil,
-		subscriptions:     nil,
-		cancel:            nil,
-		cachedRoutes:      nil,
-		cachedInstruments: nil,
-		running:           false,
-		status:            StatusPending,
-		startupErr:        nil,
-	}
-	m.states[spec.Name] = state
-	m.mu.Unlock()
-
-	m.persistSnapshot(spec.Name)
-
 	if start {
-		if _, err := m.StartProvider(ctx, spec.Name); err != nil {
-			m.mu.Lock()
-			delete(m.states, spec.Name)
-			m.mu.Unlock()
-			m.deleteSnapshot(spec.Name)
-			m.deleteRoutes(spec.Name)
-			return empty, err
-		}
+		return m.StartProvider(ctx, spec.Name)
 	}
-
 	detail, ok := m.ProviderMetadataFor(spec.Name)
 	if !ok {
 		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, spec.Name)
@@ -247,74 +250,105 @@ func (m *Manager) Create(ctx context.Context, spec config.ProviderSpec, start bo
 	return detail, nil
 }
 
-// Update replaces an existing provider specification and optionally restarts it.
-func (m *Manager) Update(ctx context.Context, spec config.ProviderSpec, start bool) (RuntimeDetail, error) {
-	var empty RuntimeDetail
-	spec = normalizeProviderSpec(spec)
-	if spec.Name == "" {
-		return empty, fmt.Errorf("provider name required")
+// ValidateSpec checks the resource identity, which must fit in one URL segment.
+func ValidateSpec(spec config.ProviderSpec) error {
+	if spec.Name == "" || spec.Name == "__proto__" || spec.Name == "." || spec.Name == ".." || strings.Contains(spec.Name, "/") {
+		return fmt.Errorf("valid provider name required")
 	}
+	if spec.Adapter == "" {
+		return fmt.Errorf("provider %s adapter required", spec.Name)
+	}
+	return nil
+}
 
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return empty, fmt.Errorf("context error: %w", err)
+// UnverifiedChanges includes startup receipts that can fail after HTTP acceptance.
+func (m *Manager) UnverifiedChanges() []string { return m.unverified.Names() }
+
+func (m *Manager) configureLocked(ctx context.Context, spec config.ProviderSpec, create, redacted bool) error {
+	if m.unverified.Any() {
+		return contextstore.ErrUnverified
+	}
+	m.mu.RLock()
+	state, exists := m.states[spec.Name]
+	if create {
+		for name := range m.states {
+			if strings.EqualFold(name, spec.Name) {
+				m.mu.RUnlock()
+				return fmt.Errorf("%w: %s", ErrProviderExists, spec.Name)
+			}
 		}
 	}
-
+	m.mu.RUnlock()
+	if !exists && !create {
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, spec.Name)
+	}
+	var previous config.ProviderSpec
+	status := StatusPending
+	if exists {
+		if state.pendingStop {
+			return ErrStopPending
+		}
+		if state.status == StatusStarting {
+			return fmt.Errorf("%w: %s", ErrProviderStarting, spec.Name)
+		}
+		status = StatusStopped
+		previous = state.spec
+	}
+	if _, err := m.prepareWallet(&spec, previous, redacted); err != nil {
+		return err
+	}
+	if err := m.save(ctx, spec, status); err != nil {
+		return err
+	}
 	m.mu.Lock()
-	state, ok := m.states[spec.Name]
+	defer m.mu.Unlock()
+	if !exists {
+		state = new(providerState)
+		m.states[spec.Name] = state
+	} else {
+		m.stopProviderLocked(state)
+		if state.spec.Adapter != spec.Adapter {
+			state.clearCache()
+		}
+	}
+	state.revision = uuid.NewString()
+	state.spec = spec
+	state.status = status
+	state.startupErr = nil
+	return nil
+}
+
+// Remove checks durable dependencies before discarding the in-memory resource.
+// The provider foreign key owns route cleanup.
+func (m *Manager) Remove(name string) error {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	if m.unverified.Any() {
+		return contextstore.ErrUnverified
+	}
+	name = strings.TrimSpace(name)
+	m.mu.RLock()
+	state, ok := m.states[name]
+	m.mu.RUnlock()
 	if !ok {
-		m.mu.Unlock()
-		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, spec.Name)
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, name)
+	}
+	if state.pendingStop {
+		return ErrStopPending
 	}
 	if state.status == StatusStarting {
-		m.mu.Unlock()
-		return empty, fmt.Errorf("%w: %s", ErrProviderStarting, spec.Name)
+		return fmt.Errorf("%w: %s", ErrProviderStarting, name)
 	}
-	wasRunning := state.running
-	if wasRunning {
-		m.stopProviderLocked(state)
-	}
-	state.spec = spec
-	m.mu.Unlock()
-	if wasRunning {
-		m.persistRoutes(spec.Name)
-	}
-
-	m.persistSnapshot(spec.Name)
-
-	if start {
-		if _, err := m.StartProvider(ctx, spec.Name); err != nil {
-			return empty, err
+	if m.persistence != nil {
+		if err := m.persistence.DeleteProvider(m.lifecycleCtx, name); err != nil {
+			m.unverified.Observe(name, err)
+			return fmt.Errorf("%w: remove %s: %w", ErrPersistence, name, err)
 		}
 	}
-
-	detail, ok := m.ProviderMetadataFor(spec.Name)
-	if !ok {
-		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, spec.Name)
-	}
-	return detail, nil
-}
-
-// Remove stops and deletes a provider specification.
-func (m *Manager) Remove(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return fmt.Errorf("provider name required")
-	}
-
 	m.mu.Lock()
-	state, ok := m.states[trimmed]
-	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrProviderNotFound, trimmed)
-	}
 	m.stopProviderLocked(state)
-	delete(m.states, trimmed)
+	delete(m.states, name)
 	m.mu.Unlock()
-
-	m.deleteSnapshot(trimmed)
-	m.deleteRoutes(trimmed)
 	return nil
 }
 
@@ -336,7 +370,7 @@ func (m *Manager) StartProvider(ctx context.Context, name string) (RuntimeDetail
 		return empty, err
 	}
 
-	if err := m.startProviderRuntime(trimmed, spec, cachedRoutes); err != nil {
+	if err := m.startProviderRuntime(trimmed, spec, cachedRoutes, nil); err != nil {
 		return empty, err
 	}
 
@@ -348,7 +382,7 @@ func (m *Manager) StartProvider(ctx context.Context, name string) (RuntimeDetail
 }
 
 // StartProviderAsync starts a configured provider instance asynchronously.
-func (m *Manager) StartProviderAsync(name string) (RuntimeDetail, error) {
+func (m *Manager) StartProviderAsync(name string, begin contextstore.BeginWrite) (RuntimeDetail, error) {
 	var empty RuntimeDetail
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -360,23 +394,26 @@ func (m *Manager) StartProviderAsync(name string) (RuntimeDetail, error) {
 		return empty, err
 	}
 
-	go m.startProviderAsync(trimmed, spec, cachedRoutes)
-
+	// The acceptance response describes the committed starting transition,
+	// independent of how fast the factory finishes on another goroutine.
 	detail, ok := m.ProviderMetadataFor(trimmed)
+	go m.startProviderAsync(trimmed, spec, cachedRoutes, begin)
 	if !ok {
 		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, trimmed)
 	}
 	return detail, nil
 }
 
-func (m *Manager) startProviderAsync(name string, spec config.ProviderSpec, cachedRoutes []dispatcher.Route) {
-	if err := m.startProviderRuntime(name, spec, cachedRoutes); err != nil && m.logger != nil {
+func (m *Manager) startProviderAsync(name string, spec config.ProviderSpec, cachedRoutes []dispatcher.Route, begin contextstore.BeginWrite) {
+	if err := m.startProviderRuntime(name, spec, cachedRoutes, begin); err != nil && m.logger != nil {
 		m.logger.Printf("provider/%s: async start failed: %v", name, err)
 	}
 }
 
 // StopProvider stops a running provider instance but retains its specification.
 func (m *Manager) StopProvider(name string) (RuntimeDetail, error) {
+	m.changes.Lock()
+	defer m.changes.Unlock()
 	var empty RuntimeDetail
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -389,15 +426,23 @@ func (m *Manager) StopProvider(name string) (RuntimeDetail, error) {
 		m.mu.Unlock()
 		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, trimmed)
 	}
-	if !state.running {
+	if !state.running && !state.pendingStop {
 		m.mu.Unlock()
 		return empty, fmt.Errorf("%w: %s", ErrProviderNotRunning, trimmed)
 	}
 	m.stopProviderLocked(state)
+	state.pendingStop = true
 	m.mu.Unlock()
-
-	m.persistSnapshot(trimmed)
-	m.persistRoutes(trimmed)
+	err := m.save(m.lifecycleCtx, state.spec, StatusStopped)
+	if !errors.Is(err, contextstore.ErrUnverified) {
+		err = errors.Join(err, m.persistRoutes(trimmed))
+	}
+	if err != nil {
+		return empty, err
+	}
+	m.mu.Lock()
+	state.pendingStop = false
+	m.mu.Unlock()
 	detail, ok := m.ProviderMetadataFor(trimmed)
 	if !ok {
 		return empty, fmt.Errorf("%w: %s", ErrProviderNotFound, trimmed)
@@ -405,105 +450,149 @@ func (m *Manager) StopProvider(name string) (RuntimeDetail, error) {
 	return detail, nil
 }
 
-func (m *Manager) startProviderRuntime(name string, spec config.ProviderSpec, cachedRoutes []dispatcher.Route) error {
-	parent := m.parentContext()
-	providerCtx, cancel := context.WithCancel(parent)
-	instance, err := m.registry.Create(providerCtx, m.pools, spec)
+func (m *Manager) openProvider(ctx context.Context, name string, spec config.ProviderSpec, cachedRoutes []dispatcher.Route) (Instance, *shared.SubscriptionManager, error) {
+	instance, err := m.registry.Create(ctx, m.pools, spec)
 	if err != nil {
-		cancel()
-		m.recordProviderStartFailure(name, err)
-		return err
+		return nil, nil, err
 	}
-
-	subscriptions := shared.NewSubscriptionManager(instance)
-	if !m.recordProviderStartSuccess(name, cancel, instance, subscriptions) {
-		cancel()
-		return fmt.Errorf("%w: %s", ErrProviderNotFound, name)
-	}
-
-	if len(cachedRoutes) > 0 {
-		for _, route := range cachedRoutes {
-			route.Provider = spec.Name
-			if err := subscriptions.Activate(providerCtx, route); err != nil && m.logger != nil {
-				m.logger.Printf("provider/%s: reapply route %s: %v", spec.Name, route.Type, err)
-			}
-		}
-		m.clearCachedRoutes(name)
-	}
-
-	m.logErrors(providerCtx, fmt.Sprintf("provider/%s", spec.Name), instance.Errors())
+	m.logErrors(ctx, fmt.Sprintf("provider/%s", name), instance.Errors())
 	if m.bus != nil {
-		runtime := dispatcher.NewRuntime(m.bus, m.table, m.pools)
-		errCh := runtime.Start(providerCtx, instance.Events())
-		m.logErrors(providerCtx, fmt.Sprintf("dispatcher/%s", spec.Name), errCh)
+		events := dispatcher.NewRuntime(m.bus, m.table, m.pools)
+		events.OnAccountLoss(m.accountFailure)
+		errs := events.Start(ctx, instance.Events())
+		m.workers.Go(func() {
+			for err := range errs {
+				m.logger.Printf("dispatcher/%s: %v", name, err)
+			}
+		})
 	}
+	subscriptions := shared.NewSubscriptionManager(instance)
+	for _, route := range cachedRoutes {
+		route.Provider = name
+		if err := subscriptions.Activate(ctx, route); err != nil {
+			return nil, nil, fmt.Errorf("restore route %s: %w", route.Type, err)
+		}
+	}
+	return instance, subscriptions, nil
+}
+
+func (m *Manager) startProviderRuntime(name string, spec config.ProviderSpec, cachedRoutes []dispatcher.Route, begin contextstore.BeginWrite) error {
+	defer m.workers.Done()
+	ctx, cancel := context.WithCancel(m.lifecycleCtx)
+	instance, subscriptions, openErr := m.openProvider(ctx, name, spec, cachedRoutes)
+	// The HTTP request has already returned. Both successful and failed
+	// starts must reenter the control boundary before publishing a status.
+	if begin != nil {
+		unlock, err := begin()
+		if err != nil {
+			cancel()
+			return m.startFailed(name, spec, err)
+		}
+		defer unlock()
+	}
+	if m.unverified.Any() {
+		cancel()
+		return m.startFailed(name, spec, contextstore.ErrUnverified)
+	}
+	if openErr != nil {
+		cancel()
+		return m.startFailed(name, spec, openErr)
+	}
+	if err := m.save(ctx, spec, StatusRunning); err != nil {
+		cancel()
+		return m.startFailed(name, spec, err)
+	}
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	m.mu.Lock()
+	state := m.states[name]
+	state.cancel = cancel
+	state.instance = instance
+	state.subscriptions = subscriptions
+	state.running = true
+	state.status = StatusRunning
+	state.startupErr = nil
+	state.clearCache()
+	m.mu.Unlock()
 	return nil
 }
 
-func (m *Manager) prepareProviderStart(name string) (config.ProviderSpec, []dispatcher.Route, error) {
+func (m *Manager) startFailed(name string, spec config.ProviderSpec, cause error) error {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	// Do not use a second write to settle a lost running receipt.
+	var persistErr error
+	if !errors.Is(cause, contextstore.ErrUnverified) {
+		persistErr = m.save(m.lifecycleCtx, spec, StatusFailed)
+	}
 	m.mu.Lock()
+	state := m.states[name]
+	state.status = StatusFailed
+	switch {
+	case errors.Is(cause, contextstore.ErrUnverified), errors.Is(persistErr, contextstore.ErrUnverified):
+		state.startupErr = contextstore.ErrChangeUnverified
+	case errors.Is(cause, ErrPersistence):
+		state.startupErr = ErrPersistence
+	default:
+		state.startupErr = cause
+	}
+	m.mu.Unlock()
+	return errors.Join(cause, persistErr)
+}
+
+func (m *Manager) prepareProviderStart(name string) (config.ProviderSpec, []dispatcher.Route, error) {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	if m.unverified.Any() {
+		return config.ProviderSpec{}, nil, contextstore.ErrUnverified
+	}
+	m.mu.RLock()
 	state, ok := m.states[name]
-	if !ok {
-		m.mu.Unlock()
-		return config.ProviderSpec{}, nil, fmt.Errorf("%w: %s", ErrProviderNotFound, name)
+	var err error
+	switch {
+	case !ok:
+		err = fmt.Errorf("%w: %s", ErrProviderNotFound, name)
+	case state.pendingStop:
+		err = ErrStopPending
+	case state.running:
+		err = fmt.Errorf("%w: %s", ErrProviderRunning, name)
+	case state.status == StatusStarting:
+		err = fmt.Errorf("%w: %s", ErrProviderStarting, name)
+	case m.closing:
+		err = fmt.Errorf("provider manager stopping")
 	}
-	if state.running {
-		m.mu.Unlock()
-		return config.ProviderSpec{}, nil, fmt.Errorf("%w: %s", ErrProviderRunning, name)
+	m.mu.RUnlock()
+	if err != nil {
+		return config.ProviderSpec{}, nil, err
 	}
-	if state.status == StatusStarting {
-		m.mu.Unlock()
-		return config.ProviderSpec{}, nil, fmt.Errorf("%w: %s", ErrProviderStarting, name)
+	parent := m.lifecycleCtx
+	if err := parent.Err(); err != nil {
+		return config.ProviderSpec{}, nil, fmt.Errorf("provider manager stopping: %w", err)
 	}
+	if err := m.save(parent, state.spec, StatusStarting); err != nil {
+		return config.ProviderSpec{}, nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.workers.Add(1)
 	state.status = StatusStarting
 	state.startupErr = nil
-	spec := state.spec
-	cachedRoutes := cloneRoutes(state.cachedRoutes)
-	m.mu.Unlock()
-	m.persistSnapshot(name)
-	return spec, cachedRoutes, nil
+	return state.spec, cloneRoutes(state.cachedRoutes), nil
 }
 
-func (m *Manager) recordProviderStartFailure(name string, startErr error) {
+// Wait joins pending starts and account event handoff after lifecycle cancellation.
+func (m *Manager) Wait() {
+	m.changes.Lock()
 	m.mu.Lock()
-	state, ok := m.states[name]
-	if ok {
-		state.cancel = nil
-		state.instance = nil
-		state.subscriptions = nil
-		state.running = false
-		state.status = StatusFailed
-		state.startupErr = startErr
-	}
+	m.closing = true
 	m.mu.Unlock()
-	m.persistSnapshot(name)
-}
-
-func (m *Manager) recordProviderStartSuccess(name string, cancel context.CancelFunc, instance Instance, subscriptions *shared.SubscriptionManager) bool {
-	m.mu.Lock()
-	state, ok := m.states[name]
-	if ok {
-		state.cancel = cancel
-		state.instance = instance
-		state.subscriptions = subscriptions
-		state.running = true
-		state.status = StatusRunning
-		state.startupErr = nil
-		state.cachedInstruments = nil
+	m.changes.Unlock()
+	m.workers.Wait()
+	if m.observations != nil {
+		if err := m.observations.Unregister(); err != nil {
+			m.logger.Printf("stop provider metrics: %v", err)
+		}
 	}
-	m.mu.Unlock()
-	if ok {
-		m.persistSnapshot(name)
-	}
-	return ok
-}
-
-func (m *Manager) clearCachedRoutes(name string) {
-	m.mu.Lock()
-	if state, ok := m.states[name]; ok && state.running {
-		state.cachedRoutes = nil
-	}
-	m.mu.Unlock()
 }
 
 func (m *Manager) stopProviderLocked(state *providerState) {
@@ -511,11 +600,7 @@ func (m *Manager) stopProviderLocked(state *providerState) {
 		return
 	}
 	if state.instance != nil {
-		if snapshot := state.instance.Instruments(); snapshot != nil {
-			state.cachedInstruments = schema.CloneInstruments(snapshot)
-		} else {
-			state.cachedInstruments = nil
-		}
+		state.cachedCatalog = state.instance.Catalog()
 	}
 	if state.subscriptions != nil {
 		state.cachedRoutes = cloneRoutes(state.subscriptions.Snapshot())
@@ -581,104 +666,89 @@ func cloneRoute(route dispatcher.Route) dispatcher.Route {
 
 func normalizeProviderSpec(spec config.ProviderSpec) config.ProviderSpec {
 	spec.Name = strings.TrimSpace(spec.Name)
-	spec.Adapter = strings.TrimSpace(spec.Adapter)
+	spec.Adapter = strings.ToLower(strings.TrimSpace(spec.Adapter))
 	spec.Config = cloneConfigMap(spec.Config)
+	if spec.Config == nil {
+		spec.Config = make(map[string]any)
+	}
+	// Route and account identity follow the outer spec, including when
+	// restoring a snapshot. Nested settings cannot choose another alias.
+	spec.Config["provider_name"] = spec.Name
+	spec.Config["identifier"] = spec.Adapter
 	return spec
 }
 
-func cloneConfigMap(cfg map[string]any) map[string]any {
-	if len(cfg) == 0 {
+func cloneConfigMap(cfg map[string]any) map[string]any { return schema.CloneMap(cfg) }
+
+func snapshotFor(spec config.ProviderSpec, status Status) providerstore.Snapshot {
+	return providerstore.Snapshot{Name: spec.Name, DisplayName: spec.Name, Adapter: spec.Adapter, Config: cloneConfigMap(spec.Config), Status: string(status), Metadata: nil}
+}
+
+func (m *Manager) save(ctx context.Context, spec config.ProviderSpec, status Status) error {
+	if m.unverified.Contains(spec.Name) {
+		return contextstore.ErrUnverified
+	}
+	if m.persistence == nil {
 		return nil
 	}
-	clone := make(map[string]any, len(cfg))
-	for k, v := range cfg {
-		clone[k] = v
-	}
-	return clone
-}
-
-func (m *Manager) snapshotFor(name string) (providerstore.Snapshot, bool) {
-	m.mu.RLock()
-	state, ok := m.states[name]
-	if !ok {
-		m.mu.RUnlock()
-		var empty providerstore.Snapshot
-		return empty, false
-	}
-	snapshot := providerstore.Snapshot{
-		Name:        state.spec.Name,
-		DisplayName: state.spec.Name,
-		Adapter:     state.spec.Adapter,
-		Config:      cloneConfigMap(state.spec.Config),
-		Status:      string(state.status),
-		Metadata:    nil,
-	}
-	m.mu.RUnlock()
-	return snapshot, true
-}
-
-func (m *Manager) persistSnapshot(name string) {
-	if m.persistence == nil {
-		return
-	}
-	snapshot, ok := m.snapshotFor(name)
-	if !ok {
-		return
+	snapshot := snapshotFor(spec, status)
+	if err := m.persistence.SaveProvider(ctx, snapshot); err != nil {
+		m.unverified.Observe(spec.Name, err)
+		return fmt.Errorf("%w: save %s: %w", ErrPersistence, spec.Name, err)
 	}
 	m.warnRawSecretProviderConfigPersisted(snapshot)
-	ctx := m.parentContext()
-	if err := m.persistence.SaveProvider(ctx, snapshot); err != nil && m.logger != nil {
-		m.logger.Printf("provider/%s: persist state failed: %v", name, err)
-	}
+	return nil
 }
 
 func (m *Manager) warnRawSecretProviderConfigPersisted(snapshot providerstore.Snapshot) {
-	if m.logger == nil || !providerConfigContainsSensitiveKey(snapshot.Config) {
+	if m.logger == nil || !schema.ContainsSecrets(snapshot.Config) {
 		return
 	}
 	m.logger.Printf("event=provider_config_raw_secret_persisted level=warn provider=%q adapter=%q", snapshot.Name, snapshot.Adapter)
 }
 
-func (m *Manager) deleteSnapshot(name string) {
-	if m.persistence == nil {
-		return
+// Restore primes the manager with a snapshot loaded from persistence without starting the provider.
+func (m *Manager) Restore(snapshot providerstore.Snapshot) error {
+	spec := normalizeProviderSpec(config.ProviderSpec{Name: snapshot.Name, Adapter: snapshot.Adapter, Config: snapshot.Config})
+	if err := ValidateSpec(spec); err != nil {
+		return err
 	}
-	ctx := m.parentContext()
-	if err := m.persistence.DeleteProvider(ctx, name); err != nil && m.logger != nil {
-		m.logger.Printf("provider/%s: delete persisted state failed: %v", name, err)
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	wallet := m.registry.wallet(spec.Adapter)
+	if err := wallet.normalize(spec.Config); err != nil {
+		return err
 	}
+	if _, err := wallet.credentials(spec); err != nil {
+		return err
+	}
+	state := new(providerState)
+	state.revision = uuid.NewString()
+	state.spec = spec
+	state.status = normalizeRestoredStatus(statusFromString(snapshot.Status))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name := range m.states {
+		if strings.EqualFold(name, spec.Name) {
+			return fmt.Errorf("%w: %s", ErrProviderExists, spec.Name)
+		}
+	}
+	m.states[spec.Name] = state
+	return nil
 }
 
-// Restore primes the manager with a snapshot loaded from persistence without starting the provider.
-func (m *Manager) Restore(snapshot providerstore.Snapshot) {
-	name := strings.TrimSpace(snapshot.Name)
-	if name == "" {
-		return
+// ReconcileRestoredRoutes replaces the previous process's route projection.
+// Only subscriptions from successfully resumed instances may be replayed.
+func (m *Manager) ReconcileRestoredRoutes() error {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	for _, spec := range m.SanitizedProviderSpecs() {
+		if err := m.persistRoutes(spec.Name); err != nil {
+			return err
+		}
 	}
-	spec := config.ProviderSpec{
-		Name:    name,
-		Adapter: strings.TrimSpace(snapshot.Adapter),
-		Config:  cloneConfigMap(snapshot.Config),
-	}
-	status := statusFromString(snapshot.Status)
-	m.mu.Lock()
-	if _, exists := m.states[name]; exists {
-		m.mu.Unlock()
-		return
-	}
-	m.states[name] = &providerState{
-		spec:              spec,
-		instance:          nil,
-		subscriptions:     nil,
-		cancel:            nil,
-		cachedRoutes:      nil,
-		cachedInstruments: nil,
-		running:           false,
-		status:            normalizeRestoredStatus(status),
-		startupErr:        nil,
-	}
-	m.mu.Unlock()
-	m.loadRoutes(name)
+	return nil
 }
 
 func normalizeRestoredStatus(status Status) Status {
@@ -697,51 +767,22 @@ func normalizeRestoredStatus(status Status) Status {
 	return StatusPending
 }
 
-func (m *Manager) persistRoutes(name string) {
+func (m *Manager) persistRoutes(name string) error {
+	if m.unverified.Contains(name) {
+		return contextstore.ErrUnverified
+	}
 	if m.persistence == nil {
-		return
+		return nil
 	}
 	routes, ok := m.routeSnapshots(name)
 	if !ok {
-		return
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, name)
 	}
-	ctx := m.parentContext()
-	if err := m.persistence.SaveRoutes(ctx, name, routes); err != nil && m.logger != nil {
-		m.logger.Printf("provider/%s: persist routes failed: %v", name, err)
+	if err := m.persistence.SaveRoutes(m.lifecycleCtx, name, routes); err != nil {
+		m.unverified.Observe(name, err)
+		return fmt.Errorf("%w: routes %s: %w", ErrPersistence, name, err)
 	}
-}
-
-func (m *Manager) deleteRoutes(name string) {
-	if m.persistence == nil {
-		return
-	}
-	ctx := m.parentContext()
-	if err := m.persistence.DeleteRoutes(ctx, name); err != nil && m.logger != nil {
-		m.logger.Printf("provider/%s: delete routes failed: %v", name, err)
-	}
-}
-
-func (m *Manager) loadRoutes(name string) {
-	if m.persistence == nil {
-		return
-	}
-	ctx := m.parentContext()
-	snapshots, err := m.persistence.LoadRoutes(ctx, name)
-	if err != nil {
-		if m.logger != nil {
-			m.logger.Printf("provider/%s: load routes failed: %v", name, err)
-		}
-		return
-	}
-	if len(snapshots) == 0 {
-		return
-	}
-	routes := dispatcherRoutesFromSnapshots(name, snapshots)
-	m.mu.Lock()
-	if state, ok := m.states[name]; ok {
-		state.cachedRoutes = routes
-	}
-	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) routeSnapshots(name string) ([]providerstore.RouteSnapshot, bool) {
@@ -749,7 +790,11 @@ func (m *Manager) routeSnapshots(name string) ([]providerstore.RouteSnapshot, bo
 	state, ok := m.states[name]
 	var routes []dispatcher.Route
 	if ok {
-		routes = cloneRoutes(state.cachedRoutes)
+		if state.subscriptions != nil {
+			routes = state.subscriptions.Snapshot()
+		} else {
+			routes = cloneRoutes(state.cachedRoutes)
+		}
 	}
 	m.mu.RUnlock()
 	if !ok {
@@ -790,39 +835,6 @@ func routeSnapshotsFromRoutes(routes []dispatcher.Route) []providerstore.RouteSn
 	return out
 }
 
-func dispatcherRoutesFromSnapshots(provider string, snapshots []providerstore.RouteSnapshot) []dispatcher.Route {
-	if len(snapshots) == 0 {
-		return nil
-	}
-	out := make([]dispatcher.Route, 0, len(snapshots))
-	for _, snapshot := range snapshots {
-		route := dispatcher.Route{
-			Provider: provider,
-			Type:     schema.NormalizeRouteType(snapshot.Type),
-			WSTopics: append([]string(nil), snapshot.WSTopics...),
-			RestFns:  make([]dispatcher.RestFn, len(snapshot.RestFns)),
-			Filters:  make([]dispatcher.FilterRule, len(snapshot.Filters)),
-		}
-		for i, fn := range snapshot.RestFns {
-			route.RestFns[i] = dispatcher.RestFn{
-				Name:     fn.Name,
-				Endpoint: fn.Endpoint,
-				Interval: fn.Interval,
-				Parser:   fn.Parser,
-			}
-		}
-		for i, filter := range snapshot.Filters {
-			route.Filters[i] = dispatcher.FilterRule{
-				Field: filter.Field,
-				Op:    filter.Op,
-				Value: filter.Value,
-			}
-		}
-		out = append(out, route)
-	}
-	return out
-}
-
 // Providers returns a copy of the provider map.
 func (m *Manager) Providers() map[string]Instance {
 	m.mu.RLock()
@@ -857,17 +869,36 @@ func (m *Manager) Provider(name string) (Instance, bool) {
 	return inst, true
 }
 
-// ProviderMetadataSnapshot returns metadata for all running providers.
+// ReviewedSpot resolves only the credential generation an operator saw.
+// Never hold the provider lock through the signed venue status lookup.
+func (m *Manager) ReviewedSpot(name, revision string) (spot.Venue, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	state, ok := m.states[name]
+	if !ok {
+		return nil, ErrProviderNotFound
+	}
+	if state.revision != revision {
+		return nil, fmt.Errorf("provider configuration changed")
+	}
+	venue, ok := state.instance.(spot.Venue)
+	if !state.running || !ok {
+		return nil, ErrProviderNotRunning
+	}
+	return venue, nil
+}
+
+// ProviderMetadataSnapshot returns all configured providers. Stopped
+// providers have no live instruments, even if a cached catalog is available.
 func (m *Manager) ProviderMetadataSnapshot() []RuntimeMetadata {
 	m.mu.RLock()
 	out := make([]RuntimeMetadata, 0, len(m.states))
 	for _, state := range m.states {
-		instrumentCount := 0
-		if state.running && state.instance != nil {
-			instrumentCount = len(state.instance.Instruments())
+		metadata, _ := m.describeLocked(state)
+		if !metadata.Running {
+			metadata.InstrumentCount = 0
 		}
-		runtime := buildRuntimeMetadata(state.spec, instrumentCount, state.running, state.status, state.startupErr)
-		out = append(out, runtime)
+		out = append(out, metadata)
 	}
 	m.mu.RUnlock()
 	SortRuntimeMetadata(out)
@@ -876,121 +907,60 @@ func (m *Manager) ProviderMetadataSnapshot() []RuntimeMetadata {
 
 // ProviderMetadataFor returns detailed metadata for a provider instance.
 func (m *Manager) ProviderMetadataFor(name string) (RuntimeDetail, bool) {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		var empty RuntimeDetail
-		return empty, false
-	}
+	name = strings.TrimSpace(name)
 	m.mu.RLock()
-	state, ok := m.states[trimmed]
-	var spec config.ProviderSpec
-	var instance Instance
-	var running bool
-	var status Status
-	var startupErr error
-	var cachedInstruments []schema.Instrument
-	if ok {
-		spec = state.spec
-		instance = state.instance
-		running = state.running && instance != nil
-		status = state.status
-		startupErr = state.startupErr
-		if len(state.cachedInstruments) > 0 {
-			cachedInstruments = schema.CloneInstruments(state.cachedInstruments)
-		}
-	}
-	m.mu.RUnlock()
+	state, ok := m.states[name]
 	if !ok {
-		m.recordCacheMiss(trimmed, providerMetadataCacheName)
+		m.mu.RUnlock()
+		m.recordCacheMiss(name, providerMetadataCacheName)
 		var empty RuntimeDetail
 		return empty, false
 	}
-	instruments := make([]schema.Instrument, 0)
-	instrumentCount := 0
-	if running {
-		if instInstruments := instance.Instruments(); instInstruments != nil {
-			instruments = instInstruments
-		}
-		instrumentCount = len(instruments)
-	} else if len(cachedInstruments) > 0 {
-		instruments = cachedInstruments
-		instrumentCount = len(instruments)
-	}
-	meta := buildRuntimeMetadata(spec, instrumentCount, running, status, startupErr)
-	adapterMeta, _ := m.registry.AdapterMetadata(spec.Adapter)
-	detail := RuntimeDetail{
-		RuntimeMetadata: meta,
-		Instruments:     instruments,
-		AdapterMetadata: adapterMeta,
-	}
-	m.recordCacheHit(trimmed, providerMetadataCacheName)
-	return CloneRuntimeDetail(detail), true
+	meta, catalog := m.describeLocked(state)
+	m.mu.RUnlock()
+	adapter, _ := m.registry.AdapterMetadata(meta.Identifier)
+	m.recordCacheHit(name, providerMetadataCacheName)
+	return RuntimeDetail{RuntimeMetadata: meta, Instruments: catalog.List(), AdapterMetadata: adapter}, true
 }
 
-func buildRuntimeMetadata(spec config.ProviderSpec, instrumentCount int, running bool, status Status, startupErr error) RuntimeMetadata {
-	settings := extractProviderSettings(spec.Config)
-	errMsg := ""
-	if startupErr != nil {
-		errMsg = startupErr.Error()
+func executionReady(inst Instance) bool {
+	live, ok := inst.(spot.Venue)
+	return ok && live.ExecutionSession() != 0
+}
+
+// Both the version and the count must refer to the very same catalog
+// as the detail rows. Materialize those rows only after releasing mu.
+func (m *Manager) describeLocked(state *providerState) (RuntimeMetadata, InstrumentCatalog) {
+	catalog := state.cachedCatalog
+	running := state.running && state.instance != nil
+	if running {
+		catalog = state.instance.Catalog()
 	}
-	meta := RuntimeMetadata{
-		Name:                   spec.Name,
-		Adapter:                spec.Adapter,
-		Identifier:             spec.Adapter,
-		Settings:               settings,
-		InstrumentCount:        instrumentCount,
-		Running:                running,
-		Status:                 status,
-		StartupError:           errMsg,
-		DependentInstances:     nil,
-		DependentInstanceCount: 0,
+	spec := state.spec
+	msg := ""
+	if state.startupErr != nil {
+		msg = state.startupErr.Error()
 	}
-	return CloneRuntimeMetadata(meta)
+	keys, _ := m.registry.wallet(spec.Adapter).credentials(spec)
+	return RuntimeMetadata{
+		Revision: state.revision, PendingStop: state.pendingStop, ExecutionReady: running && executionReady(state.instance),
+		CredentialsConfigured: len(keys) > 0,
+		Name:                  spec.Name, Adapter: spec.Adapter, Identifier: spec.Adapter,
+		Settings: extractProviderSettings(spec.Config), InstrumentCount: len(catalog.rows), InstrumentRevision: catalog.revision,
+		Running: running, Status: state.status, StartupError: msg, DependentInstances: nil, DependentInstanceCount: 0,
+	}, catalog
 }
 
 func extractProviderSettings(cfg map[string]any) map[string]any {
-	if len(cfg) == 0 {
-		return nil
+	settings := schema.RedactConfig(cfg)
+	delete(settings, "identifier")
+	delete(settings, "provider_name")
+	nested, _ := settings["config"].(map[string]any)
+	delete(settings, "config")
+	for key, value := range nested {
+		settings[key] = value
 	}
-	settings := map[string]any{}
-	for key, value := range cfg {
-		switch key {
-		case "identifier", "provider_name":
-			continue
-		case "config":
-			nested, ok := value.(map[string]any)
-			if !ok {
-				continue
-			}
-			for nk, nv := range nested {
-				if IsSensitiveProviderConfigKey(nk) {
-					continue
-				}
-				sanitized := sanitizeProviderSettingValue(nv)
-				if sanitized == nil {
-					continue
-				}
-				settings[nk] = sanitized
-			}
-		default:
-			if IsSensitiveProviderConfigKey(key) {
-				continue
-			}
-			sanitized := sanitizeProviderSettingValue(value)
-			if sanitized == nil {
-				continue
-			}
-			settings[key] = sanitized
-		}
-	}
-	if len(settings) == 0 {
-		return nil
-	}
-	cloned := make(map[string]any, len(settings))
-	for k, v := range settings {
-		cloned[k] = v
-	}
-	return cloned
+	return settings
 }
 
 func (m *Manager) initCacheMetrics() {
@@ -1047,81 +1017,51 @@ func (m *Manager) SanitizedProviderSpecs() []config.ProviderSpec {
 	return specs
 }
 
-// ActivateRoute applies a route update to the targeted provider only.
-func (m *Manager) ActivateRoute(ctx context.Context, route dispatcher.Route) error {
-	providerName := strings.TrimSpace(route.Provider)
-	if providerName == "" {
-		return fmt.Errorf("route provider required")
+// ApplyRoute restores only in-memory subscriptions when an earlier
+// unverified database write makes persistent compensation unsafe.
+func (m *Manager) ApplyRoute(ctx context.Context, change dispatcher.RouteChange) error {
+	route, activate := change.Route, change.Active
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	name := strings.TrimSpace(route.Provider)
+	if change.RuntimeOnly {
+		m.unverified.Observe(name, contextstore.ErrUnverified)
+	} else if m.unverified.Contains(name) {
+		return contextstore.ErrUnverified
 	}
 	m.mu.RLock()
-	state, ok := m.states[providerName]
-	var sub *shared.SubscriptionManager
-	var running bool
-	if ok {
-		sub = state.subscriptions
-		running = state.running && sub != nil
-	}
+	state, ok := m.states[name]
 	m.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrProviderNotFound, providerName)
+		return fmt.Errorf("%w: %s", ErrProviderNotFound, name)
 	}
-	if !running {
-		return fmt.Errorf("%w: %s", ErrProviderNotRunning, providerName)
-	}
-	if err := sub.Activate(ctx, route); err != nil {
-		return fmt.Errorf("activate route: %w", err)
-	}
-	return nil
-}
-
-// DeactivateRoute removes a route from the targeted provider only.
-func (m *Manager) DeactivateRoute(ctx context.Context, route dispatcher.Route) error {
-	providerName := strings.TrimSpace(route.Provider)
-	if providerName == "" {
-		return fmt.Errorf("route provider required")
-	}
-	m.mu.RLock()
-	state, ok := m.states[providerName]
-	var sub *shared.SubscriptionManager
-	if ok {
-		sub = state.subscriptions
-	}
-	m.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrProviderNotFound, providerName)
-	}
+	sub := state.subscriptions
 	if sub == nil {
-		return fmt.Errorf("%w: %s", ErrProviderNotRunning, providerName)
+		return fmt.Errorf("%w: %s", ErrProviderNotRunning, name)
 	}
-	if err := sub.Deactivate(ctx, route); err != nil {
-		return fmt.Errorf("deactivate route: %w", err)
+	var previous *dispatcher.Route
+	for _, existing := range sub.Snapshot() {
+		if existing.Type == route.Type {
+			previous = &existing
+			break
+		}
 	}
-	return nil
-}
-
-// SubmitOrder delegates order submission to the addressed provider.
-func (m *Manager) SubmitOrder(ctx context.Context, req schema.OrderRequest) error {
-	providerName := strings.TrimSpace(req.Provider)
-	if providerName == "" {
-		return fmt.Errorf("order provider required")
+	apply := sub.Activate
+	if !activate {
+		apply = sub.Deactivate
 	}
-	m.mu.RLock()
-	state, ok := m.states[providerName]
-	var inst Instance
-	var running bool
-	if ok {
-		inst = state.instance
-		running = state.running && inst != nil
+	if err := apply(ctx, route); err != nil {
+		return fmt.Errorf("change subscription: %w", err)
 	}
-	m.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrProviderNotFound, providerName)
+	if change.RuntimeOnly {
+		return nil
 	}
-	if !running {
-		return fmt.Errorf("%w: %s", ErrProviderNotRunning, providerName)
-	}
-	if err := inst.SubmitOrder(ctx, req); err != nil {
-		return fmt.Errorf("submit order to provider %q: %w", providerName, err)
+	if err := m.persistRoutes(name); err != nil {
+		// Avoid replaying an uncommitted subscription on the next start.
+		if previous != nil {
+			return errors.Join(err, sub.Activate(context.WithoutCancel(ctx), *previous))
+		}
+		return errors.Join(err, sub.Deactivate(context.WithoutCancel(ctx), route))
 	}
 	return nil
 }

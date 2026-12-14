@@ -1,14 +1,14 @@
 # environment: deployment environment (dev | staging | prod | ci)
-environment: dev
+environment: staging
 
 database:
-  dsn: postgresql://postgres:root@localhost:5432/meltica?sslmode=require
+  dsn: "" # Set DATABASE_URL or provide database.dsn in a private local file.
   maxConns: 16
   minConns: 1
   maxConnLifetime: 30m
   maxConnIdleTime: 5m
   healthCheckPeriod: 30s
-  runMigrations: true
+  runMigrations: false
 
 eventbus:
   bufferSize: 8192
@@ -23,16 +23,18 @@ pools:
     size: 4096
     waitQueueSize: 4096
 
-# authToken is required for staging, prod, and ci; keep real values in local env-specific files.
 apiServer:
-  addr: ":8880"
-  authToken: ""
+  manualTransfers: false # Explicit operator transfers require a bearer token even in dev.
+  addr: "127.0.0.1:8880"
+  authToken: "" # Set MELTICA_API_AUTH_TOKEN; required outside dev.
+  allowedOrigins: [] # Exact console origins, e.g. https://console.example.com.
 
 telemetry:
-  otlpEndpoint: http://localhost:4318
+  otlpEndpoint: ""
   serviceName: meltica-gateway
-  otlpInsecure: true
+  otlpInsecure: false
   enableMetrics: false
 
 strategies:
-  directory: strategies
+  marketplaceGitConfig: ""
+  directory: ../data/strategies

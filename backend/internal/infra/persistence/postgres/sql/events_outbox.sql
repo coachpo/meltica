@@ -1,25 +1,21 @@
--- name: EnqueueEvent :one
+-- name: EnqueueEvents :many
+-- An aggregate ID is distinct within a single call, not across calls.
+-- Return the key rather than assuming INSERT returns rows in input order.
 INSERT INTO events_outbox (
-    aggregate_type,
-    aggregate_id,
-    event_type,
-    payload,
-    headers,
-    available_at,
-    status,
-    claimed_at
+    aggregate_type, aggregate_id, event_type, payload, headers, available_at,
+    status, claimed_at
 )
-VALUES (
-    @aggregate_type::text,
-    @aggregate_id::text,
-    @event_type::text,
-    COALESCE(@payload::jsonb, '{}'::jsonb),
-    COALESCE(@headers::jsonb, '{}'::jsonb),
-    COALESCE(@available_at::timestamptz, NOW()),
-    'pending',
-    NULL
-)
-RETURNING *;
+SELECT records.kind, records.identifier, records.event_type, records.body::jsonb,
+       records.attributes::jsonb, records.available, 'pending', NULL
+FROM (
+    SELECT unnest(@kinds::text[]) AS kind,
+           unnest(@identifiers::text[]) AS identifier,
+           unnest(@event_types::text[]) AS event_type,
+           unnest(@payloads::text[]) AS body,
+           unnest(@headers::text[]) AS attributes,
+           unnest(@available::timestamptz[]) AS available
+) AS records
+RETURNING id, aggregate_id;
 
 -- name: ClaimPendingEvents :many
 WITH claimable AS (
@@ -43,7 +39,7 @@ FROM claimable
 WHERE outbox.id = claimable.id
 RETURNING outbox.*;
 
--- name: MarkEventDelivered :one
+-- name: MarkEventsDelivered :execrows
 UPDATE events_outbox
 SET
     status = 'delivered',
@@ -51,8 +47,12 @@ SET
     published_at = NOW(),
     claimed_at = NULL,
     last_error = NULL
-WHERE id = @id::bigint
-RETURNING *;
+WHERE id = ANY(@ids::bigint[]) AND status <> 'quarantined';
+
+-- name: QuarantineEvent :exec
+UPDATE events_outbox
+SET status = 'quarantined', claimed_at = NULL, last_error = @last_error::text
+WHERE id = @id::bigint AND status IN ('pending', 'processing');
 
 -- name: ResetEventForRetry :one
 UPDATE events_outbox

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,8 +18,14 @@ import (
 
 // Publisher is a helper for creating and emitting canonical events.
 type Publisher struct {
+	Streams      *Streams
 	providerName string
-	events       chan<- *schema.Event
+	events       chan *schema.Event
+	errs         chan error
+	sendMu       sync.RWMutex
+	stop         chan struct{}
+	closeOnce    sync.Once
+	closed       bool
 	pools        *pool.PoolManager
 	clock        func() time.Time
 	seqMu        sync.Mutex
@@ -34,13 +39,19 @@ var (
 )
 
 // NewPublisher creates a new shared event publisher.
-func NewPublisher(providerName string, events chan<- *schema.Event, pools *pool.PoolManager, clock func() time.Time) *Publisher {
+func NewPublisher(providerName string, events chan *schema.Event, errs chan error, pools *pool.PoolManager, clock func() time.Time) *Publisher {
 	if clock == nil {
 		clock = time.Now
 	}
 	return &Publisher{
+		Streams:      NewStreams(),
 		providerName: providerName,
 		events:       events,
+		errs:         errs,
+		sendMu:       sync.RWMutex{},
+		stop:         make(chan struct{}),
+		closeOnce:    sync.Once{},
+		closed:       false,
 		pools:        pools,
 		clock:        clock,
 		seqMu:        sync.Mutex{},
@@ -130,22 +141,28 @@ func (p *Publisher) PublishExtension(ctx context.Context, symbol string, payload
 }
 
 func (p *Publisher) newEvent(ctx context.Context, evtType schema.EventType, symbol string, seq uint64, payload any, ts time.Time) *schema.Event {
-	if ts.IsZero() {
-		ts = p.clock().UTC()
+	if ts.UnixMilli() <= 0 && (evtType == schema.EventTypeTrade || evtType == schema.EventTypeTicker || evtType == schema.EventTypeBookSnapshot) {
+		p.Streams.Gap(evtType, symbol)
 	}
-	eventID := fmt.Sprintf("%s:%s:%s:%d", p.providerName, strings.ReplaceAll(symbol, "-", ""), evtType, seq)
-	evt, err := p.pools.BorrowEventInst(ctx)
+	stream, private := p.Streams.Stamp(evtType, symbol)
+	eventID := fmt.Sprintf("%s:%s:%s:%d", p.providerName, symbol, evtType, seq)
+	borrow := p.pools.BorrowEventInst
+	if evtType == schema.EventTypeExecReport {
+		borrow = p.pools.BorrowExecutionEvent
+	}
+	evt, err := borrow(ctx)
 	if err != nil {
 		log.Printf("publisher for %s: borrow canonical event failed: %v", p.providerName, err)
 		return nil
 	}
+	evt.Stream, evt.Private = stream, private
 	evt.EventID = eventID
 	evt.Provider = p.providerName
 	evt.Symbol = symbol
 	evt.Type = evtType
 	evt.SeqProvider = seq
 	evt.IngestTS = ts
-	evt.EmitTS = ts
+	evt.EmitTS = p.clock().UTC()
 	evt.Payload = payload
 	return evt
 }
@@ -154,12 +171,45 @@ func (p *Publisher) emitEvent(ctx context.Context, evt *schema.Event) {
 	if evt == nil {
 		return
 	}
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+	if p.closed || ctx.Err() != nil {
+		p.pools.ReturnEventInst(evt)
+		return
+	}
 	select {
 	case <-ctx.Done():
 		p.pools.ReturnEventInst(evt)
-		return
+	case <-p.stop:
+		p.pools.ReturnEventInst(evt)
 	case p.events <- evt:
 	}
+}
+
+// ReportError reports an asynchronous failure without blocking ingestion.
+func (p *Publisher) ReportError(err error) {
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+	if p.closed || err == nil {
+		return
+	}
+	select {
+	case p.errs <- err:
+	default:
+	}
+}
+
+// Close stops concurrent senders. The dispatcher owns accepted events and
+// drains queued account updates before shutting down the outbox.
+func (p *Publisher) Close() {
+	p.closeOnce.Do(func() {
+		close(p.stop)
+		p.sendMu.Lock()
+		p.closed = true
+		close(p.events)
+		close(p.errs)
+		p.sendMu.Unlock()
+	})
 }
 
 func (p *Publisher) nextSeq(evtType schema.EventType, symbol string) uint64 {

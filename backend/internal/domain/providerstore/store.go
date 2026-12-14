@@ -3,10 +3,14 @@ package providerstore
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/coachpo/meltica/internal/domain/schema"
 )
+
+// ErrProviderInUse reports a durable dependency that forbids deletion.
+var ErrProviderInUse = errors.New("provider has order history")
 
 // Snapshot captures the persisted view of a provider specification and its runtime status.
 type Snapshot struct {

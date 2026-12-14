@@ -2,46 +2,24 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/coachpo/meltica/internal/domain/providerstore"
 	"github.com/coachpo/meltica/internal/infra/persistence/postgres/sqlc"
 	json "github.com/goccy/go-json"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ProviderStore persists provider specifications and status metadata in PostgreSQL.
-type ProviderStore struct {
-	pool    *pgxpool.Pool
-	queries *sqlc.Queries
-}
-
-// NewProviderStore constructs a ProviderStore backed by the provided pgx pool.
-func NewProviderStore(pool *pgxpool.Pool) *ProviderStore {
-	if pool == nil {
-		return &ProviderStore{pool: nil, queries: nil}
-	}
-	return &ProviderStore{
-		pool:    pool,
-		queries: sqlc.New(pool),
-	}
-}
-
-func (s *ProviderStore) ensureQueries() (*sqlc.Queries, error) {
-	if s.pool == nil || s.queries == nil {
-		return nil, fmt.Errorf("provider store: nil pool")
-	}
-	return s.queries, nil
-}
-
 // SaveProvider upserts a provider snapshot.
-func (s *ProviderStore) SaveProvider(ctx context.Context, snapshot providerstore.Snapshot) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
+func (s *ContextStore) SaveProvider(ctx context.Context, snapshot providerstore.Snapshot) error {
+	return s.write(ctx, func(q *sqlc.Queries) error { return saveProvider(ctx, q, snapshot) })
+}
+
+func saveProvider(ctx context.Context, q *sqlc.Queries, snapshot providerstore.Snapshot) error {
 	name := strings.TrimSpace(snapshot.Name)
 	if name == "" {
 		return fmt.Errorf("provider store: provider name required")
@@ -70,29 +48,36 @@ func (s *ProviderStore) SaveProvider(ctx context.Context, snapshot providerstore
 		Metadata:          metadata,
 	}
 	if _, err := q.UpsertProvider(ctx, params); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: cannot change adapter for %s", providerstore.ErrProviderInUse, name)
+		}
 		return fmt.Errorf("upsert provider: %w", err)
 	}
 	return nil
 }
 
 // DeleteProvider removes a provider snapshot.
-func (s *ProviderStore) DeleteProvider(ctx context.Context, name string) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
+func (s *ContextStore) DeleteProvider(ctx context.Context, name string) error {
+	return s.write(ctx, func(q *sqlc.Queries) error { return deleteProvider(ctx, q, name) })
+}
+
+func deleteProvider(ctx context.Context, q *sqlc.Queries, name string) error {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return fmt.Errorf("provider store: provider name required")
 	}
 	if err := q.DeleteProviderByAlias(ctx, trimmed); err != nil {
+		var dbErr *pgconn.PgError
+		if errors.As(err, &dbErr) && dbErr.Code == "23503" {
+			return fmt.Errorf("%w: %s", providerstore.ErrProviderInUse, trimmed)
+		}
 		return fmt.Errorf("delete provider: %w", err)
 	}
 	return nil
 }
 
 // LoadProviders retrieves all provider snapshots.
-func (s *ProviderStore) LoadProviders(ctx context.Context) ([]providerstore.Snapshot, error) {
+func (s *ContextStore) LoadProviders(ctx context.Context) ([]providerstore.Snapshot, error) {
 	q, err := s.ensureQueries()
 	if err != nil {
 		return nil, err
@@ -124,35 +109,20 @@ func (s *ProviderStore) LoadProviders(ctx context.Context) ([]providerstore.Snap
 }
 
 // SaveRoutes replaces all persisted routes for a provider.
-func (s *ProviderStore) SaveRoutes(ctx context.Context, provider string, routes []providerstore.RouteSnapshot) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
+func (s *ContextStore) SaveRoutes(ctx context.Context, provider string, routes []providerstore.RouteSnapshot) error {
+	return s.write(ctx, func(q *sqlc.Queries) error { return saveRoutes(ctx, q, provider, routes) })
+}
+
+func saveRoutes(ctx context.Context, q *sqlc.Queries, provider string, routes []providerstore.RouteSnapshot) error {
 	trimmed := strings.TrimSpace(provider)
 	if trimmed == "" {
 		return fmt.Errorf("provider store: provider name required")
 	}
-	if len(routes) == 0 {
-		return s.DeleteRoutes(ctx, trimmed)
-	}
-	providerID, err := s.lookupProviderID(ctx, trimmed)
+	providerID, err := lookupProviderID(ctx, q, trimmed)
 	if err != nil {
 		return err
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:       pgx.ReadCommitted,
-		AccessMode:     pgx.ReadWrite,
-		DeferrableMode: pgx.NotDeferrable,
-		BeginQuery:     "",
-		CommitQuery:    "",
-	})
-	if err != nil {
-		return fmt.Errorf("begin route tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := q.WithTx(tx)
-	if err := qtx.DeleteRoutesByProvider(ctx, providerID); err != nil {
+	if err := q.DeleteRoutesByProvider(ctx, providerID); err != nil {
 		return fmt.Errorf("clear routes: %w", err)
 	}
 	for idx, route := range routes {
@@ -171,18 +141,16 @@ func (s *ProviderStore) SaveRoutes(ctx context.Context, provider string, routes 
 			Version:    1,
 			Metadata:   []byte("{}"),
 		}
-		if _, err := qtx.UpsertProviderRoute(ctx, params); err != nil {
+		if _, err := q.UpsertProviderRoute(ctx, params); err != nil {
 			return fmt.Errorf("upsert route: %w", err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit route tx: %w", err)
-	}
+
 	return nil
 }
 
 // LoadRoutes retrieves persisted routes for a provider.
-func (s *ProviderStore) LoadRoutes(ctx context.Context, provider string) ([]providerstore.RouteSnapshot, error) {
+func (s *ContextStore) LoadRoutes(ctx context.Context, provider string) ([]providerstore.RouteSnapshot, error) {
 	q, err := s.ensureQueries()
 	if err != nil {
 		return nil, err
@@ -191,7 +159,7 @@ func (s *ProviderStore) LoadRoutes(ctx context.Context, provider string) ([]prov
 	if trimmed == "" {
 		return nil, fmt.Errorf("provider store: provider name required")
 	}
-	providerID, err := s.lookupProviderID(ctx, trimmed)
+	providerID, err := lookupProviderID(ctx, q, trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -211,30 +179,11 @@ func (s *ProviderStore) LoadRoutes(ctx context.Context, provider string) ([]prov
 }
 
 // DeleteRoutes removes persisted routes for a provider.
-func (s *ProviderStore) DeleteRoutes(ctx context.Context, provider string) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
-	trimmed := strings.TrimSpace(provider)
-	if trimmed == "" {
-		return fmt.Errorf("provider store: provider name required")
-	}
-	providerID, err := s.lookupProviderID(ctx, trimmed)
-	if err != nil {
-		return err
-	}
-	if err := q.DeleteRoutesByProvider(ctx, providerID); err != nil {
-		return fmt.Errorf("delete routes: %w", err)
-	}
-	return nil
+func (s *ContextStore) DeleteRoutes(ctx context.Context, provider string) error {
+	return s.SaveRoutes(ctx, provider, nil)
 }
 
-func (s *ProviderStore) lookupProviderID(ctx context.Context, name string) (int64, error) {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return 0, err
-	}
+func lookupProviderID(ctx context.Context, q *sqlc.Queries, name string) (int64, error) {
 	id, err := q.GetProviderID(ctx, strings.TrimSpace(name))
 	if err != nil {
 		return 0, fmt.Errorf("lookup provider id: %w", err)

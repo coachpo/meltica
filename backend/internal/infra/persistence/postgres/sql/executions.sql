@@ -34,14 +34,23 @@ SET
     metadata = EXCLUDED.metadata
 RETURNING *;
 
--- name: ListExecutionsForOrder :many
-SELECT * FROM executions
-WHERE order_id = @order_id::uuid
-ORDER BY traded_at ASC;
+-- name: ExecutionSpans :many
+SELECT execution_id, fill_quantity::text AS quantity, fill_price::text AS price,
+       COALESCE(fee::text, '')::text AS fee, COALESCE(fee_asset, '')::text AS fee_asset,
+       COALESCE(metadata->>'tradeId', '')::text AS trade_id
+FROM executions
+WHERE order_id = @order_id::uuid;
+
+-- name: CompleteExecutionFee :exec
+UPDATE executions
+SET fee = @fee::numeric, fee_asset = @fee_asset::text
+WHERE order_id = @order_id::uuid AND execution_id = @execution_id::text AND fee IS NULL
+  AND (@last_qty::text = '' OR fill_quantity = NULLIF(@last_qty::text, '')::numeric);
 
 -- name: ListExecutions :many
 SELECT
     e.order_id::text AS order_id,
+    COALESCE(si.id::text, '')::text AS origin_id,
     p.alias AS provider_alias,
     COALESCE(si.instance_id, '') AS strategy_instance_id,
     e.execution_id,
@@ -62,7 +71,7 @@ JOIN providers p ON p.id = e.provider_id
 LEFT JOIN strategy_instances si ON si.id = o.strategy_instance_id
 WHERE (
     sqlc.narg('strategy_instance')::text IS NULL
-    OR COALESCE(si.instance_id, '') = sqlc.narg('strategy_instance')::text
+    OR (si.instance_id = sqlc.narg('strategy_instance')::text AND si.retired_at IS NULL)
 ) AND (
     sqlc.narg('provider_alias')::text IS NULL
     OR p.alias = sqlc.narg('provider_alias')::text
@@ -70,5 +79,5 @@ WHERE (
     sqlc.narg('order_id')::uuid IS NULL
     OR e.order_id = sqlc.narg('order_id')::uuid
 )
-ORDER BY e.traded_at DESC
-LIMIT sqlc.arg('limit')::int;
+ORDER BY e.traded_at DESC, e.id DESC
+LIMIT sqlc.arg('limit')::int OFFSET @skip_rows::int;

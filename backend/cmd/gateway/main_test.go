@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	httpserver "github.com/coachpo/meltica/internal/infra/server/http"
 
 	"github.com/coachpo/meltica/internal/infra/config"
 	"github.com/sourcegraph/conc"
@@ -46,109 +50,51 @@ func TestResolveConfigPathDefaults(t *testing.T) {
 }
 
 func TestGatewayBootstrapReturnsStartupFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	startupErr := errors.New("startup failed")
-	started := false
-	shutdown := false
-
-	err := runGateway(ctx, cancel, discardGatewayLogger(), "config/app.yaml", gatewayRuntime{
-		composeGateway: func(context.Context, *log.Logger, string, context.CancelFunc) (gatewayComposition, error) {
-			return gatewayComposition{}, startupErr
-		},
-		startAPIServer: func(*conc.WaitGroup, *log.Logger, apiServerStarter) {
-			started = true
-		},
-		performGracefulShutdown: func(context.Context, *log.Logger, gracefulShutdownConfig) {
-			shutdown = true
-		},
-	})
-
-	if !errors.Is(err, startupErr) {
+	var logs strings.Builder
+	err := runGateway(t.Context(), log.New(&logs, "", 0), filepath.Join(t.TempDir(), "missing.yaml"))
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected startup error, got %v", err)
 	}
-	if started {
-		t.Fatal("API server should not start after composition failure")
+	if strings.Contains(logs.String(), "listening") || strings.Contains(logs.String(), "shutdown:") {
+		t.Fatalf("started the gateway before validating configuration: %s", logs.String())
 	}
-	if shutdown {
-		t.Fatal("shutdown should not run after composition failure")
-	}
-}
-
-func TestGatewayBootstrapRunsCompositionStartAndShutdown(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	recorder := newCallRecorder()
-	lifecycle := &conc.WaitGroup{}
-	server := &http.Server{Addr: "127.0.0.1:0"}
-
-	err := runGateway(ctx, cancel, discardGatewayLogger(), "config/app.yaml", gatewayRuntime{
-		composeGateway: func(_ context.Context, _ *log.Logger, cfgPath string, mainCancel context.CancelFunc) (gatewayComposition, error) {
-			if cfgPath != "config/app.yaml" {
-				t.Fatalf("expected config path to be passed through, got %q", cfgPath)
-			}
-			if mainCancel == nil {
-				t.Fatal("expected main cancel to be passed into composition")
-			}
-			recorder.record("compose")
-			return gatewayComposition{
-				apiServer: server,
-				lifecycle: lifecycle,
-				shutdown:  gracefulShutdownConfig{lifecycle: lifecycle, mainCancel: mainCancel},
-			}, nil
-		},
-		startAPIServer: func(gotLifecycle *conc.WaitGroup, _ *log.Logger, gotServer apiServerStarter) {
-			if gotLifecycle != lifecycle {
-				t.Fatal("expected composed lifecycle to be used for API startup")
-			}
-			if gotServer != server {
-				t.Fatal("expected composed API server to be started")
-			}
-			recorder.record("start")
-			cancel()
-		},
-		performGracefulShutdown: func(_ context.Context, _ *log.Logger, cfg gracefulShutdownConfig) {
-			if cfg.mainCancel == nil {
-				t.Fatal("expected shutdown config to retain main cancel")
-			}
-			recorder.record("shutdown")
-		},
-		newShutdownContext: func() (context.Context, context.CancelFunc) {
-			return context.Background(), func() {}
-		},
-	})
-
-	if err != nil {
-		t.Fatalf("expected gateway run to complete, got %v", err)
-	}
-	recorder.requireOrder(t, []string{"compose", "start", "shutdown"})
 }
 
 func TestGatewayBootstrapStartAPIServerIgnoresErrServerClosed(t *testing.T) {
-	var logs strings.Builder
-	lifecycle := &conc.WaitGroup{}
-	server := &fakeAPIStarter{
-		err:    http.ErrServerClosed,
-		called: make(chan struct{}),
-	}
-
-	startAPIServer(lifecycle, log.New(&logs, "", 0), server)
-	lifecycle.Wait()
-
-	if !server.wasCalled() {
-		t.Fatal("expected API server starter to be called")
-	}
-	if strings.Contains(logs.String(), "control server") {
-		t.Fatalf("expected ErrServerClosed to be silent, got logs %q", logs.String())
+	for _, closed := range []bool{false, true} {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Addr: listener.Addr().String(), ReadHeaderTimeout: controlReadHeaderTimeout}
+		if closed {
+			if err := server.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		lifecycle := &conc.WaitGroup{}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		err = serveGateway(ctx, discardGatewayLogger(), gatewayComposition{
+			listener: listener, apiServer: server, lifecycle: lifecycle,
+			shutdown: gracefulShutdownConfig{server: server, lifecycle: lifecycle},
+		})
+		if ctx.Err() != nil {
+			cancel()
+			t.Fatal("server error left gateway waiting for signal")
+		}
+		cancel()
+		if closed && err != nil || !closed && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed=%v unexpected Serve result %v", closed, err)
+		}
 	}
 }
 
 func TestGatewayBootstrapBuildsAPIServerFromConfig(t *testing.T) {
 	server := buildAPIServer(config.AppConfig{
 		APIServer: config.APIServerConfig{Addr: "127.0.0.1:9999"},
-	}, nil, nil, nil)
+	}, httpserver.Services{})
 
 	if server.Addr != "127.0.0.1:9999" {
 		t.Fatalf("expected configured address, got %q", server.Addr)
@@ -179,25 +125,6 @@ func TestPerformGracefulShutdownPreservesOrder(t *testing.T) {
 
 func discardGatewayLogger() *log.Logger {
 	return log.New(io.Discard, "", 0)
-}
-
-type fakeAPIStarter struct {
-	err    error
-	called chan struct{}
-}
-
-func (s *fakeAPIStarter) ListenAndServe() error {
-	close(s.called)
-	return s.err
-}
-
-func (s *fakeAPIStarter) wasCalled() bool {
-	select {
-	case <-s.called:
-		return true
-	default:
-		return false
-	}
 }
 
 type callRecorder struct {
@@ -298,7 +225,7 @@ func TestGatewayRejectsInvalidRiskConfig(t *testing.T) {
 		{name: "invalid decimal", maxPositionSize: "not-a-decimal", orderBurst: 1, wantErr: "maxPositionSize"},
 		{name: "non-positive order burst", maxPositionSize: "10", orderBurst: 0, wantErr: "risk orderBurst"},
 		{name: "negative risk breaches", maxPositionSize: "10", orderBurst: 1, maxRiskBreaches: -1, wantErr: "risk maxRiskBreaches"},
-		{name: "negative breaker threshold", maxPositionSize: "10", orderBurst: 1, breakerThreshold: -1, wantErr: "risk circuitBreaker threshold"},
+		{name: "negative breaker threshold", maxPositionSize: "10", orderBurst: 1, breakerThreshold: -1, wantErr: "risk circuitBreaker.threshold"},
 	}
 
 	for _, tt := range tests {

@@ -5,16 +5,18 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/coachpo/meltica/internal/domain/schema"
 	"gopkg.in/yaml.v3"
 )
 
 // LambdaStrategySpec defines the strategy identifier and associated configuration payload.
 type LambdaStrategySpec struct {
-	Identifier string         `yaml:"identifier" json:"identifier"`
-	Config     map[string]any `yaml:"config" json:"config"`
-	Selector   string         `yaml:"-" json:"selector,omitempty"`
-	Tag        string         `yaml:"-" json:"tag,omitempty"`
-	Hash       string         `yaml:"-" json:"hash,omitempty"`
+	Contract   schema.ScriptContract `yaml:"-" json:"contract,omitempty"`
+	Identifier string                `yaml:"identifier" json:"identifier"`
+	Config     map[string]any        `yaml:"config" json:"config"`
+	Selector   string                `yaml:"-" json:"selector,omitempty"`
+	Tag        string                `yaml:"-" json:"tag,omitempty"`
+	Hash       string                `yaml:"-" json:"hash,omitempty"`
 }
 
 func (s *LambdaStrategySpec) normalize() {
@@ -70,6 +72,8 @@ func (p *ProviderSymbols) Normalize() {
 
 // LambdaSpec defines a lambda instance configuration.
 type LambdaSpec struct {
+	// Runtime-owned identity. An imported definition cannot claim a previous order stream.
+	OriginID        string                     `yaml:"-" json:"-"`
 	ID              string                     `yaml:"id" json:"id"`
 	Strategy        LambdaStrategySpec         `yaml:"strategy" json:"strategy"`
 	ProviderSymbols map[string]ProviderSymbols `yaml:"scope" json:"scope"`
@@ -140,32 +144,35 @@ func (s *LambdaSpec) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// refreshProviders re-derives the provider list from assignments.
-func (s *LambdaSpec) refreshProviders() {
-	if s == nil {
-		return
-	}
-	s.Strategy.normalize()
+// Normalize derives membership exclusively from scope. Reject collisions
+// rather than letting map iteration choose a provider's instruments.
+func (s *LambdaSpec) Normalize() error {
+	s.ID = strings.TrimSpace(s.ID)
+	s.Strategy.Normalize()
 	if len(s.ProviderSymbols) == 0 {
-		s.Providers = normalizeProviderNames(s.Providers)
-		return
+		return fmt.Errorf("lambda %s requires at least one provider", s.ID)
 	}
+	assignments := make(map[string]ProviderSymbols, len(s.ProviderSymbols))
 	names := make([]string, 0, len(s.ProviderSymbols))
-	for provider, assignment := range s.ProviderSymbols {
-		normalized := strings.TrimSpace(provider)
-		if normalized == "" {
-			continue
+	for key, assignment := range s.ProviderSymbols {
+		name := strings.TrimSpace(key)
+		if name == "" {
+			return fmt.Errorf("lambda %s: provider name required", s.ID)
+		}
+		if _, exists := assignments[name]; exists {
+			return fmt.Errorf("lambda %s: duplicate provider %s", s.ID, name)
 		}
 		assignment.Normalize()
-		s.ProviderSymbols[normalized] = assignment
-		names = append(names, normalized)
+		if len(assignment.Symbols) == 0 {
+			return fmt.Errorf("lambda %s: instrument symbols required for %s", s.ID, name)
+		}
+		assignments[name] = assignment
+		names = append(names, name)
 	}
-	s.Providers = normalizeProviderNames(names)
-}
-
-// RefreshProviders re-evaluates provider membership based on assignments and symbol scope.
-func (s *LambdaSpec) RefreshProviders() {
-	s.refreshProviders()
+	sort.Strings(names)
+	s.ProviderSymbols = assignments
+	s.Providers = names
+	return nil
 }
 
 // ProviderSymbolMap returns the provider-to-symbol mapping for this spec.

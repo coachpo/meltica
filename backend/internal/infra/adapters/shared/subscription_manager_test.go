@@ -169,3 +169,53 @@ func containsValue(value any, target string) bool {
 	}
 	return false
 }
+
+type failingSubscriber struct {
+	stubSubscriber
+	failNextSubscribe bool
+	failUnsubscribe   bool
+}
+
+func (s *failingSubscriber) SubscribeRoute(route dispatcher.Route) error {
+	if s.failNextSubscribe {
+		s.failNextSubscribe = false
+		return context.DeadlineExceeded
+	}
+	return s.stubSubscriber.SubscribeRoute(route)
+}
+func (s *failingSubscriber) UnsubscribeRoute(route dispatcher.Route) error {
+	if s.failUnsubscribe {
+		return context.DeadlineExceeded
+	}
+	return s.stubSubscriber.UnsubscribeRoute(route)
+}
+
+func TestSubscriptionFailureCanBeRetried(t *testing.T) {
+	client := &failingSubscriber{}
+	manager := NewSubscriptionManager(client)
+	route := func(symbol string) dispatcher.Route {
+		return dispatcher.Route{Provider: "provider", Type: schema.RouteTypeTicker, Filters: []dispatcher.FilterRule{{Field: "instrument", Op: "eq", Value: symbol}}}
+	}
+	start := route("BTC-USDT")
+	if err := manager.Activate(t.Context(), start); err != nil {
+		t.Fatal(err)
+	}
+	client.failNextSubscribe = true
+	if err := manager.Activate(t.Context(), route("ETH-USDT")); err == nil {
+		t.Fatal("failed change reported success")
+	}
+	if len(client.subscribed) != 2 || !dispatcher.EqualRoutes(client.subscribed[1], start) {
+		t.Fatalf("did not reinstate original subscription: %+v", client.subscribed)
+	}
+	client.failUnsubscribe = true
+	if err := manager.Deactivate(t.Context(), start); err == nil {
+		t.Fatal("failed unsubscribe reported success")
+	}
+	if got := manager.Snapshot(); len(got) != 1 || !dispatcher.EqualRoutes(got[0], start) {
+		t.Fatalf("lost subscription: %+v", got)
+	}
+	client.failUnsubscribe = false
+	if err := manager.Deactivate(t.Context(), start); err != nil || len(client.unsubscribed) != 2 || len(manager.Snapshot()) != 0 {
+		t.Fatalf("retry failed: %v", err)
+	}
+}

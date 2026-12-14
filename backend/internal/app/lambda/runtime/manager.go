@@ -5,12 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -19,10 +18,14 @@ import (
 	"github.com/coachpo/meltica/internal/app/dispatcher"
 	"github.com/coachpo/meltica/internal/app/lambda/core"
 	"github.com/coachpo/meltica/internal/app/lambda/js"
-	"github.com/coachpo/meltica/internal/app/lambda/strategies"
+	"github.com/coachpo/meltica/internal/app/ledger"
 	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/app/risk"
+	"github.com/coachpo/meltica/internal/app/spending"
+	execution "github.com/coachpo/meltica/internal/app/spot"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/orderstore"
+	"github.com/coachpo/meltica/internal/domain/spot"
 	"github.com/coachpo/meltica/internal/domain/strategystore"
 	"github.com/coachpo/meltica/internal/infra/bus/eventbus"
 	"github.com/coachpo/meltica/internal/infra/config"
@@ -40,20 +43,6 @@ var (
 	ErrInstanceNotRunning = errors.New("strategy instance not running")
 )
 
-// StrategyFactory creates trading strategy instances from configuration.
-type StrategyFactory func(config map[string]any) (core.TradingStrategy, error)
-
-// StrategyDefinition combines strategy metadata with a factory function.
-type StrategyDefinition struct {
-	meta    strategies.Metadata
-	factory StrategyFactory
-}
-
-// Metadata returns the strategy metadata.
-func (d StrategyDefinition) Metadata() strategies.Metadata {
-	return strategies.CloneMetadata(d.meta)
-}
-
 // ProviderCatalog provides access to available providers.
 type ProviderCatalog interface {
 	Provider(name string) (provider.Instance, bool)
@@ -61,17 +50,21 @@ type ProviderCatalog interface {
 
 // RouteRegistrar manages dynamic route registration for providers.
 type RouteRegistrar interface {
-	RegisterLambda(ctx context.Context, lambdaID string, providers []string, routes []dispatcher.RouteDeclaration) error
-	RegisterLambdaBatch(ctx context.Context, regs []dispatcher.LambdaBatchRegistration) error
+	RegisterLambdaBatch(ctx context.Context, registrations []dispatcher.LambdaBatchRegistration) error
 	UnregisterLambda(ctx context.Context, lambdaID string) error
 }
 
 // Manager coordinates lambda lifecycle and strategy execution.
 type Manager struct {
-	mu sync.RWMutex
+	// Serialize lifecycle changes (including the check-and-delete of pinned
+	// revisions) without holding the snapshot lock across I/O or callbacks.
+	changes sync.Mutex
+	mu      sync.RWMutex
 
-	lifecycleMu  sync.RWMutex
-	lifecycleCtx context.Context
+	unverified       contextstore.PendingChanges
+	restoreUncertain atomic.Bool
+	pendingStops     map[string]bool
+	lifecycleCtx     context.Context
 
 	bus              eventbus.Bus
 	pools            *pool.PoolManager
@@ -80,18 +73,15 @@ type Manager struct {
 	registrar        RouteRegistrar
 	riskManager      *risk.Manager
 	jsLoader         *js.Loader
-	dynamic          map[string]struct{}
 	baseline         map[string]struct{}
 	dynamicInstances map[string]struct{}
 	clock            func() time.Time
 	strategyDir      string
-	base             map[string]StrategyDefinition
-
-	strategies    map[string]StrategyDefinition
-	specs         map[string]config.LambdaSpec
-	instances     map[string]*lambdaInstance
-	strategyStore strategystore.Store
-	orderStore    orderstore.Store
+	specs            map[string]config.LambdaSpec
+	instances        map[string]*lambdaInstance
+	strategyStore    strategystore.Store
+	orderStore       orderstore.Store
+	spot             *execution.Coordinator
 
 	revisionUsage            map[string]*revisionUsage
 	revisionGauge            metric.Int64ObservableGauge
@@ -111,23 +101,36 @@ func WithStrategyStore(store strategystore.Store) Option {
 	}
 }
 
-// WithOrderStore wires an order persistence store into the manager.
-func WithOrderStore(store orderstore.Store) Option {
+// WithLedger uses the gateway's restored controls and order writer.
+func WithLedger(accounts *ledger.Ledger, wallets *spending.Accounts) Option {
 	return func(m *Manager) {
-		m.orderStore = store
+		m.orderStore = accounts.Orders
+		m.spot = &execution.Coordinator{Ledger: accounts, Accounts: wallets, Resolve: func(name string) spot.Venue {
+			if m.providers == nil {
+				return nil
+			}
+			live, ok := m.providers.Provider(name)
+			if !ok {
+				return nil
+			}
+			venue, _ := live.(spot.Venue)
+			return venue
+		}}
+		m.riskManager = accounts.Risk
 	}
 }
 
 type lambdaInstance struct {
 	base   *core.BaseLambda
+	ctx    context.Context
 	cancel context.CancelFunc
-	errs   <-chan error
-	strat  core.TradingStrategy
+	strat  *js.Strategy
 	revKey string
+	done   chan struct{}
 }
 
 // NewManager creates a new lambda manager with the specified dependencies.
-func NewManager(cfg config.AppConfig, bus eventbus.Bus, pools *pool.PoolManager, providers ProviderCatalog, logger *log.Logger, registrar RouteRegistrar, opts ...Option) (*Manager, error) {
+func NewManager(ctx context.Context, cfg config.AppConfig, bus eventbus.Bus, pools *pool.PoolManager, providers ProviderCatalog, logger *log.Logger, registrar RouteRegistrar, opts ...Option) (*Manager, error) {
 	if logger == nil {
 		logger = log.New(os.Stdout, "lambda-manager ", log.LstdFlags|log.Lmicroseconds)
 	}
@@ -136,49 +139,40 @@ func NewManager(cfg config.AppConfig, bus eventbus.Bus, pools *pool.PoolManager,
 	if err != nil {
 		return nil, fmt.Errorf("lambda manager: parse risk limits: %w", err)
 	}
-	rm := risk.NewManager(limits)
 
 	dir := strings.TrimSpace(cfg.Strategies.Directory)
 	if dir == "" {
-		dir = "strategies"
+		dir = "data/strategies"
 	}
 
 	loader, err := js.NewLoader(dir)
 	if err != nil {
 		return nil, fmt.Errorf("lambda manager: create loader: %w", err)
 	}
-	if cfg.Strategies.RequireRegistry {
-		registryPath := filepath.Join(loader.Root(), "registry.json")
-		if _, err := os.Stat(registryPath); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("lambda manager: registry required but %s missing", registryPath)
-			}
-			return nil, fmt.Errorf("lambda manager: check registry: %w", err)
-		}
-	}
 
 	mgr := &Manager{
+		changes:                  sync.Mutex{},
 		mu:                       sync.RWMutex{},
-		lifecycleMu:              sync.RWMutex{},
-		lifecycleCtx:             context.Background(),
+		unverified:               contextstore.PendingChanges{},
+		restoreUncertain:         atomic.Bool{},
+		pendingStops:             make(map[string]bool),
+		lifecycleCtx:             ctx,
 		bus:                      bus,
 		pools:                    pools,
 		providers:                providers,
 		logger:                   logger,
 		registrar:                registrar,
-		riskManager:              rm,
+		riskManager:              nil,
 		jsLoader:                 loader,
-		dynamic:                  make(map[string]struct{}),
 		baseline:                 make(map[string]struct{}),
 		dynamicInstances:         make(map[string]struct{}),
 		clock:                    time.Now,
 		strategyDir:              loader.Root(),
-		base:                     make(map[string]StrategyDefinition),
-		strategies:               make(map[string]StrategyDefinition),
 		specs:                    make(map[string]config.LambdaSpec),
 		instances:                make(map[string]*lambdaInstance),
 		strategyStore:            nil,
 		orderStore:               nil,
+		spot:                     nil,
 		revisionUsage:            make(map[string]*revisionUsage),
 		revisionGauge:            nil,
 		revisionLifecycleMetric:  nil,
@@ -191,8 +185,18 @@ func NewManager(cfg config.AppConfig, bus eventbus.Bus, pools *pool.PoolManager,
 			opt(mgr)
 		}
 	}
+	if mgr.riskManager == nil {
+		mgr.riskManager = risk.NewManager(limits)
+	}
+	var verifyOwner func() error
+	if mgr.spot != nil {
+		verifyOwner = mgr.verifyRestoreWriter
+	}
+	if err := loader.Initialize(verifyOwner); err != nil {
+		return nil, fmt.Errorf("lambda manager: initialize registry: %w", err)
+	}
 	mgr.setupMetrics()
-	if _, err := mgr.installJavaScriptStrategies(context.Background()); err != nil {
+	if err := loader.Refresh(ctx); err != nil {
 		return nil, fmt.Errorf("lambda manager: install javascript strategies: %w", err)
 	}
 	return mgr, nil
@@ -248,5 +252,21 @@ func (m *Manager) setupMetrics() {
 		m.tagDeleteCounter = deleted
 	} else if m.logger != nil {
 		m.logger.Printf("lambda manager: register tag deletion counter: %v", err)
+	}
+}
+
+// Wait joins all running callbacks after the lifecycle context is canceled.
+// Process shutdown must not overwrite restart intent with a manual stop.
+func (m *Manager) Wait() {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	m.mu.RLock()
+	active := make([]*lambdaInstance, 0, len(m.instances))
+	for _, instance := range m.instances {
+		active = append(active, instance)
+	}
+	m.mu.RUnlock()
+	for _, instance := range active {
+		<-instance.done
 	}
 }

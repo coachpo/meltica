@@ -1,24 +1,28 @@
-# Exchange onboarding
+# 交易所接入
 
-> **读取时机**：接入场所或修改流订阅、订单簿、鉴权与回报前。
-> **适用路径**：`backend/internal/infra/adapters/**`、`backend/internal/app/provider/metadata.go`、`backend/internal/app/provider/registry.go`
+> **读取时机**：增加适配器、改变交易所协议或声明新的执行能力之前
+>
+> **适用路径**：`backend/internal/infra/adapters/**`、`backend/internal/app/provider/**`
 
-## Discovery and identity
+## 能力和身份
 
-Register both the factory and discoverable metadata. Keep venue endpoints separate from public capabilities and settings; the control plane builds its forms from the [adapter schema](../internal/app/provider/metadata.go). A factory alone is not enough for discovery. Respect provider aliases and nested configuration, apply defaults, and reject a missing event pool.
+先对照交易所的公开接口与实际样本，区分标的目录、报价、成交、历史、账户、派单和划转。登记能力前核对市场、账户模式、品类、域名与授权。缺少私有执行契约时只声明行情能力；交易适配器不能以总是返回“不支持”的提交桩通过验收。
 
-Seed instruments before routing. Refresh canonical-to-venue and reverse mappings together; reuse them for subscriptions, snapshots and orders. Keep the subscription envelope when a payload omits the instrument. Include the provider in diagnostics so aliases remain distinguishable.
+通过[连接注册表](../internal/app/provider)提供工厂、可发现的元数据和设置说明。校验默认值与必填项、凭据组合和注入的对象池。连接身份来自外层定义，不由嵌套设置改名。维护原生 ID、REST/WS 标识与规范化交易对之间的双向映射；目录刷新时一起替换，不能抛弃载荷外层给出的订阅上下文。交割期、结算币、乘数、数量与价格精度必须来自该市场。
 
-## Streams and books
+[连接目录](../internal/app/provider/instruments.go)以不可变快照发布。适配器仅在一次完整读取成功后构建新版本，与原始 ID 映射在同一把锁下替换；失败不生成新版本。按规范化标的精确查步长，外部取出的是独立副本。停止后缓存只供查看，换适配器或新启动成功时清空旧缓存，重启不会持久化或重放这个缓存。连接摘要只读数量与版本，不能为轮询复制或排序整个目录。
 
-Subscribe and unsubscribe dynamically on live connections. Use one connection per stream type unless the venue multiplexes channels. Identify public/private endpoint boundaries and heartbeat formats before sharing connections. Serialize and pace control frames within venue limits and use exponential backoff on retries.
+## 连接与恢复
 
-Check the [Binance Spot stream contract](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md) and [OKX WebSocket guidance](https://www.okx.com/docs-v5/en/) for heartbeat and sequence rules. Binance uses WebSocket control frames; OKX text feeds expect plain-text heartbeats. Do not transfer a venue’s sequence assumptions to another.
+- 对运行连接使用交易所原生的动态订阅和退订，按协议允许的流种复用套接字；分频道与多路复用分别见 [Binance](../internal/infra/adapters/binance) 和 [OKX](../internal/infra/adapters/okx)。独立历史采集有单独的重连边界，不能将它误作策略连接。
+- 核对控制帧预算、心跳、确认语义、批量与连接上限。串行调整订阅，重连采用有界速率和指数退避，恢复后重订阅；不能把连接成功当成订阅已生效。动态依赖的注册和释放须可以补偿。退出时关闭通道并交还池中资源。
+- 根据协议从快照开始，按顺序衔接增量。快照之前的增量需要核对能否衔接，断序或校验失败时旧簿失效，重新同步后才能作为订单依据。不要用接收时间猜测交易所序号。不同场所的重置、空心跳、数字或字符串序号不能共用未经验证的规则。
+- 私有流需要独立的身份与会话证据，每次重连重新认证并等订单订阅确认。参见 [Binance 用户数据流](https://github.com/binance/binance-spot-api-docs/blob/master/user-data-stream.md)、[WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md)和 [OKX 连接协议](https://www.okx.com/docs-v5/en/)。凭据不能发送给可任意指定的主机，不能跟随重定向或在错误里回显私有响应。
 
-Emit complete books, never raw deltas. Seed the [assembler](../internal/infra/adapters/shared/orderbook_assembler.go) from a sequenced REST snapshot or the venue’s initial WebSocket snapshot. Preserve pre-seed updates at the adapter boundary. Discard stale updates; on a gap or failed integrity check, resynchronize before replaying applicable diffs.
+## 资金与派单
 
-## Trading support
+交易适配器必须能核实账户与标的规则、发送前再次校验许可、处理完整生命周期回报、按原始 ID 查证、识别余额时间和单位。首次余额与后续增量需有可信基线；字段缺失不能写成零，断开后重新建立基线。WS 与 REST 有重叠时按[事件契约](event-lifecycle.md)交接，不能凭空补单号、成交价或账户时间。提交超时与明确拒绝分开，含资金影响的未知请求不自动重发。
 
-Advertise trading only with a working order path and authenticated private updates. Respect venue increments, precision, size limits, minimum notional, order types and time in force. Preserve client and venue identities through [orders](../internal/domain/schema/order.go) and [execution reports](../internal/domain/schema/event.go).
+## 验证
 
-Check REST and stream authentication separately. Start private feeds only with complete credentials, re-authenticate on reconnect, seed balances before applying updates and deduplicate overlapping channels. Normalize order states before publication. Verify with the [adapter acceptance plan](adapter-e2e.md).
+用本地传输替身验证畸形数据、心跳、订阅被拒、断序重连、撤订、金额转换和超时核对；检查拒绝时禁止的请求没有执行。先运行 `go test -race -count=1 ./internal/infra/adapters/... ./internal/app/provider ./internal/app/dispatcher`，再跑[网关回归](../CONTRIBUTING.md#验证)，并按[组合验收](adapter-e2e.md)区分适配器出口和策略实际收到的结果。新设置、市场或订单能力还须同步控制台验证、[覆盖表](../../docs/markets.md)和对应真实公开样本，不把替身当成账户验收。

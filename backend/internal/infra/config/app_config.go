@@ -2,9 +2,12 @@
 package config
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +17,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/coachpo/meltica/internal/app/risk"
+	"github.com/coachpo/meltica/internal/domain/schema"
 	"github.com/coachpo/meltica/internal/infra/bus/eventbus"
 )
 
@@ -122,32 +127,10 @@ func (c ObjectPoolConfig) QueueSize() int {
 
 // APIServerConfig configures the gateway's HTTP control surface.
 type APIServerConfig struct {
-	Addr      string `yaml:"addr"`
-	AuthToken string `yaml:"authToken"`
-}
-
-// RiskConfig defines risk parameters for a single strategy.
-
-// CircuitBreakerConfig describes cascading halt behaviour for repeated risk breaches.
-type CircuitBreakerConfig struct {
-	Enabled   bool   `yaml:"enabled"`
-	Threshold int    `yaml:"threshold"`
-	Cooldown  string `yaml:"cooldown"`
-}
-
-// RiskConfig defines risk parameters for a single strategy.
-type RiskConfig struct {
-	MaxPositionSize     string               `yaml:"maxPositionSize"`
-	MaxNotionalValue    string               `yaml:"maxNotionalValue"`
-	NotionalCurrency    string               `yaml:"notionalCurrency"`
-	OrderThrottle       float64              `yaml:"orderThrottle"`
-	OrderBurst          int                  `yaml:"orderBurst"`
-	MaxConcurrentOrders int                  `yaml:"maxConcurrentOrders"`
-	PriceBandPercent    float64              `yaml:"priceBandPercent"`
-	AllowedOrderTypes   []string             `yaml:"allowedOrderTypes"`
-	KillSwitchEnabled   bool                 `yaml:"killSwitchEnabled"`
-	MaxRiskBreaches     int                  `yaml:"maxRiskBreaches"`
-	CircuitBreaker      CircuitBreakerConfig `yaml:"circuitBreaker"`
+	ManualTransfers bool     `yaml:"manualTransfers"`
+	Addr            string   `yaml:"addr"`
+	AuthToken       string   `yaml:"authToken"`
+	AllowedOrigins  []string `yaml:"allowedOrigins"`
 }
 
 // TelemetryConfig configures OTLP exporters (metrics only).
@@ -158,10 +141,11 @@ type TelemetryConfig struct {
 	EnableMetrics bool   `yaml:"enableMetrics"`
 }
 
-// StrategiesConfig defines where JavaScript strategy sources are discovered.
+// StrategiesConfig separates the gateway registry from Git's optional
+// dedicated client configuration. Both paths are relative to the YAML file.
 type StrategiesConfig struct {
-	Directory       string `yaml:"directory"`
-	RequireRegistry bool   `yaml:"requireRegistry"`
+	MarketplaceGitConfig string `yaml:"marketplaceGitConfig"`
+	Directory            string `yaml:"directory"`
 }
 
 // DatabaseConfig controls PostgreSQL connectivity and migration behaviour.
@@ -177,9 +161,6 @@ type DatabaseConfig struct {
 
 func (c *DatabaseConfig) applyDefaults() {
 	c.DSN = strings.TrimSpace(c.DSN)
-	if c.DSN == "" {
-		c.DSN = "postgresql://localhost:5432/meltica"
-	}
 	if c.MaxConns <= 0 {
 		c.MaxConns = 16
 	}
@@ -202,7 +183,7 @@ func (c *DatabaseConfig) applyDefaults() {
 
 func (c DatabaseConfig) validate() error {
 	if strings.TrimSpace(c.DSN) == "" {
-		return fmt.Errorf("dsn required")
+		return fmt.Errorf("set DATABASE_URL or database.dsn")
 	}
 	if c.MaxConns <= 0 {
 		return fmt.Errorf("maxConns must be >0")
@@ -231,15 +212,16 @@ type AppConfig struct {
 	Providers   map[Provider]map[string]any `yaml:"providers"`
 	Eventbus    EventbusConfig              `yaml:"eventbus"`
 	Pools       PoolConfig                  `yaml:"pools"`
-	Risk        RiskConfig                  `yaml:"risk"`
+	Risk        schema.RiskConfig           `yaml:"risk"`
 	APIServer   APIServerConfig             `yaml:"apiServer"`
 	Telemetry   TelemetryConfig             `yaml:"telemetry"`
 	Strategies  StrategiesConfig            `yaml:"strategies"`
 	Database    DatabaseConfig              `yaml:"database"`
 }
 
-func defaultRiskConfig() RiskConfig {
-	return RiskConfig{
+func defaultRiskConfig() schema.RiskConfig {
+	return schema.RiskConfig{
+		PreTrade:            schema.PreTradeConfig{Orders: []schema.OrderLimitConfig{}, MaxSignalAge: "", MaxBalanceAge: "", MaxThrottleWait: "", MaxPriceAge: ""},
 		MaxPositionSize:     "250",
 		MaxNotionalValue:    "50000",
 		NotionalCurrency:    "USDT",
@@ -250,7 +232,7 @@ func defaultRiskConfig() RiskConfig {
 		AllowedOrderTypes:   []string{"Limit", "Market"},
 		KillSwitchEnabled:   true,
 		MaxRiskBreaches:     3,
-		CircuitBreaker: CircuitBreakerConfig{
+		CircuitBreaker: schema.CircuitBreakerConfig{
 			Enabled:   true,
 			Threshold: 4,
 			Cooldown:  "90s",
@@ -267,7 +249,9 @@ func (c *AppConfig) applyRiskDefaults(riskProvided bool) {
 
 // Load reads and validates an AppConfig from the provided YAML file.
 func Load(ctx context.Context, configPath string) (AppConfig, error) {
-	_ = ctx
+	if err := ctx.Err(); err != nil {
+		return AppConfig{}, fmt.Errorf("read config: %w", err)
+	}
 
 	reader, closer, err := openConfigFile(configPath)
 	if err != nil {
@@ -275,38 +259,55 @@ func Load(ctx context.Context, configPath string) (AppConfig, error) {
 	}
 	defer closer()
 
-	bytes, err := io.ReadAll(reader)
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return AppConfig{}, fmt.Errorf("read config: %w", err)
 	}
 
-	var envelope map[string]any
-	if err := yaml.Unmarshal(bytes, &envelope); err != nil {
-		return AppConfig{}, fmt.Errorf("unmarshal config: %w", err)
-	}
-	riskProvided := false
-	if rawRisk, ok := envelope["risk"]; ok && rawRisk != nil {
-		switch typed := rawRisk.(type) {
-		case map[string]any:
-			if len(typed) > 0 {
-				riskProvided = true
-			}
-		default:
-			riskProvided = true
-		}
-	}
-
 	var cfg AppConfig
-	if err := yaml.Unmarshal(bytes, &cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil {
 		return AppConfig{}, fmt.Errorf("unmarshal config: %w", err)
 	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return AppConfig{}, fmt.Errorf("expected exactly one YAML configuration document")
+	}
 
-	cfg.applyRiskDefaults(riskProvided)
+	var fields struct {
+		Risk map[string]yaml.Node `yaml:"risk"`
+	}
+	if err := yaml.Unmarshal(data, &fields); err != nil {
+		return AppConfig{}, fmt.Errorf("decode risk fields: %w", err)
+	}
+	if err := validateRiskNumbers(cfg.Risk, fields.Risk); err != nil {
+		return AppConfig{}, err
+	}
+	cfg.applyRiskDefaults(len(fields.Risk) > 0)
+	if dsn := strings.TrimSpace(os.Getenv("DATABASE_URL")); dsn != "" {
+		if configured := strings.TrimSpace(cfg.Database.DSN); configured != "" && configured != dsn {
+			return AppConfig{}, fmt.Errorf("conflicting DATABASE_URL and database.dsn; specify one database")
+		}
+		cfg.Database.DSN = dsn
+	}
+	if token := strings.TrimSpace(os.Getenv("MELTICA_API_AUTH_TOKEN")); token != "" {
+		cfg.APIServer.AuthToken = token
+	}
 
 	if err := cfg.normalise(); err != nil {
 		return AppConfig{}, err
 	}
 
+	for _, path := range []*string{&cfg.Strategies.Directory, &cfg.Strategies.MarketplaceGitConfig} {
+		if *path == "" || filepath.IsAbs(*path) {
+			continue
+		}
+		dir, err := filepath.Abs(filepath.Dir(strings.TrimSpace(configPath)))
+		if err != nil {
+			return AppConfig{}, fmt.Errorf("resolve config directory: %w", err)
+		}
+		*path = filepath.Join(dir, *path)
+	}
 	if err := cfg.Validate(); err != nil {
 		return AppConfig{}, err
 	}
@@ -316,11 +317,14 @@ func Load(ctx context.Context, configPath string) (AppConfig, error) {
 
 func (c *AppConfig) normalise() error {
 	normalised := make(map[Provider]map[string]any, len(c.Providers))
+	names := make(map[string]bool, len(c.Providers))
 	for key, value := range c.Providers {
 		normalizedKey := Provider(normalizeProviderName(string(key)))
-		if _, exists := normalised[normalizedKey]; exists {
+		keyName := ResourceKey(string(normalizedKey))
+		if names[keyName] {
 			return fmt.Errorf("duplicate provider name %q", normalizedKey)
 		}
+		names[keyName] = true
 		normalised[normalizedKey] = value
 	}
 	c.Providers = normalised
@@ -335,29 +339,12 @@ func (c *AppConfig) normalise() error {
 		c.Eventbus.ExtensionPayloadCapBytes = eventbus.DefaultExtensionPayloadCapBytes
 	}
 
+	c.Strategies.MarketplaceGitConfig = strings.TrimSpace(c.Strategies.MarketplaceGitConfig)
 	strategyDir := strings.TrimSpace(c.Strategies.Directory)
 	if strategyDir == "" {
-		strategyDir = "strategies"
+		strategyDir = "../data/strategies"
 	}
 	c.Strategies.Directory = filepath.Clean(strategyDir)
-
-	if len(c.Risk.AllowedOrderTypes) > 0 {
-		normalized := make([]string, 0, len(c.Risk.AllowedOrderTypes))
-		seen := make(map[string]struct{}, len(c.Risk.AllowedOrderTypes))
-		for _, ot := range c.Risk.AllowedOrderTypes {
-			trimmed := strings.TrimSpace(ot)
-			if trimmed == "" {
-				continue
-			}
-			key := strings.ToLower(trimmed)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			normalized = append(normalized, trimmed)
-		}
-		c.Risk.AllowedOrderTypes = normalized
-	}
 
 	c.Database.applyDefaults()
 
@@ -398,39 +385,21 @@ func (c AppConfig) Validate() error {
 	if strings.TrimSpace(c.APIServer.Addr) == "" {
 		return fmt.Errorf("apiServer addr required")
 	}
+	for _, origin := range c.APIServer.AllowedOrigins {
+		u, err := url.Parse(origin)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" || origin != u.Scheme+"://"+u.Host || strings.Contains(u.Host, "*") {
+			return fmt.Errorf("apiServer.allowedOrigins must contain exact http(s) origins without paths")
+		}
+	}
+	if c.APIServer.ManualTransfers && strings.TrimSpace(c.APIServer.AuthToken) == "" {
+		return fmt.Errorf("manual transfers require an API bearer token")
+	}
 	if requiresAPIServerAuthToken(c.Environment) && strings.TrimSpace(c.APIServer.AuthToken) == "" {
 		return fmt.Errorf("apiServer authToken required for %s environment", c.Environment)
 	}
 
-	if c.Risk.MaxPositionSize == "" {
-		return fmt.Errorf("risk maxPositionSize required")
-	}
-	if c.Risk.MaxNotionalValue == "" {
-		return fmt.Errorf("risk maxNotionalValue required")
-	}
-	if c.Risk.NotionalCurrency == "" {
-		return fmt.Errorf("risk notionalCurrency required")
-	}
-	if c.Risk.OrderThrottle <= 0 {
-		return fmt.Errorf("risk orderThrottle must be > 0")
-	}
-	if c.Risk.OrderBurst <= 0 {
-		return fmt.Errorf("risk orderBurst must be > 0")
-	}
-	if c.Risk.MaxConcurrentOrders < 0 {
-		return fmt.Errorf("risk maxConcurrentOrders must be >= 0")
-	}
-	if c.Risk.PriceBandPercent < 0 {
-		return fmt.Errorf("risk priceBandPercent must be >= 0")
-	}
-	if c.Risk.MaxRiskBreaches < 0 {
-		return fmt.Errorf("risk maxRiskBreaches must be >= 0")
-	}
-	if c.Risk.CircuitBreaker.Threshold < 0 {
-		return fmt.Errorf("risk circuitBreaker threshold must be >= 0")
-	}
-	if c.Risk.CircuitBreaker.Enabled && strings.TrimSpace(c.Risk.CircuitBreaker.Cooldown) == "" {
-		return fmt.Errorf("risk circuitBreaker cooldown required when enabled")
+	if _, err := risk.ParseLimits(c.Risk); err != nil {
+		return fmt.Errorf("risk %w", err)
 	}
 
 	if strings.TrimSpace(c.Telemetry.ServiceName) == "" {

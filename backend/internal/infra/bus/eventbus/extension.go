@@ -21,11 +21,11 @@ func enforceExtensionPayloadCap(evt *schema.Event, capBytes int) error {
 		return fmt.Errorf("eventbus extension payload encode: %w", err)
 	}
 	if size > capBytes {
-		return errs.New(
+		return fmt.Errorf("validate extension: %w", errs.New(
 			"eventbus/extension",
 			errs.CodeInvalid,
 			errs.WithMessage(fmt.Sprintf("extension payload %d bytes exceeds cap %d bytes", size, capBytes)),
-		)
+		))
 	}
 	return nil
 }

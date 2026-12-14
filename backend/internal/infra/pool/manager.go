@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -34,16 +33,15 @@ var (
 // - pool.capacity: Observable gauge of each pool's total capacity
 // - pool.available: Observable gauge of available objects per pool
 //
-// Note: Pool utilization can be computed as (active/capacity) in query layer.
+// Active leases include queued trades and transient execution reports.
+// Capacity and availability refer only to ordinary slots.
 //
 //nolint:revive // PoolManager matches specification terminology.
 type PoolManager struct {
 	mu           sync.RWMutex
-	pools        map[string]*objectPool
+	pools        map[string]*registeredPool
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
-	inFlight     sync.WaitGroup
-	activeCount  atomic.Int64
 
 	objectsBorrowedCounter metric.Int64Counter
 	activeObjectsGauge     metric.Int64UpDownCounter
@@ -52,10 +50,15 @@ type PoolManager struct {
 	poolAvailableGauge     metric.Int64ObservableGauge
 }
 
+type registeredPool struct {
+	*objectPool
+	attrs metric.MeasurementOption
+}
+
 // NewPoolManager constructs an initialized pool manager ready for pool registration.
 func NewPoolManager() *PoolManager {
 	pm := new(PoolManager)
-	pm.pools = make(map[string]*objectPool)
+	pm.pools = make(map[string]*registeredPool)
 	pm.shutdownCh = make(chan struct{})
 
 	meter := otel.Meter("pool")
@@ -75,29 +78,23 @@ func NewPoolManager() *PoolManager {
 		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
 			pm.mu.RLock()
 			defer pm.mu.RUnlock()
-			for name, pool := range pm.pools {
+			for _, pool := range pm.pools {
 				if pool != nil {
-					observer.Observe(int64(pool.getCapacity()), metric.WithAttributes(
-						attribute.String("environment", telemetry.Environment()),
-						attribute.String("pool_name", name),
-						attribute.String("object_type", pool.getObjectType())))
+					observer.Observe(int64(pool.capacity), pool.attrs)
 				}
 			}
 			return nil
 		}))
 
 	pm.poolAvailableGauge, _ = meter.Int64ObservableGauge("pool.available",
-		metric.WithDescription("Number of available objects in each pool"),
+		metric.WithDescription("Number of available ordinary slots in each pool"),
 		metric.WithUnit("{object}"),
 		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
 			pm.mu.RLock()
 			defer pm.mu.RUnlock()
-			for name, pool := range pm.pools {
+			for _, pool := range pm.pools {
 				if pool != nil {
-					observer.Observe(pool.getAvailable(), metric.WithAttributes(
-						attribute.String("environment", telemetry.Environment()),
-						attribute.String("pool_name", name),
-						attribute.String("object_type", pool.getObjectType())))
+					observer.Observe(pool.getAvailable(), pool.attrs)
 				}
 			}
 			return nil
@@ -121,151 +118,82 @@ func (pm *PoolManager) RegisterPool(name string, capacity int, queueSize int, ne
 		return fmt.Errorf("pool manager: pool %s already registered", name)
 	}
 
-	var objectType string
-	factory := func() PooledObject {
-		obj := newFunc()
-		po, ok := obj.(PooledObject)
-		if !ok {
-			panic(fmt.Sprintf("pool manager: object does not implement PooledObject: %T", obj))
-		}
-		if objectType == "" {
-			objectType = fmt.Sprintf("%T", po)
-		}
-		return po
-	}
-
-	sampleObj := factory()
-	sampleObj.Reset()
-
-	pool, err := newObjectPool(name, objectType, capacity, queueSize, factory)
+	pool, err := newObjectPool(name, capacity, queueSize, newFunc)
 	if err != nil {
 		return err
 	}
-	pm.pools[name] = pool
+	pm.pools[name] = &registeredPool{
+		objectPool: pool,
+		attrs: metric.WithAttributes(
+			attribute.String("environment", telemetry.Environment()),
+			attribute.String("pool_name", name),
+			attribute.String("object_type", pool.objectType)),
+	}
 	return nil
 }
 
-// Get acquires an object from the named pool respecting manager shutdown state.
-func (pm *PoolManager) Get(ctx context.Context, poolName string) (PooledObject, error) {
-	start := time.Now()
-
+func (pm *PoolManager) borrow(ctx context.Context, name string, count int, wait bool) ([]PooledObject, error) {
+	if count <= 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case <-pm.shutdownCh:
 		return nil, ErrPoolManagerClosed
 	default:
 	}
-
-	pool, err := pm.lookup(poolName)
+	pool, err := pm.lookup(name)
 	if err != nil {
 		return nil, err
 	}
-
-	obj, err := pool.get(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("pool manager: get %s: %w", poolName, err)
+	start := time.Now()
+	objects, err := pool.acquire(ctx, count, wait)
+	if err != nil || len(objects) == 0 {
+		return nil, err
 	}
-
-	pm.inFlight.Add(1)
-	pm.activeCount.Add(1)
-
-	objectType := pool.getObjectType()
-	if pm.objectsBorrowedCounter != nil {
-		pm.objectsBorrowedCounter.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("environment", telemetry.Environment()),
-			attribute.String("pool_name", poolName),
-			attribute.String("object_type", objectType)))
-	}
-	pm.recordActiveGauge(ctx, pool, poolName, 1)
-	if pm.borrowDuration != nil {
-		duration := time.Since(start).Milliseconds()
-		pm.borrowDuration.Record(ctx, float64(duration), metric.WithAttributes(
-			attribute.String("environment", telemetry.Environment()),
-			attribute.String("pool_name", poolName),
-			attribute.String("object_type", objectType)))
-	}
-
-	return obj, nil
-}
-
-// GetMany acquires multiple objects from the named pool.
-func (pm *PoolManager) GetMany(ctx context.Context, poolName string, count int) ([]PooledObject, error) {
-	if count <= 0 {
-		return nil, nil
-	}
-
-	objects := make([]PooledObject, 0, count)
-	for i := 0; i < count; i++ {
-		obj, err := pm.Get(ctx, poolName)
-		if err != nil {
-			pm.PutMany(poolName, objects)
-			return nil, err
-		}
-		objects = append(objects, obj)
-	}
+	attrs := pool.attrs
+	pm.objectsBorrowedCounter.Add(ctx, int64(count), attrs)
+	pm.activeObjectsGauge.Add(ctx, int64(count), attrs)
+	pm.borrowDuration.Record(ctx, float64(time.Since(start))/float64(time.Millisecond), attrs)
 	return objects, nil
 }
 
-// TryGet attempts to acquire an object from the named pool without blocking.
-// It returns (nil, false, nil) when no objects are currently available.
-func (pm *PoolManager) TryGet(poolName string) (PooledObject, bool, error) {
-	select {
-	case <-pm.shutdownCh:
-		return nil, false, ErrPoolManagerClosed
-	default:
-	}
-
-	pool, err := pm.lookup(poolName)
+// Get waits for a lease until cancellation or shutdown.
+func (pm *PoolManager) Get(ctx context.Context, poolName string) (PooledObject, error) {
+	objects, err := pm.borrow(ctx, poolName, 1, true)
 	if err != nil {
+		return nil, err
+	}
+	return objects[0], nil
+}
+
+// GetMany waits for the entire batch without holding partial leases.
+func (pm *PoolManager) GetMany(ctx context.Context, poolName string, count int) ([]PooledObject, error) {
+	return pm.borrow(ctx, poolName, count, true)
+}
+
+// TryGet never queues behind outstanding borrowers.
+func (pm *PoolManager) TryGet(poolName string) (PooledObject, bool, error) {
+	objects, err := pm.borrow(context.Background(), poolName, 1, false)
+	if len(objects) == 0 {
 		return nil, false, err
 	}
-
-	obj, ok, err := pool.tryGet()
-	if err != nil || !ok {
-		return nil, ok, err
-	}
-
-	pm.inFlight.Add(1)
-	pm.activeCount.Add(1)
-	pm.recordActiveGauge(context.Background(), pool, poolName, 1)
-	return obj, true, nil
+	return objects[0], true, nil
 }
 
-// TryGetMany attempts to acquire multiple objects without blocking.
+// TryGetMany acquires either the entire batch or nothing without queuing.
 func (pm *PoolManager) TryGetMany(poolName string, count int) ([]PooledObject, bool, error) {
-	if count <= 0 {
-		return nil, true, nil
-	}
-
-	objects := make([]PooledObject, 0, count)
-	for i := 0; i < count; i++ {
-		obj, ok, err := pm.TryGet(poolName)
-		if err != nil {
-			pm.PutMany(poolName, objects)
-			return nil, false, err
-		}
-		if !ok {
-			pm.PutMany(poolName, objects)
-			return nil, false, nil
-		}
-		objects = append(objects, obj)
-	}
-	return objects, true, nil
+	objects, err := pm.borrow(context.Background(), poolName, count, false)
+	return objects, count <= 0 || len(objects) == count, err
 }
 
-// Put returns an object to the named pool, panicking if the pool is unknown.
+// Put panics if the caller does not own the returned object.
 func (pm *PoolManager) Put(poolName string, obj PooledObject) {
-	pool, err := pm.lookup(poolName)
-	if err != nil {
+	if _, err := pm.TryPut(poolName, obj); err != nil {
 		panic(err)
 	}
-
-	defer pm.inFlight.Done()
-	defer pm.activeCount.Add(-1)
-	if err := pool.put(obj); err != nil {
-		panic(err)
-	}
-
-	pm.recordActiveGauge(context.Background(), pool, poolName, -1)
 }
 
 // PutMany returns multiple objects to the named pool.
@@ -278,100 +206,72 @@ func (pm *PoolManager) PutMany(poolName string, objects []PooledObject) {
 	}
 }
 
-// TryPut attempts to return an object to the pool without blocking.
-// It returns false when the pool rejected the object (for example due to a double put).
+// TryPut rejects unknown pools, foreign objects and duplicate returns.
 func (pm *PoolManager) TryPut(poolName string, obj PooledObject) (bool, error) {
 	pool, err := pm.lookup(poolName)
 	if err != nil {
 		return false, err
 	}
-
-	success, putErr := pool.tryPut(obj)
-	if success {
-		pm.inFlight.Done()
-		pm.activeCount.Add(-1)
-		pm.recordActiveGauge(context.Background(), pool, poolName, -1)
-	} else if putErr == nil {
-		log.Printf("pool manager: try put rejected for pool %s", poolName)
-	}
-	return success, putErr
-}
-
-// TryPutMany attempts to return multiple objects without blocking.
-func (pm *PoolManager) TryPutMany(poolName string, objects []PooledObject) (bool, error) {
-	if len(objects) == 0 {
-		return true, nil
-	}
-
-	pool, err := pm.lookup(poolName)
-	if err != nil {
+	if err := pool.put(obj); err != nil {
 		return false, err
 	}
+	pm.activeObjectsGauge.Add(context.Background(), -1, pool.attrs)
+	return true, nil
+}
 
-	success := true
+// TryPutMany returns all valid leases even when one return is rejected.
+func (pm *PoolManager) TryPutMany(poolName string, objects []PooledObject) (bool, error) {
+	var failures []error
 	for _, obj := range objects {
 		if obj == nil {
 			continue
 		}
-		putSuccess, putErr := pool.tryPut(obj)
-		if putSuccess {
-			pm.inFlight.Done()
-			pm.activeCount.Add(-1)
-			pm.recordActiveGauge(context.Background(), pool, poolName, -1)
-			continue
+		if _, err := pm.TryPut(poolName, obj); err != nil {
+			failures = append(failures, err)
 		}
-		if putErr != nil {
-			return false, putErr
-		}
-		log.Printf("pool manager: try put many rejected for pool %s", poolName)
-		success = false
 	}
-	return success, nil
+	return len(failures) == 0, errors.Join(failures...)
 }
 
-// Shutdown waits for all in-flight pooled objects to be returned or cancels
-// after the provided context (defaulting to 5 seconds). Outstanding objects
-// are logged with acquisition stacks when available.
+// Shutdown stops new leases and waits for existing ones. A timeout does not
+// revoke borrowed objects: their owners can still return them safely.
 func (pm *PoolManager) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var cancel context.CancelFunc
 	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-	}
-	if cancel != nil {
 		defer cancel()
 	}
 
 	pm.shutdownOnce.Do(func() {
-		close(pm.shutdownCh)
 		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		close(pm.shutdownCh)
 		for _, pool := range pm.pools {
-			if pool != nil {
-				pool.close()
-			}
+			pool.close()
 		}
-		pm.mu.Unlock()
 	})
 
-	done := make(chan struct{})
-	go func() {
-		pm.inFlight.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		remaining := pm.activeCount.Load()
-		pm.logOutstanding(remaining)
-		return fmt.Errorf("shutdown timeout: %d pooled objects unreturned", remaining)
+	// Registration is closed and the map is now immutable.
+	for _, pool := range pm.pools {
+		select {
+		case <-pool.drained:
+			continue
+		default:
+		}
+		select {
+		case <-pool.drained:
+		case <-ctx.Done():
+			remaining := pool.outstanding()
+			return fmt.Errorf("shutdown pool %s: %d unreturned: %w", pool.name, remaining, ctx.Err())
+		}
 	}
+	return nil
 }
 
-func (pm *PoolManager) lookup(name string) (*objectPool, error) {
+func (pm *PoolManager) lookup(name string) (*registeredPool, error) {
 	pm.mu.RLock()
 	pool, ok := pm.pools[name]
 	pm.mu.RUnlock()
@@ -379,27 +279,6 @@ func (pm *PoolManager) lookup(name string) (*objectPool, error) {
 		return nil, fmt.Errorf("%w: %s", ErrPoolNotRegistered, name)
 	}
 	return pool, nil
-}
-
-func (pm *PoolManager) recordActiveGauge(ctx context.Context, pool *objectPool, poolName string, delta int64) {
-	if pm.activeObjectsGauge == nil || pool == nil {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	pm.activeObjectsGauge.Add(ctx, delta, metric.WithAttributes(
-		attribute.String("environment", telemetry.Environment()),
-		attribute.String("pool_name", poolName),
-		attribute.String("object_type", pool.getObjectType())))
-}
-
-func (pm *PoolManager) logOutstanding(remaining int64) {
-	if remaining <= 0 {
-		return
-	}
-	log.Printf("pool manager: shutdown timed out with %d objects in flight", remaining)
-	log.Printf("pool manager: outstanding pools may still hold borrowed objects")
 }
 
 // BorrowEventInst acquires an Event from the pool.
@@ -416,7 +295,49 @@ func (pm *PoolManager) BorrowEventInst(ctx context.Context) (*schema.Event, erro
 		pm.Put("Event", obj)
 		return nil, fmt.Errorf("event pool: unexpected type %T", obj)
 	}
-	evt.Reset()
+	return evt, nil
+}
+
+// BufferTrade moves an already acquired public trade to a bounded
+// subscription. It still needs exactly one return; do not use this for
+// producer queues, account reports or partially allocated fan-outs.
+func (pm *PoolManager) BufferTrade(evt *schema.Event) error {
+	if evt == nil || evt.Type != schema.EventTypeTrade {
+		return fmt.Errorf("only public trades can use subscription capacity")
+	}
+	p, err := pm.lookup("Event")
+	if err != nil {
+		return err
+	}
+	return p.buffer(evt, func() PooledObject { return new(schema.Event) })
+}
+
+// BorrowExecutionEvent never waits behind market callbacks. A synchronous
+// order response must reach the dispatcher even if every ordinary lease is
+// queued for those same callbacks. Overflow is bounded by the adapter queue
+// and in-flight publishers, is tracked until returned, and never grows free.
+func (pm *PoolManager) BorrowExecutionEvent(ctx context.Context) (*schema.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("execution report: %w", err)
+	}
+	evt, ok, err := pm.TryBorrowEventInst()
+	if err != nil || ok {
+		return evt, err
+	}
+	p, err := pm.lookup("Event")
+	if err != nil {
+		return nil, err
+	}
+	evt = new(schema.Event)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrPoolManagerClosed
+	}
+	p.leased[evt] = transientLease
+	p.mu.Unlock()
+	pm.objectsBorrowedCounter.Add(ctx, 1, p.attrs)
+	pm.activeObjectsGauge.Add(ctx, 1, p.attrs)
 	return evt, nil
 }
 
@@ -441,7 +362,6 @@ func (pm *PoolManager) BorrowEventInsts(ctx context.Context, count int) ([]*sche
 			pm.PutMany("Event", objects)
 			return nil, fmt.Errorf("event pool: unexpected type %T", obj)
 		}
-		evt.Reset()
 		events[i] = evt
 	}
 	return events, nil
@@ -461,7 +381,6 @@ func (pm *PoolManager) TryBorrowEventInst() (*schema.Event, bool, error) {
 		pm.Put("Event", obj)
 		return nil, false, fmt.Errorf("event pool: unexpected type %T", obj)
 	}
-	evt.Reset()
 	return evt, true, nil
 }
 
@@ -486,7 +405,6 @@ func (pm *PoolManager) TryBorrowEventInsts(count int) ([]*schema.Event, bool, er
 			pm.PutMany("Event", objects)
 			return nil, false, fmt.Errorf("event pool: unexpected type %T", obj)
 		}
-		evt.Reset()
 		events[i] = evt
 	}
 	return events, true, nil

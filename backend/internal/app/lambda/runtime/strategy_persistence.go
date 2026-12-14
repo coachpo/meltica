@@ -1,152 +1,123 @@
-// Package runtime manages lambda lifecycle orchestration and strategy execution.
 package runtime
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"strings"
 
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/strategystore"
 	"github.com/coachpo/meltica/internal/infra/config"
 )
 
-func (m *Manager) strategySnapshot(id string) (strategystore.Snapshot, bool) {
-	m.mu.RLock()
-	spec, ok := m.specs[id]
-	if !ok {
-		m.mu.RUnlock()
-		var empty strategystore.Snapshot
-		return empty, false
-	}
-	_, running := m.instances[id]
-	m.mu.RUnlock()
+// ErrPersistence distinguishes a failed durable mutation from invalid input.
+var ErrPersistence = errors.New("instance persistence failed")
 
-	snapshot := strategystore.Snapshot{
-		ID:              spec.ID,
-		Strategy:        strategystore.Strategy{Identifier: spec.Strategy.Identifier, Selector: spec.Strategy.Selector, Tag: spec.Strategy.Tag, Hash: spec.Strategy.Hash, Config: copyMap(spec.Strategy.Config)},
+// UnverifiedChanges identifies individual writes, not a whole-context restore.
+func (m *Manager) UnverifiedChanges() []string { return m.unverified.Names() }
+
+func (m *Manager) save(spec config.LambdaSpec, running, dynamic, baseline bool) error {
+	if m.RestoreUncertain() && !baseline || m.unverified.Contains(spec.ID) {
+		return contextstore.ErrUnverified
+	}
+	if m.strategyStore == nil {
+		return nil
+	}
+	snapshot := m.snapshot(spec, running, dynamic, baseline)
+	if err := m.strategyStore.Save(m.lifecycleCtx, snapshot); err != nil {
+		m.unverified.Observe(spec.ID, err)
+		return fmt.Errorf("%w: save %s: %w", ErrPersistence, spec.ID, err)
+	}
+	return nil
+}
+
+func (m *Manager) snapshot(spec config.LambdaSpec, running, dynamic, baseline bool) strategystore.Snapshot {
+	return strategystore.Snapshot{
+		OriginID: spec.OriginID, ID: spec.ID, Strategy: strategystore.Strategy{
+			Identifier: spec.Strategy.Identifier, Selector: spec.Strategy.Selector, Tag: spec.Strategy.Tag,
+			Hash: spec.Strategy.Hash, Contract: spec.Strategy.Contract, Config: copyMap(spec.Strategy.Config),
+		},
 		Providers:       append([]string(nil), spec.Providers...),
-		ProviderSymbols: cloneSymbolMap(spec.ProviderSymbols),
-		Running:         running,
-		Dynamic:         m.isDynamicInstance(spec.ID),
-		Baseline:        m.isBaselineInstance(spec.ID),
-		Metadata:        map[string]any{},
-		UpdatedAt:       m.clock(),
-	}
-	return snapshot, true
-}
-
-func (m *Manager) persistStrategy(id string) {
-	if m == nil || m.strategyStore == nil {
-		return
-	}
-	snapshot, ok := m.strategySnapshot(id)
-	if !ok {
-		return
-	}
-	ctx := m.parentContext()
-	if err := m.strategyStore.Save(ctx, snapshot); err != nil && m.logger != nil {
-		m.logger.Printf("strategy/%s: persist failed: %v", id, err)
+		ProviderSymbols: cloneSymbolMap(spec.ProviderSymbols), Running: running,
+		Dynamic: dynamic, Baseline: baseline, Metadata: map[string]any{}, UpdatedAt: m.clock(),
 	}
 }
 
-func (m *Manager) deleteStrategy(id string) {
-	if m == nil || m.strategyStore == nil {
-		return
-	}
-	ctx := m.parentContext()
-	if err := m.strategyStore.Delete(ctx, id); err != nil && m.logger != nil {
-		m.logger.Printf("strategy/%s: delete snapshot failed: %v", id, err)
-	}
+func (m *Manager) saveState(spec config.LambdaSpec, running bool) error {
+	return m.save(spec, running, m.IsDynamic(spec.ID), m.IsBaseline(spec.ID))
 }
 
-func (m *Manager) restoreStrategySnapshot(ctx context.Context, snapshot strategystore.Snapshot) {
-	if snapshot.ID == "" {
-		return
-	}
-	spec := specFromSnapshot(snapshot)
-	if err := m.ensureSpec(&spec, true); err != nil {
-		if m.logger != nil {
-			m.logger.Printf("strategy/%s: restore spec failed: %v", snapshot.ID, err)
-		}
-		return
-	}
-	m.setBaselineInstance(snapshot.ID, snapshot.Baseline)
-	m.setDynamicInstance(snapshot.ID, snapshot.Dynamic)
-	if snapshot.Running {
-		if err := m.Start(ctx, snapshot.ID); err != nil && m.logger != nil {
-			if !errors.Is(err, ErrInstanceAlreadyRunning) {
-				m.logger.Printf("strategy/%s: restore start failed: %v", snapshot.ID, err)
-			}
-		}
-	}
-}
-
-// RestoreSnapshot rehydrates a strategy instance snapshot without failing the manager on errors.
-func (m *Manager) RestoreSnapshot(ctx context.Context, snapshot strategystore.Snapshot) {
-	if m == nil {
-		return
-	}
-	m.restoreStrategySnapshot(ctx, snapshot)
-}
-
-func specFromSnapshot(snapshot strategystore.Snapshot) config.LambdaSpec {
-	spec := config.LambdaSpec{
-		ID:              snapshot.ID,
-		Strategy:        config.LambdaStrategySpec{Identifier: snapshot.Strategy.Identifier, Config: copyMap(snapshot.Strategy.Config), Selector: snapshot.Strategy.Selector, Tag: snapshot.Strategy.Tag, Hash: snapshot.Strategy.Hash},
-		Providers:       append([]string(nil), snapshot.Providers...),
-		ProviderSymbols: buildProviderSymbols(snapshot.ProviderSymbols),
-	}
-	if len(snapshot.Providers) > 0 && len(spec.ProviderSymbols) == 0 {
-		spec.Providers = append([]string(nil), snapshot.Providers...)
-	} else {
-		spec.RefreshProviders()
-	}
-	return sanitizeSpec(spec)
-}
-
-func (m *Manager) setBaselineInstance(id string, baseline bool) {
-	if m == nil {
-		return
-	}
+func (m *Manager) publishSpec(spec config.LambdaSpec, dynamic, baseline bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if baseline {
-		m.baseline[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
-	} else {
-		delete(m.baseline, strings.ToLower(strings.TrimSpace(id)))
-	}
-}
-
-func (m *Manager) isBaselineInstance(id string) bool {
-	if m == nil || id == "" {
-		return false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, ok := m.baseline[strings.ToLower(strings.TrimSpace(id))]
-	return ok
-}
-
-func (m *Manager) setDynamicInstance(id string, dynamic bool) {
-	if m == nil || id == "" {
-		return
-	}
-	key := strings.ToLower(strings.TrimSpace(id))
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.publishSpecLocked(spec)
+	key := config.ResourceKey(spec.ID)
 	if dynamic {
 		m.dynamicInstances[key] = struct{}{}
 	} else {
 		delete(m.dynamicInstances, key)
 	}
+	if baseline {
+		m.baseline[key] = struct{}{}
+	} else {
+		delete(m.baseline, key)
+	}
 }
 
-func (m *Manager) isDynamicInstance(id string) bool {
-	if m == nil || id == "" {
-		return false
+func (m *Manager) publishSpecLocked(spec config.LambdaSpec) {
+	m.ensureRevisionUsageLocked(spec.Strategy.Identifier, spec.Strategy.Hash)
+	m.specs[spec.ID] = cloneSpec(spec)
+}
+
+// RestoreSnapshot stages a committed definition at its exact pin. No VM can
+// run until all startup definitions have been validated.
+func (m *Manager) RestoreSnapshot(snapshot strategystore.Snapshot) error {
+	m.changes.Lock()
+	defer m.changes.Unlock()
+	spec, err := m.ResolveSnapshot(specFromSnapshot(snapshot))
+	if err != nil {
+		return err
 	}
+	if m.hasInstance(spec.ID) {
+		return ErrInstanceExists
+	}
+	m.publishSpec(spec, snapshot.Dynamic, snapshot.Baseline)
+	return nil
+}
+
+func specFromSnapshot(snapshot strategystore.Snapshot) config.LambdaSpec {
+	spec := config.LambdaSpec{
+		OriginID: snapshot.OriginID, ID: snapshot.ID,
+		Strategy:        config.LambdaStrategySpec{Identifier: snapshot.Strategy.Identifier, Config: copyMap(snapshot.Strategy.Config), Selector: snapshot.Strategy.Selector, Tag: snapshot.Strategy.Tag, Hash: snapshot.Strategy.Hash, Contract: snapshot.Strategy.Contract},
+		Providers:       append([]string(nil), snapshot.Providers...),
+		ProviderSymbols: buildProviderSymbols(snapshot.ProviderSymbols),
+	}
+	return spec
+}
+
+func (m *Manager) hasInstance(id string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, ok := m.dynamicInstances[strings.ToLower(strings.TrimSpace(id))]
+	for key := range m.specs {
+		if strings.EqualFold(key, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBaseline reports whether an instance is protected from context replacement.
+func (m *Manager) IsBaseline(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.baseline[config.ResourceKey(id)]
+	return ok
+}
+
+// IsDynamic reports whether an instance was created by the control plane.
+func (m *Manager) IsDynamic(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.dynamicInstances[config.ResourceKey(id)]
 	return ok
 }

@@ -84,6 +84,15 @@ func TestApplyValidatesPathBeforeConnecting(t *testing.T) {
 	}
 }
 
+func TestRollbackNeverTreatsNonpositiveStepsAsOne(t *testing.T) {
+	for _, steps := range []int{-1, 0} {
+		err := Rollback(t.Context(), "", "missing", steps, nil)
+		if err == nil || !strings.Contains(err.Error(), "steps") {
+			t.Errorf("steps %d not rejected before opening migration: %v", steps, err)
+		}
+	}
+}
+
 func TestRollbackValidatesPathBeforeConnecting(t *testing.T) {
 	ctx := context.Background()
 	err := Rollback(ctx, "postgresql://invalid", "still-missing", 1, nil)

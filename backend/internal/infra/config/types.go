@@ -44,3 +44,16 @@ func normalizeProviderName(name string) string {
 	runes[0] = unicode.ToLower(runes[0])
 	return string(runes)
 }
+
+// ResourceKey is for uniqueness and baseline membership only. Use exact
+// names for routing and persistence. SimpleFold cycles through a class in
+// ascending order and wraps to its smallest rune, matching strings.EqualFold.
+func ResourceKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		n := unicode.SimpleFold(r)
+		for n > r {
+			n = unicode.SimpleFold(n)
+		}
+		return n
+	}, strings.TrimSpace(name))
+}

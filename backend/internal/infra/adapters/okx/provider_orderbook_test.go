@@ -232,3 +232,25 @@ func TestHandleBooksUsesEnvelopeInstIDWhenMissing(t *testing.T) {
 		t.Fatal("expected snapshot event")
 	}
 }
+
+func TestRejectsBadInitialChecksum(t *testing.T) {
+	p := newTestOKXProvider(t)
+	symbol := "BTC-USDT"
+	p.metas[symbol] = symbolMeta{canonical: symbol, instID: symbol}
+	p.instIDToSym[symbol] = symbol
+	p.ensureOrderBookHandle(symbol)
+	bad := json.RawMessage(`{"bids":[["100.0","1.00"]],"asks":[["110","2"]],"seqId":9,"prevSeqId":-1,"checksum":123}`)
+	err := p.handleBooks(wsEnvelope{Arg: wsArgument{Channel: "books", InstID: symbol}, Action: "snapshot", Data: []json.RawMessage{bad}})
+	if err == nil {
+		t.Error("expected checksum error")
+	}
+	if p.bookHandles[symbol].seeded {
+		t.Error("invalid snapshot marked as seeded")
+	}
+	select {
+	case evt := <-p.events:
+		p.pools.ReturnEventInst(evt)
+		t.Fatal("invalid snapshot was published")
+	default:
+	}
+}

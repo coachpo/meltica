@@ -35,9 +35,6 @@ func (m AdapterMetadata) Clone() AdapterMetadata {
 
 // CloneAdapterSettings returns a shallow copy of the adapter settings slice.
 func CloneAdapterSettings(settings []AdapterSetting) []AdapterSetting {
-	if len(settings) == 0 {
-		return nil
-	}
 	out := make([]AdapterSetting, len(settings))
 	copy(out, settings)
 	return out
@@ -45,11 +42,16 @@ func CloneAdapterSettings(settings []AdapterSetting) []AdapterSetting {
 
 // RuntimeMetadata summarizes a running provider instance.
 type RuntimeMetadata struct {
+	Revision               string         `json:"revision"`
+	PendingStop            bool           `json:"pendingStop"`
+	ExecutionReady         bool           `json:"executionReady"`
+	CredentialsConfigured  bool           `json:"credentialsConfigured"`
 	Name                   string         `json:"name"`
 	Adapter                string         `json:"adapter"`
 	Identifier             string         `json:"identifier"`
+	InstrumentRevision     string         `json:"instrumentRevision,omitempty"`
 	InstrumentCount        int            `json:"instrumentCount"`
-	Settings               map[string]any `json:"settings,omitempty"`
+	Settings               map[string]any `json:"settings"`
 	Running                bool           `json:"running"`
 	Status                 Status         `json:"status"`
 	StartupError           string         `json:"startupError,omitempty"`
@@ -64,54 +66,7 @@ type RuntimeDetail struct {
 	AdapterMetadata AdapterMetadata     `json:"adapter"`
 }
 
-// CloneRuntimeMetadata returns a copy of the runtime metadata.
-func CloneRuntimeMetadata(meta RuntimeMetadata) RuntimeMetadata {
-	clone := meta
-	if len(meta.Settings) > 0 {
-		clone.Settings = make(map[string]any, len(meta.Settings))
-		for k, v := range meta.Settings {
-			clone.Settings[k] = v
-		}
-	}
-	if len(meta.DependentInstances) > 0 {
-		clone.DependentInstances = cloneStringSlice(meta.DependentInstances)
-	}
-	return clone
-}
-
-// CloneRuntimeDetail returns a copy of the runtime detail metadata.
-func CloneRuntimeDetail(detail RuntimeDetail) RuntimeDetail {
-	clone := detail
-	clone.RuntimeMetadata = CloneRuntimeMetadata(detail.RuntimeMetadata)
-	clone.Instruments = cloneInstruments(detail.Instruments)
-	clone.AdapterMetadata = detail.AdapterMetadata.Clone()
-	return clone
-}
-
-func cloneInstruments(instruments []schema.Instrument) []schema.Instrument {
-	if instruments == nil {
-		return nil
-	}
-	if len(instruments) == 0 {
-		return make([]schema.Instrument, 0)
-	}
-	out := make([]schema.Instrument, len(instruments))
-	for i, inst := range instruments {
-		out[i] = schema.CloneInstrument(inst)
-	}
-	return out
-}
-
 // SortRuntimeMetadata sorts the slice in-place by provider name.
 func SortRuntimeMetadata(meta []RuntimeMetadata) {
 	sort.Slice(meta, func(i, j int) bool { return meta[i].Name < meta[j].Name })
-}
-
-func cloneStringSlice(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make([]string, len(values))
-	copy(out, values)
-	return out
 }

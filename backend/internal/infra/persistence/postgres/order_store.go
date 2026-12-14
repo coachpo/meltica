@@ -13,28 +13,25 @@ import (
 	json "github.com/goccy/go-json"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// OrderStore persists order lifecycle information.
+// OrderStore binds all account writes to the gateway's current writer.
 type OrderStore struct {
-	pool    *pgxpool.Pool
-	queries *sqlc.Queries
+	pool         *pgxpool.Pool
+	queries      *sqlc.Queries
+	verifyWriter func(context.Context) error
 }
 
-// NewOrderStore constructs an OrderStore backed by the provided pool.
-func NewOrderStore(pool *pgxpool.Pool) *OrderStore {
-	if pool == nil {
-		return &OrderStore{
-			pool:    nil,
-			queries: nil,
-		}
+// NewOrderStore uses the same session check as configuration and transfer claims.
+func NewOrderStore(pool *pgxpool.Pool, verifyWriter func(context.Context) error) *OrderStore {
+	var queries *sqlc.Queries
+	if pool != nil {
+		queries = sqlc.New(pool)
 	}
-	return &OrderStore{
-		pool:    pool,
-		queries: sqlc.New(pool),
-	}
+	return &OrderStore{pool: pool, queries: queries, verifyWriter: verifyWriter}
 }
 
 const (
@@ -45,16 +42,8 @@ const (
 )
 
 type orderTx struct {
-	tx      pgx.Tx
 	store   *OrderStore
 	queries *sqlc.Queries
-}
-
-func (s *OrderStore) ensurePool() (*pgxpool.Pool, error) {
-	if s.pool == nil {
-		return nil, fmt.Errorf("order store: nil pool")
-	}
-	return s.pool, nil
 }
 
 func (s *OrderStore) ensureQueries() (*sqlc.Queries, error) {
@@ -80,6 +69,9 @@ func (s *OrderStore) createOrderWith(ctx context.Context, queries *sqlc.Queries,
 	if err != nil {
 		return err
 	}
+	if !strategyID.Valid || order.OriginID != strategyID.String() {
+		return fmt.Errorf("order store: active origin required")
+	}
 	quantity, err := numericFromString(order.Quantity)
 	if err != nil {
 		return fmt.Errorf("order store: quantity: %w", err)
@@ -94,10 +86,11 @@ func (s *OrderStore) createOrderWith(ctx context.Context, queries *sqlc.Queries,
 	}
 	placedAt := order.PlacedAt
 	if placedAt == 0 {
-		placedAt = time.Now().Unix()
+		placedAt = time.Now().UnixMilli()
 	}
 
 	params := sqlc.InsertOrderParams{
+		OwnerKey:           order.Owner,
 		ID:                 orderID,
 		ProviderID:         providerID,
 		StrategyInstanceID: strategyID,
@@ -109,18 +102,23 @@ func (s *OrderStore) createOrderWith(ctx context.Context, queries *sqlc.Queries,
 		Price:              price,
 		State:              strings.TrimSpace(order.State),
 		ExternalOrderRef:   textFromString(order.ExternalReference),
-		PlacedAt:           timestamptzFromUnix(placedAt),
+		PlacedAt:           timestamptzFromMillis(placedAt),
 		AcknowledgedAt:     nullTimestamptz(),
 		CompletedAt:        nullTimestamptz(),
 		Metadata:           metadata,
 	}
 	if _, err := queries.InsertOrder(ctx, params); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
 		return fmt.Errorf("order store: insert order: %w", err)
 	}
 	return nil
+}
+
+func identityError(err error) error {
+	var postgresErr *pgconn.PgError
+	if errors.As(err, &postgresErr) && postgresErr.Code == "23505" && postgresErr.ConstraintName == "orders_venue_identity" {
+		return orderstore.ErrVenueIdentity
+	}
+	return err
 }
 
 func (s *OrderStore) updateOrderWith(ctx context.Context, queries *sqlc.Queries, update orderstore.OrderUpdate) error {
@@ -139,14 +137,16 @@ func (s *OrderStore) updateOrderWith(ctx context.Context, queries *sqlc.Queries,
 		return fmt.Errorf("order store: encode metadata: %w", err)
 	}
 	params := sqlc.UpdateOrderStateParams{
-		State:          strings.TrimSpace(update.State),
-		AcknowledgedAt: timestamptzFromPtr(update.AcknowledgedAt),
-		CompletedAt:    timestamptzFromPtr(update.CompletedAt),
-		Metadata:       metadata,
-		ID:             orderID,
+		OnlyPending:      update.OnlyPending,
+		ExternalOrderRef: textFromString(update.ExternalReference),
+		State:            strings.TrimSpace(update.State),
+		AcknowledgedAt:   timestamptzFromPtr(update.AcknowledgedAt),
+		CompletedAt:      timestamptzFromPtr(update.CompletedAt),
+		Metadata:         metadata,
+		ID:               orderID,
 	}
 	if _, err := queries.UpdateOrderState(ctx, params); err != nil {
-		return fmt.Errorf("order store: update order: %w", err)
+		return fmt.Errorf("order store: update order: %w", identityError(err))
 	}
 	return nil
 }
@@ -188,7 +188,7 @@ func (s *OrderStore) recordExecutionWith(ctx context.Context, queries *sqlc.Quer
 		Fee:          fee,
 		FeeAsset:     textFromPtr(execution.FeeAsset),
 		Liquidity:    strings.TrimSpace(execution.Liquidity),
-		TradedAt:     timestamptzFromUnix(execution.TradedAt),
+		TradedAt:     timestamptzFromMillis(execution.TradedAt),
 		Metadata:     metadata,
 	}
 	if _, err := queries.InsertExecution(ctx, params); err != nil {
@@ -222,7 +222,7 @@ func (s *OrderStore) upsertBalanceWith(ctx context.Context, queries *sqlc.Querie
 		Asset:      strings.ToUpper(strings.TrimSpace(balance.Asset)),
 		Total:      total,
 		Available:  available,
-		SnapshotAt: timestamptzFromUnix(balance.SnapshotAt),
+		SnapshotAt: timestamptzFromMillis(balance.SnapshotAt),
 		Metadata:   metadata,
 	}
 	if _, err := queries.UpsertBalanceSnapshot(ctx, params); err != nil {
@@ -233,38 +233,30 @@ func (s *OrderStore) upsertBalanceWith(ctx context.Context, queries *sqlc.Querie
 
 // CreateOrder inserts a new order snapshot.
 func (s *OrderStore) CreateOrder(ctx context.Context, order orderstore.Order) error {
-	queries, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
-	return s.createOrderWith(ctx, queries, order)
+	return s.write(ctx, func(queries *sqlc.Queries) error {
+		return s.createOrderWith(ctx, queries, order)
+	})
 }
 
 // UpdateOrder updates order state details.
 func (s *OrderStore) UpdateOrder(ctx context.Context, update orderstore.OrderUpdate) error {
-	queries, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
-	return s.updateOrderWith(ctx, queries, update)
+	return s.write(ctx, func(queries *sqlc.Queries) error {
+		return s.updateOrderWith(ctx, queries, update)
+	})
 }
 
 // RecordExecution upserts an execution record.
 func (s *OrderStore) RecordExecution(ctx context.Context, execution orderstore.Execution) error {
-	queries, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
-	return s.recordExecutionWith(ctx, queries, execution)
+	return s.write(ctx, func(queries *sqlc.Queries) error {
+		return s.recordExecutionWith(ctx, queries, execution)
+	})
 }
 
 // UpsertBalance records balances snapshots.
 func (s *OrderStore) UpsertBalance(ctx context.Context, balance orderstore.BalanceSnapshot) error {
-	queries, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
-	return s.upsertBalanceWith(ctx, queries, balance)
+	return s.write(ctx, func(queries *sqlc.Queries) error {
+		return s.upsertBalanceWith(ctx, queries, balance)
+	})
 }
 
 // WithTransaction executes the supplied callback within a database transaction.
@@ -272,10 +264,15 @@ func (s *OrderStore) WithTransaction(ctx context.Context, fn func(context.Contex
 	if fn == nil {
 		return fmt.Errorf("order store: transaction callback required")
 	}
-	pool, err := s.ensurePool()
-	if err != nil {
-		return err
-	}
+	return s.write(ctx, func(q *sqlc.Queries) error {
+		return fn(ctx, &orderTx{store: s, queries: q})
+	})
+}
+
+// A writer can lose its dedicated session while a pooled transaction
+// is still alive. Take the startup barrier before verifying ownership:
+// a successor must see the commit or refuse to restore across it.
+func (s *OrderStore) write(ctx context.Context, apply func(*sqlc.Queries) error) error {
 	baseQueries, err := s.ensureQueries()
 	if err != nil {
 		return err
@@ -287,19 +284,26 @@ func (s *OrderStore) WithTransaction(ctx context.Context, fn func(context.Contex
 	txOptions.BeginQuery = ""
 	txOptions.CommitQuery = ""
 
-	tx, err := pool.BeginTx(ctx, txOptions)
+	tx, err := s.pool.BeginTx(ctx, txOptions)
 	if err != nil {
 		return fmt.Errorf("order store: begin tx: %w", err)
 	}
-	wrapped := &orderTx{tx: tx, store: s, queries: baseQueries.WithTx(tx)}
-	runErr := fn(ctx, wrapped)
-	if runErr != nil {
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			return fmt.Errorf("order store: rollback tx: %w (original error: %v)", rbErr, runErr)
-		}
-		return runErr
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := baseQueries.WithTx(tx)
+	barrier, err := q.BeginContextWrite(ctx)
+	if err != nil {
+		return fmt.Errorf("order store: startup barrier: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+	if !barrier.Acquired {
+		return errors.New("order store: startup in progress")
+	}
+	if err := s.verifyWriter(ctx); err != nil {
+		return fmt.Errorf("order store: verify writer: %w", err)
+	}
+	if err := apply(q); err != nil {
+		return fmt.Errorf("order store: transaction: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("order store: commit tx: %w", err)
 	}
 	return nil
@@ -312,7 +316,16 @@ func (s *OrderStore) ListOrders(ctx context.Context, query orderstore.OrderQuery
 		return nil, err
 	}
 	limit := clampLimit(query.Limit, defaultOrderLimit, maxOrderLimit)
+	origin, err := optionalUUID(query.OriginID)
+	if err != nil {
+		return nil, fmt.Errorf("query origin: %w", err)
+	}
+	id, err := optionalUUID(query.OrderID)
+	if err != nil {
+		return nil, fmt.Errorf("query order: %w", err)
+	}
 	params := sqlc.ListOrdersParams{
+		Search: strings.TrimSpace(query.Search), OrderID: id, OriginID: origin, SkipRows: safeInt32(query.Offset), ArchivedOnly: query.ArchivedOnly,
 		StrategyInstance: textFromString(query.StrategyInstance),
 		ProviderAlias:    textFromString(query.Provider),
 		States:           normalizedStates(query.States),
@@ -329,6 +342,8 @@ func (s *OrderStore) ListOrders(ctx context.Context, query orderstore.OrderQuery
 			return nil, err
 		}
 		order := orderstore.Order{
+			OriginID:          row.OriginID,
+			Owner:             "",
 			ID:                row.OrderID,
 			Provider:          row.ProviderAlias,
 			StrategyInstance:  row.StrategyInstanceID,
@@ -340,7 +355,7 @@ func (s *OrderStore) ListOrders(ctx context.Context, query orderstore.OrderQuery
 			Price:             nil,
 			State:             row.State,
 			ExternalReference: "",
-			PlacedAt:          timestamptzToUnix(row.PlacedAt),
+			PlacedAt:          timestamptzToMillis(row.PlacedAt),
 			Metadata:          metadata,
 		}
 		if len(order.Metadata) == 0 {
@@ -353,11 +368,12 @@ func (s *OrderStore) ListOrders(ctx context.Context, query orderstore.OrderQuery
 			order.ExternalReference = ref
 		}
 		record := orderstore.OrderRecord{
+			RetiredAt: timestamptzToMillisPtr(row.RetiredAt), Strategy: row.Strategy, StrategyHash: row.StrategyHash,
 			Order:          order,
-			AcknowledgedAt: timestamptzToUnixPtr(row.AcknowledgedAt),
-			CompletedAt:    timestamptzToUnixPtr(row.CompletedAt),
-			CreatedAt:      row.CreatedAt.Time.Unix(),
-			UpdatedAt:      row.UpdatedAt.Time.Unix(),
+			AcknowledgedAt: timestamptzToMillisPtr(row.AcknowledgedAt),
+			CompletedAt:    timestamptzToMillisPtr(row.CompletedAt),
+			CreatedAt:      row.CreatedAt.Time.UnixMilli(),
+			UpdatedAt:      row.UpdatedAt.Time.UnixMilli(),
 		}
 		if len(record.Metadata) == 0 {
 			record.Metadata = nil
@@ -379,6 +395,7 @@ func (s *OrderStore) ListExecutions(ctx context.Context, query orderstore.Execut
 		return nil, fmt.Errorf("order store: execution order id: %w", err)
 	}
 	params := sqlc.ListExecutionsParams{
+		SkipRows:         safeInt32(query.Offset),
 		StrategyInstance: textFromString(query.StrategyInstance),
 		ProviderAlias:    textFromString(query.Provider),
 		OrderID:          orderUUID,
@@ -403,7 +420,7 @@ func (s *OrderStore) ListExecutions(ctx context.Context, query orderstore.Execut
 			Fee:         nil,
 			FeeAsset:    nil,
 			Liquidity:   "",
-			TradedAt:    timestamptzToUnix(row.TradedAt),
+			TradedAt:    timestamptzToMillis(row.TradedAt),
 			Metadata:    metadata,
 		}
 		if len(exec.Metadata) == 0 {
@@ -419,9 +436,10 @@ func (s *OrderStore) ListExecutions(ctx context.Context, query orderstore.Execut
 			exec.Liquidity = liquidity
 		}
 		record := orderstore.ExecutionRecord{
+			OriginID:         row.OriginID,
 			Execution:        exec,
 			StrategyInstance: row.StrategyInstanceID,
-			CreatedAt:        row.CreatedAt.Time.Unix(),
+			CreatedAt:        row.CreatedAt.Time.UnixMilli(),
 		}
 		if len(record.Metadata) == 0 {
 			record.Metadata = nil
@@ -466,11 +484,11 @@ func (s *OrderStore) ListBalances(ctx context.Context, query orderstore.BalanceQ
 				Asset:      row.Asset,
 				Total:      row.TotalText,
 				Available:  row.AvailableText,
-				SnapshotAt: row.SnapshotAt.Unix(),
+				SnapshotAt: row.SnapshotAt.UnixMilli(),
 				Metadata:   metadata,
 			},
-			CreatedAt: row.CreatedAt.Time.Unix(),
-			UpdatedAt: row.UpdatedAt.Time.Unix(),
+			CreatedAt: row.CreatedAt.Time.UnixMilli(),
+			UpdatedAt: row.UpdatedAt.Time.UnixMilli(),
 		}
 		if len(record.Metadata) == 0 { // BalanceRecord.Metadata refers to snapshot Metadata
 			record.Metadata = nil
@@ -478,6 +496,170 @@ func (s *OrderStore) ListBalances(ctx context.Context, query orderstore.BalanceQ
 		records = append(records, record)
 	}
 	return records, nil
+}
+
+func (t *orderTx) LockOrder(ctx context.Context, key orderstore.Key) (orderstore.Progress, bool, error) {
+	var empty orderstore.Progress
+	row, err := t.queries.LockOrder(ctx, sqlc.LockOrderParams{
+		ProviderAlias: key.Provider,
+		Instrument:    key.Symbol, ClientOrderID: key.ClientOrderID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return empty, false, nil
+	}
+	if err != nil {
+		return empty, false, fmt.Errorf("order store: lock order: %w", err)
+	}
+	metadata, err := decodeMetadata(row.Metadata)
+	if err != nil {
+		return empty, false, err
+	}
+	return orderstore.Progress{OriginID: row.OriginID, Retired: row.RetiredAt.Valid, Side: row.Side, Type: row.OrderType, Price: row.LimitPrice, ExternalReference: row.ExternalRef, ID: row.OrderID, Quantity: row.Quantity, StrategyInstance: row.InstanceID, State: row.State, Metadata: metadata}, true, nil
+}
+
+func (t *orderTx) VenueIDAlreadyBound(ctx context.Context, orderID, external string) (bool, error) {
+	id, err := parseUUID(orderID)
+	if err != nil {
+		return false, err
+	}
+	claimed, err := t.queries.VenueIDAlreadyBound(ctx, sqlc.VenueIDAlreadyBoundParams{OrderID: id, ExternalRef: external})
+	if err != nil {
+		return false, fmt.Errorf("order store: check receipt ownership: %w", err)
+	}
+	return claimed, nil
+}
+
+func (t *orderTx) ExecutionSpans(ctx context.Context, orderID string) ([]orderstore.ExecutionSpan, error) {
+	id, err := parseUUID(orderID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := t.queries.ExecutionSpans(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("order store: execution spans: %w", err)
+	}
+	spans := make([]orderstore.ExecutionSpan, len(rows))
+	for i, r := range rows {
+		spans[i] = orderstore.ExecutionSpan{End: r.ExecutionID, Quantity: r.Quantity, Price: r.Price, Fee: r.Fee, FeeAsset: r.FeeAsset, TradeID: r.TradeID}
+	}
+	return spans, nil
+}
+
+func (t *orderTx) CompleteExecutionFee(ctx context.Context, orderID, executionID, amount, asset, lastQuantity string) error {
+	id, err := parseUUID(orderID)
+	if err != nil {
+		return err
+	}
+	fee, err := numericFromString(amount)
+	if err != nil {
+		return err
+	}
+	if err := t.queries.CompleteExecutionFee(ctx, sqlc.CompleteExecutionFeeParams{
+		OrderID: id, ExecutionID: executionID, Fee: fee, FeeAsset: asset, LastQty: lastQuantity,
+	}); err != nil {
+		return fmt.Errorf("order store: complete fee: %w", err)
+	}
+	return nil
+}
+
+// LoadExposure reads all recorded fills and open commitments during startup,
+// before replay and provider ingestion start. History pagination never applies.
+func (s *OrderStore) LoadExposure(ctx context.Context) (orderstore.Exposure, error) {
+	var empty orderstore.Exposure
+	q, err := s.ensureQueries()
+	if err != nil {
+		return empty, err
+	}
+	fills, err := q.ListExecutedPositions(ctx)
+	if err != nil {
+		return empty, fmt.Errorf("order store: load positions: %w", err)
+	}
+	rows, err := s.OpenOrders(ctx, nil)
+	if err != nil {
+		return empty, fmt.Errorf("order store: load open orders: %w", err)
+	}
+	result := orderstore.Exposure{
+		Positions: make(map[string]string, len(fills)),
+		Open:      rows,
+	}
+	for _, fill := range fills {
+		result.Positions[fill.Instrument] = fill.Quantity
+	}
+	return result, nil
+}
+
+// BindReceipt records a verified venue identity without treating a successful
+// placement response as an account acknowledgement or a terminal state.
+func (s *OrderStore) BindReceipt(ctx context.Context, key orderstore.Key, owner, external string) error {
+	return s.write(ctx, func(q *sqlc.Queries) error {
+		n, err := q.BindOrderReceipt(ctx, sqlc.BindOrderReceiptParams{
+			ProviderAlias: key.Provider, Instrument: key.Symbol, ClientID: key.ClientOrderID, OwnerKey: owner, ExternalRef: external,
+		})
+		if err != nil {
+			return fmt.Errorf("bind order receipt: %w", identityError(err))
+		}
+		if n != 1 {
+			return fmt.Errorf("armed order not available for receipt")
+		}
+		return nil
+	})
+}
+
+// ArmOrder removes the durable never-sent marker exactly once. A failed
+// initial insert response cannot leave an unrecoverable exchange order.
+func (s *OrderStore) ArmOrder(ctx context.Context, id, owner string) error {
+	return s.write(ctx, func(q *sqlc.Queries) error {
+		n, err := q.ArmOrder(ctx, sqlc.ArmOrderParams{ID: id, OwnerKey: owner})
+		if err != nil {
+			return fmt.Errorf("arm order: %w", err)
+		}
+		if n != 1 {
+			return fmt.Errorf("pending order not available for dispatch")
+		}
+		return nil
+	})
+}
+
+// RaiseReservation synchronizes an increased market valuation before any
+// submission. It cannot change a different owner's order or a terminal row.
+func (s *OrderStore) RaiseReservation(ctx context.Context, id, owner, price string) error {
+	return s.write(ctx, func(q *sqlc.Queries) error {
+		n, err := q.RaiseReservation(ctx, sqlc.RaiseReservationParams{ID: id, OwnerKey: owner, Valuation: price})
+		if err != nil {
+			return fmt.Errorf("update market reservation: %w", err)
+		}
+		if n != 1 {
+			return fmt.Errorf("pending reservation changed")
+		}
+		return nil
+	})
+}
+
+// OpenOrders returns unpaged nonterminal reservations and explicitly
+// requested rows whose previous transaction result was not confirmed.
+func (s *OrderStore) OpenOrders(ctx context.Context, pending []string) ([]orderstore.Reservation, error) {
+	q, err := s.ensureQueries()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListOpenOrders(ctx, pending)
+	if err != nil {
+		return nil, fmt.Errorf("list open orders: %w", err)
+	}
+	result := make([]orderstore.Reservation, 0, len(rows))
+	for _, row := range rows {
+		var boundaries map[string]string
+		if err := json.Unmarshal(row.Boundaries, &boundaries); err != nil {
+			return nil, fmt.Errorf("read order fill boundaries: %w", err)
+		}
+		result = append(result, orderstore.Reservation{
+			Boundaries: boundaries,
+			OriginID:   row.OriginID, AwaitingDispatch: row.AwaitingDispatch, LocalRejection: row.LocalRejection, Average: row.Average, Owner: row.OwnerKey, State: row.State, Type: row.OrderType, ExternalReference: row.ExternalRef,
+			Key:              orderstore.Key{Provider: row.Alias, Symbol: row.Instrument, ClientOrderID: row.ClientOrderID},
+			StrategyInstance: row.InstanceID, Side: row.Side, Quantity: row.Quantity, Price: row.Price, Filled: row.Filled,
+		})
+	}
+	return result, nil
 }
 
 func (t *orderTx) CreateOrder(ctx context.Context, order orderstore.Order) error {
@@ -579,9 +761,6 @@ func (s *OrderStore) lookupStrategyUUID(ctx context.Context, queries *sqlc.Queri
 	}
 	id, err := queries.GetStrategyInternalID(ctx, trimmed)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nullUUID(), nil
-		}
 		return nullUUID(), fmt.Errorf("order store: lookup strategy %s: %w", trimmed, err)
 	}
 	return id, nil
@@ -614,12 +793,12 @@ func textFromPtr(ptr *string) pgtype.Text {
 	return textFromString(*ptr)
 }
 
-func timestamptzFromUnix(value int64) pgtype.Timestamptz {
+func timestamptzFromMillis(value int64) pgtype.Timestamptz {
 	if value == 0 {
 		return nullTimestamptz()
 	}
 	return pgtype.Timestamptz{
-		Time:             time.Unix(value, 0).UTC(),
+		Time:             time.UnixMilli(value).UTC(),
 		InfinityModifier: pgtype.Finite,
 		Valid:            true,
 	}
@@ -629,21 +808,21 @@ func timestamptzFromPtr(ptr *int64) pgtype.Timestamptz {
 	if ptr == nil {
 		return nullTimestamptz()
 	}
-	return timestamptzFromUnix(*ptr)
+	return timestamptzFromMillis(*ptr)
 }
 
-func timestamptzToUnix(value pgtype.Timestamptz) int64 {
+func timestamptzToMillis(value pgtype.Timestamptz) int64 {
 	if !value.Valid {
 		return 0
 	}
-	return value.Time.Unix()
+	return value.Time.UnixMilli()
 }
 
-func timestamptzToUnixPtr(value pgtype.Timestamptz) *int64 {
+func timestamptzToMillisPtr(value pgtype.Timestamptz) *int64 {
 	if !value.Valid {
 		return nil
 	}
-	v := value.Time.Unix()
+	v := value.Time.UnixMilli()
 	return &v
 }
 

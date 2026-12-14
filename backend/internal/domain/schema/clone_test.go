@@ -77,7 +77,7 @@ func TestCloneMapStringAny(t *testing.T) {
 		"key3": true,
 	}
 
-	copy := cloneMapStringAny(original)
+	copy := CloneMap(original)
 
 	if copy == nil {
 		t.Fatal("expected non-nil copy")
@@ -112,5 +112,19 @@ func TestClonePriceLevels(t *testing.T) {
 	}
 	if copy[1].Quantity != "2.0" {
 		t.Error("expected second quantity to match")
+	}
+}
+
+func TestCopyEventIsolatesMutablePayloads(t *testing.T) {
+	reason := "no balance"
+	report := ExecReportPayload{RejectReason: &reason}
+	src := &Event{Payload: []any{report, map[string]any{"levels": []string{"1", "2"}}}}
+	var dst Event
+	CopyEvent(&dst, src)
+	got := dst.Payload.([]any)
+	*got[0].(ExecReportPayload).RejectReason = "changed"
+	got[1].(map[string]any)["levels"].([]string)[0] = "3"
+	if reason != "no balance" || src.Payload.([]any)[1].(map[string]any)["levels"].([]string)[0] != "1" {
+		t.Fatal("one subscriber mutated another subscriber's payload")
 	}
 }

@@ -8,7 +8,7 @@ import (
 
 // EqualRoutes reports whether two routes are equivalent.
 func EqualRoutes(a, b Route) bool {
-	if strings.TrimSpace(strings.ToLower(a.Provider)) != strings.TrimSpace(strings.ToLower(b.Provider)) {
+	if strings.TrimSpace(a.Provider) != strings.TrimSpace(b.Provider) {
 		return false
 	}
 	if a.Type != b.Type {

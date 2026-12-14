@@ -11,17 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const deleteStrategyInstance = `-- name: DeleteStrategyInstance :exec
-DELETE FROM strategy_instances WHERE instance_id = $1::text
-`
-
-func (q *Queries) DeleteStrategyInstance(ctx context.Context, instanceID string) error {
-	_, err := q.db.Exec(ctx, deleteStrategyInstance, instanceID)
-	return err
-}
-
 const getStrategyInternalID = `-- name: GetStrategyInternalID :one
-SELECT id FROM strategy_instances WHERE instance_id = $1::text
+SELECT id FROM strategy_instances WHERE instance_id = $1::text AND retired_at IS NULL
 `
 
 func (q *Queries) GetStrategyInternalID(ctx context.Context, instanceID string) (pgtype.UUID, error) {
@@ -32,9 +23,7 @@ func (q *Queries) GetStrategyInternalID(ctx context.Context, instanceID string) 
 }
 
 const listStrategyInstances = `-- name: ListStrategyInstances :many
-SELECT id, strategy_identifier, tag, status, config_hash, description, metadata, created_at, updated_at, instance_id
-FROM strategy_instances
-ORDER BY instance_id
+SELECT id, strategy_identifier, tag, status, config_hash, description, metadata, created_at, updated_at, instance_id, retired_at FROM strategy_instances WHERE retired_at IS NULL ORDER BY instance_id
 `
 
 func (q *Queries) ListStrategyInstances(ctx context.Context) ([]StrategyInstance, error) {
@@ -57,6 +46,7 @@ func (q *Queries) ListStrategyInstances(ctx context.Context) ([]StrategyInstance
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.InstanceID,
+			&i.RetiredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -68,51 +58,60 @@ func (q *Queries) ListStrategyInstances(ctx context.Context) ([]StrategyInstance
 	return items, nil
 }
 
+const retireStrategyInstance = `-- name: RetireStrategyInstance :exec
+UPDATE strategy_instances SET retired_at = now(), updated_at = now(), status = 'stopped'
+WHERE instance_id = $1::text AND retired_at IS NULL
+`
+
+func (q *Queries) RetireStrategyInstance(ctx context.Context, instanceID string) error {
+	_, err := q.db.Exec(ctx, retireStrategyInstance, instanceID)
+	return err
+}
+
 const upsertStrategyInstance = `-- name: UpsertStrategyInstance :one
+WITH previous AS (
+    UPDATE strategy_instances
+    SET retired_at = now(), updated_at = now(), status = 'stopped'
+    WHERE instance_id = $2::text AND retired_at IS NULL AND id <> $1::uuid
+    RETURNING id
+)
 INSERT INTO strategy_instances (
-    instance_id,
-    strategy_identifier,
-    tag,
-    status,
-    config_hash,
-    description,
-    metadata,
-    updated_at
+    id, instance_id, strategy_identifier, tag, status, config_hash, description, metadata, updated_at
 )
-VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    $4::text,
-    $5::text,
-    COALESCE($6::text, ''),
-    COALESCE($7::jsonb, '{}'::jsonb),
-    NOW()
-)
-ON CONFLICT (instance_id) DO
-UPDATE SET
-    strategy_identifier = EXCLUDED.strategy_identifier,
+SELECT $1::uuid, $2::text, $3::text, $4::text,
+    $5::text, $6::text, $7::text, $8::jsonb, now()
+FROM (SELECT count(*) FROM previous) AS prior
+ON CONFLICT (id) DO UPDATE SET
     tag = EXCLUDED.tag,
     status = EXCLUDED.status,
     config_hash = EXCLUDED.config_hash,
     description = EXCLUDED.description,
     metadata = EXCLUDED.metadata,
-    updated_at = NOW()
-RETURNING id, strategy_identifier, tag, status, config_hash, description, metadata, created_at, updated_at, instance_id
+    retired_at = NULL,
+    updated_at = now()
+WHERE strategy_instances.instance_id = EXCLUDED.instance_id
+  AND strategy_instances.strategy_identifier = EXCLUDED.strategy_identifier
+  AND strategy_instances.metadata->'strategy'->>'Hash' IS NOT DISTINCT FROM EXCLUDED.metadata->'strategy'->>'Hash'
+  -- Pins persisted before multiple script APIs were introduced used API 1.
+  AND coalesce(strategy_instances.metadata->'strategy'->>'Contract','1') = coalesce(EXCLUDED.metadata->'strategy'->>'Contract','1')
+  AND strategy_instances.metadata->'providerSymbols' IS NOT DISTINCT FROM EXCLUDED.metadata->'providerSymbols'
+RETURNING id, strategy_identifier, tag, status, config_hash, description, metadata, created_at, updated_at, instance_id, retired_at
 `
 
 type UpsertStrategyInstanceParams struct {
-	InstanceID         string `db:"instance_id" json:"instance_id"`
-	StrategyIdentifier string `db:"strategy_identifier" json:"strategy_identifier"`
-	Tag                string `db:"tag" json:"tag"`
-	Status             string `db:"status" json:"status"`
-	ConfigHash         string `db:"config_hash" json:"config_hash"`
-	Description        string `db:"description" json:"description"`
-	Metadata           []byte `db:"metadata" json:"metadata"`
+	OriginID           pgtype.UUID `db:"origin_id" json:"origin_id"`
+	InstanceID         string      `db:"instance_id" json:"instance_id"`
+	StrategyIdentifier string      `db:"strategy_identifier" json:"strategy_identifier"`
+	Tag                string      `db:"tag" json:"tag"`
+	Status             string      `db:"status" json:"status"`
+	ConfigHash         string      `db:"config_hash" json:"config_hash"`
+	Description        string      `db:"description" json:"description"`
+	Metadata           []byte      `db:"metadata" json:"metadata"`
 }
 
 func (q *Queries) UpsertStrategyInstance(ctx context.Context, arg UpsertStrategyInstanceParams) (StrategyInstance, error) {
 	row := q.db.QueryRow(ctx, upsertStrategyInstance,
+		arg.OriginID,
 		arg.InstanceID,
 		arg.StrategyIdentifier,
 		arg.Tag,
@@ -133,6 +132,7 @@ func (q *Queries) UpsertStrategyInstance(ctx context.Context, arg UpsertStrategy
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.InstanceID,
+		&i.RetiredAt,
 	)
 	return i, err
 }

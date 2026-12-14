@@ -15,6 +15,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
+	"github.com/coachpo/meltica/internal/app/control"
 	"github.com/coachpo/meltica/internal/app/dispatcher"
 	"github.com/coachpo/meltica/internal/app/lambda/js"
 	lambdaruntime "github.com/coachpo/meltica/internal/app/lambda/runtime"
@@ -90,7 +91,7 @@ func controlPlaneRouteInventory() []controlPlaneRouteInventoryEntry {
 			allowed: map[string]controlPlaneRouteExpectation{
 				http.MethodGet:    {status: http.StatusOK},
 				http.MethodPut:    {status: http.StatusBadRequest, body: `{}`},
-				http.MethodDelete: {status: http.StatusBadRequest},
+				http.MethodDelete: {status: http.StatusConflict},
 			},
 			unsupported:    []string{http.MethodPost},
 			expectedAllow:  "GET, PUT, DELETE",
@@ -122,7 +123,7 @@ func controlPlaneRouteInventory() []controlPlaneRouteInventoryEntry {
 			class:  controlPlaneRouteMutable,
 			allowed: map[string]controlPlaneRouteExpectation{
 				http.MethodPut:    {status: http.StatusBadRequest, body: `{}`},
-				http.MethodDelete: {status: http.StatusBadRequest},
+				http.MethodDelete: {status: http.StatusNotFound},
 			},
 			unsupported:    []string{http.MethodGet, http.MethodPost},
 			expectedAllow:  "PUT, DELETE",
@@ -133,7 +134,7 @@ func controlPlaneRouteInventory() []controlPlaneRouteInventoryEntry {
 			path:   strategyRefreshPath,
 			class:  controlPlaneRouteMutable,
 			allowed: map[string]controlPlaneRouteExpectation{
-				http.MethodPost: {status: http.StatusOK, body: `{}`},
+				http.MethodPost: {status: http.StatusPreconditionRequired, body: `{}`},
 			},
 			unsupported:    []string{http.MethodGet, http.MethodPut, http.MethodDelete},
 			expectedAllow:  "POST",
@@ -311,7 +312,7 @@ func controlPlaneRouteInventory() []controlPlaneRouteInventoryEntry {
 			class:  controlPlaneRouteMutable,
 			allowed: map[string]controlPlaneRouteExpectation{
 				http.MethodGet:  {status: http.StatusOK},
-				http.MethodPost: {status: http.StatusOK, body: `{}`},
+				http.MethodPost: {status: http.StatusBadRequest, body: `{}`},
 			},
 			unsupported:    []string{http.MethodPut, http.MethodDelete},
 			expectedAllow:  "GET, POST",
@@ -472,7 +473,11 @@ func TestBackupRestoreRequiresAuth(t *testing.T) {
 	handler := newControlPlaneRouteInventoryHandlerWithAuth(t, "control-token")
 	missing := serveControlPlaneInventoryRequest(handler, http.MethodPost, contextBackupPath, `{}`)
 	assertAuthRequired(t, missing)
-	valid := serveControlPlaneInventoryRequestWithToken(handler, http.MethodPost, contextBackupPath, `{}`, "control-token")
+	export := serveControlPlaneInventoryRequest(handler, http.MethodGet, contextBackupPath, "")
+	if export.Code != http.StatusOK {
+		t.Fatal("could not export valid context")
+	}
+	valid := serveControlPlaneInventoryRequestWithToken(handler, http.MethodPost, contextBackupPath, export.Body.String(), "control-token")
 	if valid.Code != http.StatusOK {
 		t.Fatalf("authorized backup restore expected status 200, got %d (%s)", valid.Code, valid.Body.String())
 	}
@@ -545,6 +550,22 @@ func isMutatingMethod(method string) bool {
 	return slices.Contains([]string{http.MethodPost, http.MethodPut, http.MethodDelete}, method)
 }
 
+func captureReview(handler http.Handler, req *http.Request) {
+	if !isMutatingMethod(req.Method) {
+		return
+	}
+	read := httptest.NewRequest(http.MethodGet, "/control/revision", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, read)
+	var state struct {
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil || state.Revision == "" {
+		panic("read control revision: " + rec.Body.String())
+	}
+	req.Header.Set("X-Meltica-Revision", state.Revision)
+}
+
 func serveControlPlaneInventoryRequest(handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	return serveControlPlaneInventoryRequestWithToken(handler, method, path, body, "")
 }
@@ -554,6 +575,7 @@ func serveControlPlaneInventoryRequestWithToken(handler http.Handler, method, pa
 		body = `{}`
 	}
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	captureReview(handler, req)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -567,8 +589,8 @@ func newControlPlaneRouteInventoryHandler(t *testing.T) http.Handler {
 	return newControlPlaneRouteInventoryHandlerWithAuth(t, "")
 }
 
-func httpTestRiskConfig() config.RiskConfig {
-	return config.RiskConfig{
+func httpTestRiskConfig() schema.RiskConfig {
+	return schema.RiskConfig{
 		MaxPositionSize:     "10",
 		MaxNotionalValue:    "1000",
 		NotionalCurrency:    "USD",
@@ -609,10 +631,10 @@ func newControlPlaneRouteInventoryHandlerWithAuth(t *testing.T, authToken string
 		}
 		return &httpTestProviderInstance{name: name}, nil
 	})
-	providerManager := provider.NewManager(registry, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
+	providerManager := provider.NewManager(t.Context(), registry, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
 	logger := log.New(ioDiscards{}, "", 0)
 	registrar := dispatcher.NewRegistrar(table, providerManager)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providerManager, logger, registrar)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, bus, poolMgr, providerManager, logger, registrar)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -632,14 +654,14 @@ func newControlPlaneRouteInventoryHandlerWithAuth(t *testing.T, authToken string
 			t.Fatalf("create lambda %s: %v", spec.ID, err)
 		}
 	}
-	if _, err := providerManager.StartProviderAsync("running"); err != nil {
+	if _, err := providerManager.StartProviderAsync("running", nil); err != nil {
 		t.Fatalf("start running provider: %v", err)
 	}
 	waitForProviderRunning(t, providerManager, "running")
 	if err := lambdaManager.Start(context.Background(), "running-alpha"); err != nil {
 		t.Fatalf("start running lambda: %v", err)
 	}
-	return NewHandler(appCfg, lambdaManager, providerManager, &stubOrderStore{})
+	return NewHandler(appCfg, Services{Instances: lambdaManager, Providers: providerManager, Orders: &stubOrderStore{}})
 }
 
 func controlPlaneRouteInventoryLambdaSpec(id, providerName string) config.LambdaSpec {
@@ -666,6 +688,20 @@ func waitForProviderRunning(t *testing.T, manager *provider.Manager, name string
 	t.Fatalf("expected provider %s to transition to running", name)
 }
 
+func applyRiskPayload(t *testing.T, req *http.Request) (schema.RiskConfig, error) {
+	t.Helper()
+	var cfg schema.RiskConfig
+	if err := decodeBody(req, &cfg, false); err != nil {
+		return cfg, err
+	}
+	_, _, manager := newContextBackupRestoreServer(t)
+	limits, err := manager.ApplyRiskConfig(cfg)
+	if err != nil {
+		return cfg, err
+	}
+	return limits.Config(), nil
+}
+
 func TestDecodeRiskConfig_NormalizesAllowedOrderTypes(t *testing.T) {
 	payload := `{
 		"maxPositionSize": "10",
@@ -678,6 +714,7 @@ func TestDecodeRiskConfig_NormalizesAllowedOrderTypes(t *testing.T) {
 		"allowedOrderTypes": [" limit", "LIMIT", "Market", "market ", "Stop "],
 		"killSwitchEnabled": false,
 		"maxRiskBreaches": 0,
+		"preTrade": {"maxSignalAge":"","maxPriceAge":"","maxThrottleWait":"","maxBalanceAge":"","orders":[]},
 		"circuitBreaker": {
 			"enabled": false,
 			"threshold": 0,
@@ -685,9 +722,9 @@ func TestDecodeRiskConfig_NormalizesAllowedOrderTypes(t *testing.T) {
 		}
 	}`
 	req := httptest.NewRequest(http.MethodPost, "/risk", strings.NewReader(payload))
-	cfg, err := decodeRiskConfig(req)
+	cfg, err := applyRiskPayload(t, req)
 	if err != nil {
-		t.Fatalf("decodeRiskConfig: %v", err)
+		t.Fatalf("applyRiskPayload: %v", err)
 	}
 	expected := []string{"limit", "Market", "Stop"}
 	if !reflect.DeepEqual(cfg.AllowedOrderTypes, expected) {
@@ -712,7 +749,7 @@ func TestBuildContextBackup(t *testing.T) {
 				WaitQueueSize: 4,
 			},
 		},
-		Risk: config.RiskConfig{
+		Risk: schema.RiskConfig{
 			MaxPositionSize:     "10",
 			MaxNotionalValue:    "1000",
 			NotionalCurrency:    "USD",
@@ -723,7 +760,7 @@ func TestBuildContextBackup(t *testing.T) {
 			AllowedOrderTypes:   []string{"Limit"},
 			KillSwitchEnabled:   true,
 			MaxRiskBreaches:     1,
-			CircuitBreaker: config.CircuitBreakerConfig{
+			CircuitBreaker: schema.CircuitBreakerConfig{
 				Enabled:   true,
 				Threshold: 1,
 				Cooldown:  "30s",
@@ -756,7 +793,7 @@ func TestBuildContextBackup(t *testing.T) {
 	})
 
 	table := dispatcher.NewTable()
-	providerManager := provider.NewManager(nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
+	providerManager := provider.NewManager(t.Context(), nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
 
 	// Register a provider spec with sensitive fields.
 	providerSpec := config.ProviderSpec{
@@ -777,7 +814,7 @@ func TestBuildContextBackup(t *testing.T) {
 
 	logger := log.New(ioDiscards{}, "", 0)
 	registrar := dispatcher.NewRegistrar(table, providerManager)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providerManager, logger, registrar)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, bus, poolMgr, providerManager, logger, registrar)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -801,7 +838,7 @@ func TestBuildContextBackup(t *testing.T) {
 		baseProviders: map[string]struct{}{},
 	}
 
-	snapshot := server.buildContextBackup()
+	snapshot := server.contextService().Export()
 
 	if len(snapshot.Providers) != 1 {
 		t.Fatalf("expected 1 provider, got %d", len(snapshot.Providers))
@@ -924,10 +961,10 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 	})
 
 	table := dispatcher.NewTable()
-	providerManager := provider.NewManager(nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
+	providerManager := provider.NewManager(t.Context(), restoreTestRegistry("binance", "coinbase"), poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
 	logger := log.New(ioDiscards{}, "", 0)
 	registrar := dispatcher.NewRegistrar(table, providerManager)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providerManager, logger, registrar)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, bus, poolMgr, providerManager, logger, registrar)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -939,7 +976,7 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 		baseProviders: map[string]struct{}{},
 	}
 
-	payload := contextBackup{
+	payload := control.Backup{
 		Providers: []config.ProviderSpec{
 			{
 				Name:    "binance",
@@ -964,7 +1001,7 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 				Providers: []string{"binance"},
 			},
 		},
-		Risk: config.RiskConfig{
+		Risk: schema.RiskConfig{
 			MaxPositionSize:  "20",
 			MaxNotionalValue: "2000",
 			NotionalCurrency: "USD",
@@ -973,7 +1010,7 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 		},
 	}
 
-	if err := server.applyContextBackup(context.Background(), payload); err != nil {
+	if err := server.contextService().Restore(context.Background(), payload); err != nil {
 		t.Fatalf("applyContextBackup failed: %v", err)
 	}
 
@@ -1001,7 +1038,7 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 		t.Fatalf("expected max notional value 2000, got %s", limits.MaxNotionalValue.String())
 	}
 
-	movePayload := contextBackup{
+	movePayload := control.Backup{
 		Providers: []config.ProviderSpec{
 			{
 				Name:    "coinbase",
@@ -1027,7 +1064,7 @@ func TestApplyContextBackupRestoresState(t *testing.T) {
 		},
 		Risk: payload.Risk,
 	}
-	if err := server.applyContextBackup(context.Background(), movePayload); err != nil {
+	if err := server.contextService().Restore(context.Background(), movePayload); err != nil {
 		t.Fatalf("applyContextBackup provider move failed: %v", err)
 	}
 	if _, ok := providerManager.ProviderMetadataFor("binance"); ok {
@@ -1060,7 +1097,7 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 			}
 		}
 
-		payload := contextBackup{
+		payload := control.Backup{
 			Providers: []config.ProviderSpec{contextBackupProviderSpec("target")},
 			Lambdas: []config.LambdaSpec{
 				{
@@ -1071,7 +1108,7 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 					},
 				},
 			},
-			Risk: config.RiskConfig{
+			Risk: schema.RiskConfig{
 				MaxPositionSize:  "20",
 				MaxNotionalValue: "2000",
 				NotionalCurrency: "USD",
@@ -1080,7 +1117,7 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 			},
 		}
 
-		err := server.applyContextBackup(context.Background(), payload)
+		err := server.contextService().Restore(context.Background(), payload)
 		if err == nil {
 			t.Fatal("expected restore preflight to reject invalid lambda strategy")
 		}
@@ -1128,11 +1165,10 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 			return nil, ctx.Err()
 		})
 		logger := log.New(ioDiscards{}, "", 0)
-		providerManager := provider.NewManager(registry, nil, nil, dispatcher.NewTable(), logger)
 		lifecycleCtx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		providerManager.SetLifecycleContext(lifecycleCtx)
-		lambdaManager, err := lambdaruntime.NewManager(appCfg, nil, nil, providerManager, logger, nil)
+		providerManager := provider.NewManager(lifecycleCtx, registry, nil, nil, dispatcher.NewTable(), logger)
+		lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, nil, nil, providerManager, logger, nil)
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
 		}
@@ -1148,14 +1184,15 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 		if _, err := lambdaManager.Create(controlPlaneRouteInventoryLambdaSpec("stale-lambda", "stale")); err != nil {
 			t.Fatalf("create stale lambda: %v", err)
 		}
-		if _, err := providerManager.StartProviderAsync("blocked"); err != nil {
+		if _, err := providerManager.StartProviderAsync("blocked", nil); err != nil {
 			t.Fatalf("start blocked provider: %v", err)
 		}
 		waitForProviderFactory(t, started)
 
-		payload := contextBackup{
+		payload := control.Backup{
 			Providers: []config.ProviderSpec{contextBackupProviderSpec("blocked")},
-			Risk: config.RiskConfig{
+			Lambdas:   []config.LambdaSpec{},
+			Risk: schema.RiskConfig{
 				MaxPositionSize:  "20",
 				MaxNotionalValue: "2000",
 				NotionalCurrency: "USD",
@@ -1163,7 +1200,7 @@ func TestApplyContextBackupNoMutationOnFailure(t *testing.T) {
 				OrderBurst:       2,
 			},
 		}
-		err = server.applyContextBackup(context.Background(), payload)
+		err = server.contextService().Restore(context.Background(), payload)
 		if err == nil {
 			t.Fatal("expected restore preflight to reject starting provider update")
 		}
@@ -1190,7 +1227,8 @@ func TestApplyContextBackupRejectsUnknownProvider(t *testing.T) {
 		t.Fatalf("create existing lambda: %v", err)
 	}
 
-	payload := contextBackup{
+	payload := control.Backup{
+		Risk:      httpTestRiskConfig(),
 		Providers: []config.ProviderSpec{contextBackupProviderSpec("existing")},
 		Lambdas: []config.LambdaSpec{
 			{
@@ -1203,7 +1241,7 @@ func TestApplyContextBackupRejectsUnknownProvider(t *testing.T) {
 		},
 	}
 
-	err := server.applyContextBackup(context.Background(), payload)
+	err := server.contextService().Restore(context.Background(), payload)
 	if err == nil {
 		t.Fatal("expected restore preflight to reject unknown provider reference")
 	}
@@ -1221,6 +1259,16 @@ func TestApplyContextBackupRejectsUnknownProvider(t *testing.T) {
 	}
 }
 
+func restoreTestRegistry(adapters ...string) *provider.Registry {
+	reg := provider.NewRegistry()
+	for _, name := range adapters {
+		reg.Register(name, func(_ context.Context, _ *pool.PoolManager, cfg map[string]any) (provider.Instance, error) {
+			return &httpTestProviderInstance{name: cfg["provider_name"].(string)}, nil
+		})
+	}
+	return reg
+}
+
 func newContextBackupRestoreServer(t *testing.T) (*httpServer, *provider.Manager, *lambdaruntime.Manager) {
 	t.Helper()
 	strategyDir := strategiestest.WriteStubStrategies(t)
@@ -1229,8 +1277,8 @@ func newContextBackupRestoreServer(t *testing.T) (*httpServer, *provider.Manager
 		Risk:       httpTestRiskConfig(),
 	}
 	logger := log.New(ioDiscards{}, "", 0)
-	providerManager := provider.NewManager(nil, nil, nil, dispatcher.NewTable(), logger)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, nil, nil, providerManager, logger, nil)
+	providerManager := provider.NewManager(t.Context(), restoreTestRegistry("stub"), nil, nil, dispatcher.NewTable(), logger)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, nil, nil, providerManager, logger, nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1367,10 +1415,10 @@ func TestHandleProviderDeleteBlockedWhenInUse(t *testing.T) {
 	})
 
 	table := dispatcher.NewTable()
-	providerManager := provider.NewManager(nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
+	providerManager := provider.NewManager(t.Context(), nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
 	logger := log.New(ioDiscards{}, "", 0)
 	registrar := dispatcher.NewRegistrar(table, providerManager)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providerManager, logger, registrar)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, bus, poolMgr, providerManager, logger, registrar)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1465,10 +1513,10 @@ func TestProviderUsageInfersProvidersFromScope(t *testing.T) {
 	t.Cleanup(bus.Close)
 
 	table := dispatcher.NewTable()
-	providerManager := provider.NewManager(nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
+	providerManager := provider.NewManager(t.Context(), nil, poolMgr, bus, table, log.New(ioDiscards{}, "", 0))
 	logger := log.New(ioDiscards{}, "", 0)
 	registrar := dispatcher.NewRegistrar(table, providerManager)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providerManager, logger, registrar)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, bus, poolMgr, providerManager, logger, registrar)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1525,7 +1573,7 @@ func TestProviderUsageInfersProvidersFromScope(t *testing.T) {
 	}
 }
 
-func TestCreateProviderRespondsAcceptedPending(t *testing.T) {
+func TestCreateProviderRespondsAcceptedStarting(t *testing.T) {
 	registry := provider.NewRegistry()
 	started := make(chan struct{}, 1)
 	registry.Register("stub", func(ctx context.Context, pools *pool.PoolManager, cfg map[string]any) (provider.Instance, error) {
@@ -1541,7 +1589,7 @@ func TestCreateProviderRespondsAcceptedPending(t *testing.T) {
 	})
 
 	logger := log.New(ioDiscards{}, "", 0)
-	providerManager := provider.NewManager(registry, nil, nil, dispatcher.NewTable(), logger)
+	providerManager := provider.NewManager(t.Context(), registry, nil, nil, dispatcher.NewTable(), logger)
 
 	server := &httpServer{
 		providers:     providerManager,
@@ -1569,8 +1617,8 @@ func TestCreateProviderRespondsAcceptedPending(t *testing.T) {
 	if detail.Name != "stub" {
 		t.Fatalf("expected provider name stub, got %s", detail.Name)
 	}
-	if detail.Status != provider.StatusPending {
-		t.Fatalf("expected pending status, got %s", detail.Status)
+	if detail.Status != provider.StatusStarting {
+		t.Fatalf("expected starting status, got %s", detail.Status)
 	}
 	if detail.Running {
 		t.Fatal("expected provider not running immediately after creation")
@@ -1605,7 +1653,7 @@ func TestStartProviderActionReturnsAccepted(t *testing.T) {
 	})
 
 	logger := log.New(ioDiscards{}, "", 0)
-	providerManager := provider.NewManager(registry, nil, nil, dispatcher.NewTable(), logger)
+	providerManager := provider.NewManager(t.Context(), registry, nil, nil, dispatcher.NewTable(), logger)
 
 	spec := config.ProviderSpec{
 		Name:    "stub",
@@ -1713,6 +1761,37 @@ func TestUpdateInstance(t *testing.T) {
 	}
 }
 
+func TestRunningEditReturnsStoppedNewOwnerAndRequiresSeparateStart(t *testing.T) {
+	handler := newControlPlaneRouteInventoryHandlerWithAuth(t, "control-token")
+	path := instanceDetailPrefix + "running-alpha"
+	check := func(method, body string) instanceSnapshotResponse {
+		t.Helper()
+		res := serveJSONRequest(handler, method, path, body, "control-token")
+		var item instanceSnapshotResponse
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &item) != nil {
+			t.Fatal(res.Code, res.Body.String())
+		}
+		return item
+	}
+	before := check(http.MethodGet, "")
+	body := updateInstancePayload("running-alpha", "running")
+	settings := check(http.MethodPut, body)
+	if !before.Running || !settings.Running || settings.OriginID != before.OriginID || settings.Strategy.Config["logger_prefix"] != "[updated]" {
+		t.Fatal(settings)
+	}
+	next := check(http.MethodPut, strings.Replace(body, "BTC-USDT", "ETH-USDT", 1))
+	if next.Running || next.OriginID == "" || next.OriginID == before.OriginID || check(http.MethodGet, "").Running {
+		t.Fatal("unreviewed start", next)
+	}
+	res := serveJSONRequest(handler, http.MethodPost, path+"/start", "", "control-token")
+	if res.Code != http.StatusOK {
+		t.Fatal(res.Code, res.Body.String())
+	}
+	if started := check(http.MethodGet, ""); !started.Running || started.OriginID != next.OriginID {
+		t.Fatal(started)
+	}
+}
+
 func TestDeleteInstance(t *testing.T) {
 	handler := newControlPlaneRouteInventoryHandlerWithAuth(t, "control-token")
 	path := instanceDetailPrefix + "logging-alpha"
@@ -1743,27 +1822,27 @@ func TestInstanceExecutionsEndpoint(t *testing.T) {
 		executions: []orderstore.ExecutionRecord{
 			{
 				Execution: orderstore.Execution{
-					OrderID:     "ord-1",
+					OrderID:     "4249fa8d-b813-4535-af1d-c05771cd3985",
 					Provider:    "binance",
 					ExecutionID: "exec-1",
 					Quantity:    "0.5",
 					Price:       "21000",
 					Liquidity:   "maker",
-					TradedAt:    1_700_000_100,
+					TradedAt:    1_700_000_100_000,
 					Metadata:    map[string]any{"note": "fill"},
 				},
 				StrategyInstance: "demo",
-				CreatedAt:        1_700_000_101,
+				CreatedAt:        1_700_000_101_000,
 			},
 		},
 	}
-	handler := NewHandler(config.AppConfig{}, nil, nil, store)
+	handler := NewHandler(config.AppConfig{}, Services{Orders: store})
 
-	res := serveJSONRequest(handler, http.MethodGet, "/strategy/instances/demo/executions?provider=binance&orderId=ord-1&limit=9999", "", "")
+	res := serveJSONRequest(handler, http.MethodGet, "/strategy/instances/demo/executions?provider=binance&orderId=4249fa8d-b813-4535-af1d-c05771cd3985&limit=9999", "", "")
 	if res.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d: %s", res.Code, res.Body.String())
 	}
-	if store.lastExecutionQuery.StrategyInstance != "demo" || store.lastExecutionQuery.Provider != "binance" || store.lastExecutionQuery.OrderID != "ord-1" || store.lastExecutionQuery.Limit != maxListLimit {
+	if store.lastExecutionQuery.StrategyInstance != "demo" || store.lastExecutionQuery.Provider != "binance" || store.lastExecutionQuery.OrderID != "4249fa8d-b813-4535-af1d-c05771cd3985" || store.lastExecutionQuery.Limit != maxListLimit {
 		t.Fatalf("unexpected execution query: %#v", store.lastExecutionQuery)
 	}
 	var payload struct {
@@ -1794,7 +1873,7 @@ func TestRefreshStrategies(t *testing.T) {
 		t.Fatalf("expected invalid refresh payload status 400, got %d (%s)", invalid.Code, invalid.Body.String())
 	}
 
-	refreshed := serveJSONRequest(handler, http.MethodPost, strategyRefreshPath, `{}`, "control-token")
+	refreshed := serveJSONRequest(handler, http.MethodPost, strategyRefreshPath, `{"registryRevision":"`+manifestRevision(t, handler)+`"}`, "control-token")
 	if refreshed.Code != http.StatusOK {
 		t.Fatalf("expected refresh status 200, got %d (%s)", refreshed.Code, refreshed.Body.String())
 	}
@@ -1809,7 +1888,7 @@ func TestRefreshStrategies(t *testing.T) {
 
 func TestUpdateRiskLimits(t *testing.T) {
 	handler := newControlPlaneRouteInventoryHandlerWithAuth(t, "control-token")
-	validRisk := `{"maxPositionSize":"25","maxNotionalValue":"2500","notionalCurrency":"USD","orderThrottle":7,"orderBurst":2,"maxConcurrentOrders":3,"priceBandPercent":1.5,"allowedOrderTypes":[" limit ","LIMIT","Market"],"killSwitchEnabled":true,"maxRiskBreaches":2,"circuitBreaker":{"enabled":true,"threshold":2,"cooldown":"45s"}}`
+	validRisk := `{"maxPositionSize":"25","maxNotionalValue":"2500","notionalCurrency":"USD","orderThrottle":7,"orderBurst":2,"maxConcurrentOrders":3,"priceBandPercent":1.5,"allowedOrderTypes":[" limit ","LIMIT","Market"],"killSwitchEnabled":true,"maxRiskBreaches":2,"preTrade":{"maxSignalAge":"","maxPriceAge":"","maxThrottleWait":"","maxBalanceAge":"","orders":[]},"circuitBreaker":{"enabled":true,"threshold":2,"cooldown":"45s"}}`
 
 	missingAuth := serveJSONRequest(handler, http.MethodPut, riskLimitsPath, validRisk, "")
 	assertAuthRequired(t, missingAuth)
@@ -1828,7 +1907,7 @@ func TestUpdateRiskLimits(t *testing.T) {
 	}
 	var payload struct {
 		Status string            `json:"status"`
-		Limits config.RiskConfig `json:"limits"`
+		Limits schema.RiskConfig `json:"limits"`
 	}
 	if err := json.Unmarshal(updated.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode risk response: %v", err)
@@ -1847,6 +1926,7 @@ func serveJSONRequest(handler http.Handler, method, path, body, token string) *h
 		reader = strings.NewReader("")
 	}
 	req := httptest.NewRequest(method, path, reader)
+	captureReview(handler, req)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -1881,16 +1961,16 @@ func TestInstanceOrdersEndpointReturnsRecords(t *testing.T) {
 					Quantity:         "1.000",
 					Price:            strPtr("21000"),
 					State:            "ACK",
-					PlacedAt:         1_700_000_000,
+					PlacedAt:         1_700_000_000_000,
 					Metadata:         map[string]any{"note": "test"},
 				},
-				AcknowledgedAt: strInt64Ptr(1_700_000_001),
-				CreatedAt:      1_700_000_000,
-				UpdatedAt:      1_700_000_010,
+				AcknowledgedAt: strInt64Ptr(1_700_000_001_000),
+				CreatedAt:      1_700_000_000_000,
+				UpdatedAt:      1_700_000_010_000,
 			},
 		},
 	}
-	handler := NewHandler(config.AppConfig{}, nil, nil, store)
+	handler := NewHandler(config.AppConfig{}, Services{Orders: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/strategy/instances/demo/orders?limit=9999", nil)
 	res := httptest.NewRecorder()
@@ -1917,7 +1997,7 @@ func TestInstanceOrdersEndpointReturnsRecords(t *testing.T) {
 }
 
 func TestInstanceOrdersEndpointInvalidLimit(t *testing.T) {
-	handler := NewHandler(config.AppConfig{}, nil, nil, &stubOrderStore{})
+	handler := NewHandler(config.AppConfig{}, Services{Orders: &stubOrderStore{}})
 	req := httptest.NewRequest(http.MethodGet, "/strategy/instances/demo/orders?limit=bogus", nil)
 	res := httptest.NewRecorder()
 
@@ -1937,15 +2017,15 @@ func TestProviderBalancesEndpointReturnsRecords(t *testing.T) {
 					Asset:      "USDT",
 					Total:      "1000",
 					Available:  "500",
-					SnapshotAt: 1_700_000_000,
+					SnapshotAt: 1_700_000_000_000,
 					Metadata:   map[string]any{"note": "snapshot"},
 				},
-				CreatedAt: 1_700_000_000,
-				UpdatedAt: 1_700_000_100,
+				CreatedAt: 1_700_000_000_000,
+				UpdatedAt: 1_700_000_100_000,
 			},
 		},
 	}
-	handler := NewHandler(config.AppConfig{}, nil, nil, store)
+	handler := NewHandler(config.AppConfig{}, Services{Orders: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/providers/binance/balances", nil)
 	res := httptest.NewRecorder()
@@ -1978,16 +2058,6 @@ type stubOrderStore struct {
 	lastExecutionQuery orderstore.ExecutionQuery
 }
 
-func (s *stubOrderStore) CreateOrder(context.Context, orderstore.Order) error             { return nil }
-func (s *stubOrderStore) UpdateOrder(context.Context, orderstore.OrderUpdate) error       { return nil }
-func (s *stubOrderStore) RecordExecution(context.Context, orderstore.Execution) error     { return nil }
-func (s *stubOrderStore) UpsertBalance(context.Context, orderstore.BalanceSnapshot) error { return nil }
-func (s *stubOrderStore) WithTransaction(ctx context.Context, fn func(context.Context, orderstore.Tx) error) error {
-	if fn == nil {
-		return nil
-	}
-	return fn(ctx, s)
-}
 func (s *stubOrderStore) ListOrders(context.Context, orderstore.OrderQuery) ([]orderstore.OrderRecord, error) {
 	return s.orders, nil
 }
@@ -2026,16 +2096,15 @@ type httpTestProviderInstance struct {
 	name string
 }
 
-func (i *httpTestProviderInstance) Name() string                    { return i.name }
-func (i *httpTestProviderInstance) Start(ctx context.Context) error { return nil }
-func (i *httpTestProviderInstance) Events() <-chan *schema.Event    { return nil }
-func (i *httpTestProviderInstance) Errors() <-chan error            { return nil }
-func (i *httpTestProviderInstance) SubmitOrder(ctx context.Context, req schema.OrderRequest) error {
-	return nil
-}
+func (i *httpTestProviderInstance) Name() string                                  { return i.name }
+func (i *httpTestProviderInstance) Start(ctx context.Context) error               { return nil }
+func (i *httpTestProviderInstance) Events() <-chan *schema.Event                  { return nil }
+func (i *httpTestProviderInstance) Errors() <-chan error                          { return nil }
 func (i *httpTestProviderInstance) SubscribeRoute(route dispatcher.Route) error   { return nil }
 func (i *httpTestProviderInstance) UnsubscribeRoute(route dispatcher.Route) error { return nil }
-func (i *httpTestProviderInstance) Instruments() []schema.Instrument              { return nil }
+func (i *httpTestProviderInstance) Catalog() provider.InstrumentCatalog {
+	return provider.InstrumentCatalog{}
+}
 
 func TestFilterModuleSummaries(t *testing.T) {
 	modules := []js.ModuleSummary{
@@ -2096,6 +2165,9 @@ func TestListStrategyModulesRejectsRunningOnly(t *testing.T) {
 }
 
 func TestBuildUsageSelector(t *testing.T) {
+	if sel := buildUsageSelector("logging:stable", "logging", "sha256:abc"); sel != "logging@sha256:abc" {
+		t.Fatalf("usage link followed mutable alias %s", sel)
+	}
 	if sel := buildUsageSelector("noop@hash", "noop", "hash"); sel != "noop@hash" {
 		t.Fatalf("expected selector passthrough, got %s", sel)
 	}
@@ -2133,6 +2205,7 @@ func TestDecodeRiskConfigRejectsInvalidSemanticValues(t *testing.T) {
 		"allowedOrderTypes": ["Limit"],
 		"killSwitchEnabled": false,
 		"maxRiskBreaches": 0,
+		"preTrade": {"maxSignalAge":"","maxPriceAge":"","maxThrottleWait":"","maxBalanceAge":"","orders":[]},
 		"circuitBreaker": {
 			"enabled": true,
 			"threshold": 1,
@@ -2173,9 +2246,9 @@ func TestDecodeRiskConfigRejectsInvalidSemanticValues(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, riskLimitsPath, strings.NewReader(tt.payload))
-			_, err := decodeRiskConfig(req)
+			_, err := applyRiskPayload(t, req)
 			if err == nil {
-				t.Fatal("expected decodeRiskConfig to reject invalid risk config")
+				t.Fatal("expected gateway to reject invalid risk config")
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
@@ -2191,8 +2264,8 @@ func TestApplyContextBackupRejectsInvalidRisk(t *testing.T) {
 		Risk:       httpTestRiskConfig(),
 	}
 	logger := log.New(ioDiscards{}, "", 0)
-	providerManager := provider.NewManager(nil, nil, nil, dispatcher.NewTable(), logger)
-	lambdaManager, err := lambdaruntime.NewManager(appCfg, nil, nil, providerManager, logger, nil)
+	providerManager := provider.NewManager(t.Context(), nil, nil, nil, dispatcher.NewTable(), logger)
+	lambdaManager, err := lambdaruntime.NewManager(t.Context(), appCfg, nil, nil, providerManager, logger, nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -2201,10 +2274,10 @@ func TestApplyContextBackupRejectsInvalidRisk(t *testing.T) {
 		providers:     providerManager,
 		baseProviders: map[string]struct{}{},
 	}
-	payload := contextBackup{Risk: httpTestRiskConfig()}
+	payload := control.Backup{Risk: httpTestRiskConfig()}
 	payload.Risk.MaxPositionSize = "ten"
 
-	err = server.applyContextBackup(context.Background(), payload)
+	err = server.contextService().Restore(context.Background(), payload)
 	if err == nil {
 		t.Fatal("expected context backup restore to reject invalid risk config")
 	}
@@ -2215,4 +2288,16 @@ func TestApplyContextBackupRejectsInvalidRisk(t *testing.T) {
 	if !limits.MaxPositionSize.Equal(decimal.RequireFromString("10")) {
 		t.Fatalf("expected existing risk limits to remain unchanged, got %s", limits.MaxPositionSize)
 	}
+}
+
+func manifestRevision(t *testing.T, h http.Handler) string {
+	t.Helper()
+	res := serveJSONRequest(h, http.MethodGet, strategyRegistryPath, "", "")
+	var state struct {
+		RegistryRevision string `json:"registryRevision"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &state); err != nil || state.RegistryRevision == "" {
+		t.Fatalf("unreviewable registry: %s (%v)", res.Body, err)
+	}
+	return state.RegistryRevision
 }

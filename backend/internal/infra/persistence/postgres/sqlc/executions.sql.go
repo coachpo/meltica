@@ -11,6 +11,76 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const completeExecutionFee = `-- name: CompleteExecutionFee :exec
+UPDATE executions
+SET fee = $1::numeric, fee_asset = $2::text
+WHERE order_id = $3::uuid AND execution_id = $4::text AND fee IS NULL
+  AND ($5::text = '' OR fill_quantity = NULLIF($5::text, '')::numeric)
+`
+
+type CompleteExecutionFeeParams struct {
+	Fee         pgtype.Numeric `db:"fee" json:"fee"`
+	FeeAsset    string         `db:"fee_asset" json:"fee_asset"`
+	OrderID     pgtype.UUID    `db:"order_id" json:"order_id"`
+	ExecutionID string         `db:"execution_id" json:"execution_id"`
+	LastQty     string         `db:"last_qty" json:"last_qty"`
+}
+
+func (q *Queries) CompleteExecutionFee(ctx context.Context, arg CompleteExecutionFeeParams) error {
+	_, err := q.db.Exec(ctx, completeExecutionFee,
+		arg.Fee,
+		arg.FeeAsset,
+		arg.OrderID,
+		arg.ExecutionID,
+		arg.LastQty,
+	)
+	return err
+}
+
+const executionSpans = `-- name: ExecutionSpans :many
+SELECT execution_id, fill_quantity::text AS quantity, fill_price::text AS price,
+       COALESCE(fee::text, '')::text AS fee, COALESCE(fee_asset, '')::text AS fee_asset,
+       COALESCE(metadata->>'tradeId', '')::text AS trade_id
+FROM executions
+WHERE order_id = $1::uuid
+`
+
+type ExecutionSpansRow struct {
+	ExecutionID string `db:"execution_id" json:"execution_id"`
+	Quantity    string `db:"quantity" json:"quantity"`
+	Price       string `db:"price" json:"price"`
+	Fee         string `db:"fee" json:"fee"`
+	FeeAsset    string `db:"fee_asset" json:"fee_asset"`
+	TradeID     string `db:"trade_id" json:"trade_id"`
+}
+
+func (q *Queries) ExecutionSpans(ctx context.Context, orderID pgtype.UUID) ([]ExecutionSpansRow, error) {
+	rows, err := q.db.Query(ctx, executionSpans, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExecutionSpansRow
+	for rows.Next() {
+		var i ExecutionSpansRow
+		if err := rows.Scan(
+			&i.ExecutionID,
+			&i.Quantity,
+			&i.Price,
+			&i.Fee,
+			&i.FeeAsset,
+			&i.TradeID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertExecution = `-- name: InsertExecution :one
 INSERT INTO executions (
     order_id,
@@ -95,6 +165,7 @@ func (q *Queries) InsertExecution(ctx context.Context, arg InsertExecutionParams
 const listExecutions = `-- name: ListExecutions :many
 SELECT
     e.order_id::text AS order_id,
+    COALESCE(si.id::text, '')::text AS origin_id,
     p.alias AS provider_alias,
     COALESCE(si.instance_id, '') AS strategy_instance_id,
     e.execution_id,
@@ -115,7 +186,7 @@ JOIN providers p ON p.id = e.provider_id
 LEFT JOIN strategy_instances si ON si.id = o.strategy_instance_id
 WHERE (
     $1::text IS NULL
-    OR COALESCE(si.instance_id, '') = $1::text
+    OR (si.instance_id = $1::text AND si.retired_at IS NULL)
 ) AND (
     $2::text IS NULL
     OR p.alias = $2::text
@@ -123,19 +194,21 @@ WHERE (
     $3::uuid IS NULL
     OR e.order_id = $3::uuid
 )
-ORDER BY e.traded_at DESC
-LIMIT $4::int
+ORDER BY e.traded_at DESC, e.id DESC
+LIMIT $5::int OFFSET $4::int
 `
 
 type ListExecutionsParams struct {
 	StrategyInstance pgtype.Text `db:"strategy_instance" json:"strategy_instance"`
 	ProviderAlias    pgtype.Text `db:"provider_alias" json:"provider_alias"`
 	OrderID          pgtype.UUID `db:"order_id" json:"order_id"`
+	SkipRows         int32       `db:"skip_rows" json:"skip_rows"`
 	Limit            int32       `db:"limit" json:"limit"`
 }
 
 type ListExecutionsRow struct {
 	OrderID            string             `db:"order_id" json:"order_id"`
+	OriginID           string             `db:"origin_id" json:"origin_id"`
 	ProviderAlias      string             `db:"provider_alias" json:"provider_alias"`
 	StrategyInstanceID string             `db:"strategy_instance_id" json:"strategy_instance_id"`
 	ExecutionID        string             `db:"execution_id" json:"execution_id"`
@@ -154,6 +227,7 @@ func (q *Queries) ListExecutions(ctx context.Context, arg ListExecutionsParams) 
 		arg.StrategyInstance,
 		arg.ProviderAlias,
 		arg.OrderID,
+		arg.SkipRows,
 		arg.Limit,
 	)
 	if err != nil {
@@ -165,6 +239,7 @@ func (q *Queries) ListExecutions(ctx context.Context, arg ListExecutionsParams) 
 		var i ListExecutionsRow
 		if err := rows.Scan(
 			&i.OrderID,
+			&i.OriginID,
 			&i.ProviderAlias,
 			&i.StrategyInstanceID,
 			&i.ExecutionID,
@@ -175,45 +250,6 @@ func (q *Queries) ListExecutions(ctx context.Context, arg ListExecutionsParams) 
 			&i.Liquidity,
 			&i.TradedAt,
 			&i.MetadataJson,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listExecutionsForOrder = `-- name: ListExecutionsForOrder :many
-SELECT id, order_id, provider_id, execution_id, fill_quantity, fill_price, fee, fee_asset, liquidity, traded_at, metadata, created_at FROM executions
-WHERE order_id = $1::uuid
-ORDER BY traded_at ASC
-`
-
-func (q *Queries) ListExecutionsForOrder(ctx context.Context, orderID pgtype.UUID) ([]Execution, error) {
-	rows, err := q.db.Query(ctx, listExecutionsForOrder, orderID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Execution
-	for rows.Next() {
-		var i Execution
-		if err := rows.Scan(
-			&i.ID,
-			&i.OrderID,
-			&i.ProviderID,
-			&i.ExecutionID,
-			&i.FillQuantity,
-			&i.FillPrice,
-			&i.Fee,
-			&i.FeeAsset,
-			&i.Liquidity,
-			&i.TradedAt,
-			&i.Metadata,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err

@@ -4,10 +4,13 @@ package strategystore
 import (
 	"context"
 	"time"
+
+	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
 // Snapshot captures the persisted view of a strategy instance and its configuration.
 type Snapshot struct {
+	OriginID        string
 	ID              string
 	Strategy        Strategy
 	Providers       []string
@@ -21,6 +24,7 @@ type Snapshot struct {
 
 // Strategy describes the executable strategy metadata.
 type Strategy struct {
+	Contract   schema.ScriptContract `json:"Contract,omitempty"`
 	Identifier string
 	Selector   string
 	Tag        string

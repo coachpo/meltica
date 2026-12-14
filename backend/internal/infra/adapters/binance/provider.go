@@ -12,20 +12,21 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cenkalti/backoff/v5"
-	"github.com/coder/websocket"
 	"github.com/goccy/go-json"
 	"github.com/shopspring/decimal"
 
 	"github.com/coachpo/meltica/internal/app/dispatcher"
+	"github.com/coachpo/meltica/internal/app/provider"
+	"github.com/coachpo/meltica/internal/domain/funds"
+	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/domain/schema"
+	"github.com/coachpo/meltica/internal/domain/spot"
 	"github.com/coachpo/meltica/internal/infra/adapters/shared"
 	"github.com/coachpo/meltica/internal/infra/pool"
 	"github.com/coachpo/meltica/internal/infra/telemetry"
@@ -53,7 +54,7 @@ type Provider struct {
 	metrics   *providerMetrics
 
 	instrumentsMu sync.RWMutex
-	instruments   map[string]schema.Instrument
+	instruments   provider.InstrumentCatalog
 	symbols       map[string]symbolMeta // canonical symbol -> meta
 	restToCanon   map[string]string     // REST symbol -> canonical
 
@@ -71,73 +72,9 @@ type Provider struct {
 	userStreamCancel context.CancelFunc
 	userStreamWG     sync.WaitGroup
 
-	balanceMu sync.Mutex
-	balances  map[string]balanceSnapshot
-}
-
-type bookHandle struct {
-	assembler *shared.OrderBookAssembler
-	seqMu     sync.Mutex
-	lastSeq   uint64
-	seeded    atomic.Bool
-	seeding   atomic.Bool
-	bufferMu  sync.Mutex
-	buffer    []depthDiffMessage
-}
-
-var errOrderbookOutOfSync = errors.New("orderbook out of sync")
-
-func (h *bookHandle) appendDiff(diff depthDiffMessage) {
-	h.bufferMu.Lock()
-	h.buffer = append(h.buffer, diff)
-	h.bufferMu.Unlock()
-}
-
-func (h *bookHandle) firstBufferedUpdateID() uint64 {
-	h.bufferMu.Lock()
-	defer h.bufferMu.Unlock()
-	if len(h.buffer) == 0 {
-		return 0
-	}
-	return h.buffer[0].FirstUpdateID
-}
-
-func (h *bookHandle) drainBuffered(after uint64) []depthDiffMessage {
-	h.bufferMu.Lock()
-	defer h.bufferMu.Unlock()
-	if len(h.buffer) == 0 {
-		return nil
-	}
-	drop := 0
-	for drop < len(h.buffer) && h.buffer[drop].FinalUpdateID <= after {
-		drop++
-	}
-	if drop > 0 {
-		copy(h.buffer, h.buffer[drop:])
-		h.buffer = h.buffer[:len(h.buffer)-drop]
-	}
-	if len(h.buffer) == 0 {
-		return nil
-	}
-	out := make([]depthDiffMessage, len(h.buffer))
-	copy(out, h.buffer)
-	h.buffer = h.buffer[:0]
-	return out
-}
-
-func (h *bookHandle) requeueDiffs(diffs []depthDiffMessage) {
-	if len(diffs) == 0 {
-		return
-	}
-	h.bufferMu.Lock()
-	defer h.bufferMu.Unlock()
-	h.buffer = append(diffs, h.buffer...)
-}
-
-func (h *bookHandle) currentSeq() uint64 {
-	h.seqMu.Lock()
-	defer h.seqMu.Unlock()
-	return h.lastSeq
+	balanceSession string
+	balanceMu      sync.Mutex
+	balances       map[string]balanceSnapshot
 }
 
 // NewProvider constructs a Binance provider instance.
@@ -148,7 +85,7 @@ func NewProvider(opts Options) *Provider {
 		opts:             opts,
 		pools:            opts.Pools,
 		clock:            time.Now,
-		client:           nil,
+		client:           shared.AccountHTTP(opts.httpTimeoutDuration()),
 		events:           make(chan *schema.Event, 2048),
 		errs:             make(chan error, 32),
 		ctx:              nil,
@@ -157,7 +94,7 @@ func NewProvider(opts Options) *Provider {
 		publisher:        nil,
 		metrics:          nil,
 		instrumentsMu:    sync.RWMutex{},
-		instruments:      make(map[string]schema.Instrument),
+		instruments:      provider.InstrumentCatalog{},
 		symbols:          make(map[string]symbolMeta),
 		restToCanon:      make(map[string]string),
 		tradeMu:          sync.Mutex{},
@@ -171,14 +108,13 @@ func NewProvider(opts Options) *Provider {
 		userStreamCancel: nil,
 		userStreamWG:     sync.WaitGroup{},
 		balanceMu:        sync.Mutex{},
-		balances:         make(map[string]balanceSnapshot),
+		balanceSession:   "", balances: make(map[string]balanceSnapshot),
 	}
 	if p.pools == nil {
 		log.Printf("binance/provider: Pools not injected; provider cannot start without shared PoolManager")
 		panic("binance/provider: nil PoolManager in options")
 	}
-	p.publisher = shared.NewPublisher(p.name, p.events, p.pools, p.clock)
-	p.balances = make(map[string]balanceSnapshot)
+	p.publisher = shared.NewPublisher(p.name, p.events, p.errs, p.pools, p.clock)
 	p.metrics = newProviderMetrics(p)
 	return p
 }
@@ -210,15 +146,16 @@ func (p *Provider) Start(ctx context.Context) error {
 		return fmt.Errorf("seed instruments: %w", err)
 	}
 
-	go p.instrumentRefreshLoop()
-
 	// Initialize stream managers for live subscribe/unsubscribe
 	if err := p.initStreamManagers(runCtx); err != nil {
 		p.started.Store(false)
 		cancel()
+		p.publisher.Close()
+		p.stopAllStreams()
 		return fmt.Errorf("init stream managers: %w", err)
 	}
 
+	go p.instrumentRefreshLoop()
 	if p.hasTradingCredentials() {
 		p.startUserDataStream()
 	} else if strings.TrimSpace(p.opts.Config.APIKey) == "" {
@@ -232,45 +169,49 @@ func (p *Provider) Start(ctx context.Context) error {
 	go func() {
 		<-runCtx.Done()
 		p.stopAllStreams()
-		close(p.events)
-		close(p.errs)
+		p.publisher.Close()
 	}()
 
 	return nil
 }
 
-// SubmitOrder proxies order submissions; currently unsupported.
-func (p *Provider) SubmitOrder(ctx context.Context, req schema.OrderRequest) error {
-	if err := p.ensureRunning(); err != nil {
-		return err
+// ExecutionSession returns a token only after the orders subscription is confirmed.
+func (p *Provider) ExecutionSession() uint64 {
+	if p.ensureRunning() != nil || !p.hasTradingCredentials() {
+		return 0
 	}
-	meta, ok := p.metaForInstrument(req.Symbol)
-	if !ok {
-		if err := p.refreshInstruments(p.ctx); err == nil {
-			meta, ok = p.metaForInstrument(req.Symbol)
-		}
-	}
-	if !ok {
-		return fmt.Errorf("binance: instrument %s not found", strings.TrimSpace(req.Symbol))
-	}
-	if strings.TrimSpace(p.opts.Config.APIKey) == "" || strings.TrimSpace(p.opts.Config.APISecret) == "" {
-		return fmt.Errorf("binance: trading disabled (api credentials missing)")
-	}
-	if ctx == nil {
-		ctx = p.ctx
-	}
-	return p.submitOrder(ctx, meta, req)
+	return p.publisher.Streams.Private()
 }
 
-// Instruments returns the cached instrument catalogue.
-func (p *Provider) Instruments() []schema.Instrument {
+// Current verifies a stamp without relying on the provider alias alone.
+func (p *Provider) Current(signal schema.Signal) bool {
+	return p.ensureRunning() == nil && signal.Provider == p.name && p.publisher.Streams.Current(signal)
+}
+
+// Dispatch sends one previously assessed order. It must not refresh metadata
+// or wait for rate tokens after obtaining the final authorization.
+func (p *Provider) Dispatch(ctx context.Context, req schema.OrderRequest, confirm func() error, bind func(string) error) error {
+	if p.ExecutionSession() == 0 || confirm == nil || bind == nil {
+		return spot.ErrPrivate
+	}
+	meta, ok := p.metaForInstrument(req.Symbol)
+	if !ok || req.Provider != p.name {
+		return spot.ErrRules
+	}
+	return p.submitOrder(ctx, meta, req, confirm, bind)
+}
+
+// PriceIncrement reads the current canonical instrument under the same
+// lock as a catalog refresh. Unknown or delisted symbols have no grid.
+func (p *Provider) PriceIncrement(symbol string) string {
+	return p.Catalog().PriceIncrement(symbol)
+}
+
+// Catalog captures the same instrument generation as the venue mappings.
+func (p *Provider) Catalog() provider.InstrumentCatalog {
 	p.instrumentsMu.RLock()
 	defer p.instrumentsMu.RUnlock()
-	out := make([]schema.Instrument, 0, len(p.instruments))
-	for _, inst := range p.instruments {
-		out = append(out, schema.CloneInstrument(inst))
-	}
-	return out
+	return p.instruments
 }
 
 // SubscribeRoute activates streaming for the specified route.
@@ -278,7 +219,7 @@ func (p *Provider) SubscribeRoute(route dispatcher.Route) error {
 	if err := p.ensureRunning(); err != nil {
 		return err
 	}
-	instruments := extractInstruments(route.Filters, p.name)
+	instruments := route.Instruments()
 	switch route.Type {
 	case schema.RouteTypeTrade:
 		return p.configureTradeStreams(instruments)
@@ -314,7 +255,7 @@ func (p *Provider) UnsubscribeRoute(route dispatcher.Route) error {
 	if err := p.ensureRunning(); err != nil {
 		return err
 	}
-	instruments := extractInstruments(route.Filters, p.name)
+	instruments := route.Instruments()
 	switch route.Type {
 	case schema.RouteTypeTrade:
 		return p.unsubscribeTradeStreams(instruments)
@@ -335,23 +276,10 @@ func (p *Provider) UnsubscribeRoute(route dispatcher.Route) error {
 }
 
 func (p *Provider) ensureRunning() error {
-	if !p.started.Load() || p.ctx == nil {
+	if !p.started.Load() || p.ctx == nil || p.ctx.Err() != nil {
 		return errors.New("binance provider not started")
 	}
 	return nil
-}
-
-func (p *Provider) httpClient() *http.Client {
-	if p.client == nil {
-		client := &http.Client{
-			Transport:     nil,
-			CheckRedirect: nil,
-			Jar:           nil,
-			Timeout:       p.opts.httpTimeoutDuration(),
-		}
-		p.client = client
-	}
-	return p.client
 }
 
 func (p *Provider) refreshInstruments(ctx context.Context) error {
@@ -361,14 +289,11 @@ func (p *Provider) refreshInstruments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	catalog := provider.NewInstrumentCatalog(list)
 	p.instrumentsMu.Lock()
-	p.instruments = make(map[string]schema.Instrument, len(list))
+	p.instruments = catalog
 	p.symbols = metas
 	p.restToCanon = make(map[string]string, len(metas))
-	for _, inst := range list {
-		cloned := schema.CloneInstrument(inst)
-		p.instruments[inst.Symbol] = cloned
-	}
 	for canonical, meta := range metas {
 		p.restToCanon[meta.rest] = canonical
 	}
@@ -394,73 +319,16 @@ func (p *Provider) instrumentRefreshLoop() {
 }
 
 func (p *Provider) publishInstrumentUpdates() {
-	p.instrumentsMu.RLock()
-	defer p.instrumentsMu.RUnlock()
-	for _, inst := range p.instruments {
-		payload := schema.InstrumentUpdatePayload{Instrument: schema.CloneInstrument(inst)}
+	for _, inst := range p.Catalog().List() {
+		if p.ctx.Err() != nil {
+			return
+		}
+		payload := schema.InstrumentUpdatePayload{Instrument: inst}
 		p.publisher.PublishInstrumentUpdate(p.ctx, inst.Symbol, payload)
 		if p.metrics != nil {
 			p.metrics.recordEvent(p.ctx, telemetry.EventTypeInstrumentUpdate, inst.Symbol)
 		}
 	}
-}
-
-func providerInstrumentField(provider string) string {
-	trimmed := strings.TrimSpace(provider)
-	if trimmed == "" {
-		return "instrument"
-	}
-	return "instrument@" + strings.ToLower(trimmed)
-}
-
-func extractInstruments(filters []dispatcher.FilterRule, provider string) []string {
-	global := make(map[string]struct{})
-	specific := make(map[string]struct{})
-	providerField := providerInstrumentField(provider)
-	addValues := func(target map[string]struct{}, value any) {
-		switch v := value.(type) {
-		case string:
-			if trimmed := strings.ToUpper(strings.TrimSpace(v)); trimmed != "" {
-				target[trimmed] = struct{}{}
-			}
-		case []string:
-			for _, entry := range v {
-				if trimmed := strings.ToUpper(strings.TrimSpace(entry)); trimmed != "" {
-					target[trimmed] = struct{}{}
-				}
-			}
-		case []any:
-			for _, entry := range v {
-				if trimmed := strings.ToUpper(strings.TrimSpace(fmt.Sprint(entry))); trimmed != "" {
-					target[trimmed] = struct{}{}
-				}
-			}
-		}
-	}
-
-	for _, filter := range filters {
-		field := strings.TrimSpace(filter.Field)
-		switch {
-		case strings.EqualFold(field, providerField):
-			addValues(specific, filter.Value)
-		case strings.EqualFold(field, "instrument"):
-			addValues(global, filter.Value)
-		}
-	}
-
-	source := specific
-	if len(source) == 0 {
-		source = global
-	}
-
-	out := make([]string, 0, len(source))
-	for symbol := range source {
-		out = append(out, symbol)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func (p *Provider) metaForInstrument(symbol string) (symbolMeta, bool) {
@@ -490,7 +358,11 @@ func (p *Provider) configureTradeStreams(instruments []string) error {
 	}
 
 	if len(streams) > 0 {
-		return p.tradeManager.subscribe(streams)
+		if err := p.tradeManager.subscribe(streams); err != nil {
+			return err
+		}
+		p.publisher.Streams.Select(schema.EventTypeTrade, instruments, true)
+		return nil
 	}
 	return nil
 }
@@ -516,7 +388,11 @@ func (p *Provider) unsubscribeTradeStreams(instruments []string) error {
 		return nil
 	}
 
-	return p.tradeManager.unsubscribe(streams)
+	if err := p.tradeManager.unsubscribe(streams); err != nil {
+		return err
+	}
+	p.publisher.Streams.Select(schema.EventTypeTrade, instruments, false)
+	return nil
 }
 
 func (p *Provider) configureTickerStreams(instruments []string) error {
@@ -538,7 +414,11 @@ func (p *Provider) configureTickerStreams(instruments []string) error {
 	}
 
 	if len(streams) > 0 {
-		return p.tickerManager.subscribe(streams)
+		if err := p.tickerManager.subscribe(streams); err != nil {
+			return err
+		}
+		p.publisher.Streams.Select(schema.EventTypeTicker, instruments, true)
+		return nil
 	}
 	return nil
 }
@@ -564,7 +444,11 @@ func (p *Provider) unsubscribeTickerStreams(instruments []string) error {
 		return nil
 	}
 
-	return p.tickerManager.unsubscribe(streams)
+	if err := p.tickerManager.unsubscribe(streams); err != nil {
+		return err
+	}
+	p.publisher.Streams.Select(schema.EventTypeTicker, instruments, false)
+	return nil
 }
 
 func (p *Provider) configureOrderBookStreams(instruments []string) error {
@@ -585,23 +469,18 @@ func (p *Provider) configureOrderBookStreams(instruments []string) error {
 
 		// Create book handle if not exists
 		if _, exists := p.bookHandles[meta.canonical]; !exists {
-			handle := &bookHandle{
-				assembler: shared.NewOrderBookAssembler(p.opts.Config.SnapshotDepth),
-				seqMu:     sync.Mutex{},
-				lastSeq:   0,
-				seeded:    atomic.Bool{},
-				seeding:   atomic.Bool{},
-				bufferMu:  sync.Mutex{},
-				buffer:    nil,
-			}
-			p.bookHandles[meta.canonical] = handle
+			p.bookHandles[meta.canonical] = newBookHandle(p.ctx, p.opts.Config.SnapshotDepth)
 		}
 
 		streams = append(streams, meta.stream+"@depth@100ms")
 	}
 
 	if len(streams) > 0 {
-		return p.bookManager.subscribe(streams)
+		if err := p.bookManager.subscribe(streams); err != nil {
+			return err
+		}
+		p.publisher.Streams.Select(schema.EventTypeBookSnapshot, instruments, true)
+		return nil
 	}
 	return nil
 }
@@ -621,14 +500,23 @@ func (p *Provider) unsubscribeOrderBookStreams(instruments []string) error {
 			continue
 		}
 		streams = append(streams, meta.stream+"@depth@100ms")
-		delete(p.bookHandles, meta.canonical)
 	}
 
 	if len(streams) == 0 {
 		return nil
 	}
 
-	return p.bookManager.unsubscribe(streams)
+	if err := p.bookManager.unsubscribe(streams); err != nil {
+		return err
+	}
+	p.publisher.Streams.Select(schema.EventTypeBookSnapshot, instruments, false)
+	for _, inst := range instruments {
+		if handle := p.bookHandles[inst]; handle != nil {
+			handle.cancel()
+			delete(p.bookHandles, inst)
+		}
+	}
+	return nil
 }
 
 func (p *Provider) stopAllStreams() {
@@ -645,7 +533,7 @@ func (p *Provider) stopAllStreams() {
 }
 
 func (p *Provider) initStreamManagers(ctx context.Context) error {
-	baseURL := strings.TrimSuffix(p.opts.websocketURL(), "/") + "/ws"
+	baseURL := p.opts.websocketURL()
 
 	// Trade stream handler
 	tradeHandler := func(data []byte) error {
@@ -707,53 +595,43 @@ func (p *Provider) initStreamManagers(ctx context.Context) error {
 		}
 
 		p.bookMu.Lock()
-		handle, exists := p.bookHandles[meta.canonical]
-		if !exists {
-			handle = &bookHandle{
-				assembler: shared.NewOrderBookAssembler(p.opts.Config.SnapshotDepth),
-				seqMu:     sync.Mutex{},
-				lastSeq:   0,
-				seeded:    atomic.Bool{},
-				seeding:   atomic.Bool{},
-				bufferMu:  sync.Mutex{},
-				buffer:    nil,
-			}
-			p.bookHandles[meta.canonical] = handle
-		}
+		handle := p.bookHandles[meta.canonical]
 		p.bookMu.Unlock()
-
-		if !handle.seeded.Load() || handle.seeding.Load() {
-			handle.appendDiff(diff)
-			if !handle.seeding.Load() {
-				go p.seedAndReplayBook(meta, handle)
-			}
+		if handle == nil {
 			return nil
 		}
-
-		if err := p.applyDepthDiff(meta, handle, diff); err != nil {
-			if errors.Is(err, errOrderbookOutOfSync) {
-				handle.seeded.Store(false)
-				handle.requeueDiffs([]depthDiffMessage{diff})
-				go p.seedAndReplayBook(meta, handle)
-				return nil
-			}
-			return fmt.Errorf("apply depth diff %s: %w", meta.canonical, err)
-		}
-		return nil
+		return p.handleDepth(meta, handle, diff)
 	}
 
 	// Create stream managers
-	p.tradeManager = newStreamManager(ctx, baseURL, tradeHandler, p.errs, "trade", p.name)
+	p.tradeManager = newStreamManager(ctx, baseURL, tradeHandler, p.reportError, "trade", p.name)
+	p.tradeManager.connection = func(up bool) {
+		p.publisher.Streams.Connect(up, schema.EventTypeTrade)
+	}
 	if err := p.tradeManager.start(); err != nil {
 		return fmt.Errorf("start trade manager: %w", err)
 	}
 
-	p.tickerManager = newStreamManager(ctx, baseURL, tickerHandler, p.errs, "ticker", p.name)
+	p.tickerManager = newStreamManager(ctx, baseURL, tickerHandler, p.reportError, "ticker", p.name)
+	p.tickerManager.connection = func(up bool) {
+		p.publisher.Streams.Connect(up, schema.EventTypeTicker)
+	}
 	if err := p.tickerManager.start(); err != nil {
 		return fmt.Errorf("start ticker manager: %w", err)
 	}
 
-	p.bookManager = newStreamManager(ctx, baseURL, bookHandler, p.errs, "orderbook", p.name)
+	p.bookManager = newStreamManager(ctx, baseURL, bookHandler, p.reportError, "orderbook", p.name)
+	p.bookManager.connection = func(up bool) {
+		p.publisher.Streams.Connect(up, schema.EventTypeBookSnapshot)
+		if !up {
+			p.bookMu.Lock()
+			for symbol, current := range p.bookHandles {
+				current.cancel()
+				p.bookHandles[symbol] = newBookHandle(p.ctx, p.opts.Config.SnapshotDepth)
+			}
+			p.bookMu.Unlock()
+		}
+	}
 	if err := p.bookManager.start(); err != nil {
 		return fmt.Errorf("start book manager: %w", err)
 	}
@@ -819,90 +697,6 @@ func (p *Provider) stopUserDataStream() {
 	}
 }
 
-func (p *Provider) runUserDataStream(ctx context.Context) {
-	backoffCfg := backoff.NewExponentialBackOff()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		listenKey, err := p.createListenKey(ctx)
-		if err != nil {
-			p.reportError(fmt.Errorf("binance listen key: %w", err))
-			sleep := backoffCfg.NextBackOff()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(sleep):
-			}
-			continue
-		}
-		backoffCfg.Reset()
-		if err := p.publishBalanceSnapshot(ctx); err != nil {
-			p.reportError(fmt.Errorf("binance balance snapshot: %w", err))
-		}
-		err = p.consumeUserDataStream(ctx, listenKey)
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		if err != nil {
-			p.reportError(fmt.Errorf("binance user stream: %w", err))
-		}
-		sleep := backoffCfg.NextBackOff()
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(sleep):
-		}
-	}
-}
-
-func (p *Provider) consumeUserDataStream(ctx context.Context, listenKey string) error {
-	base := strings.TrimSuffix(p.opts.websocketURL(), "/")
-	url := base + "/" + strings.TrimSpace(listenKey)
-	conn, _, err := websocket.Dial(ctx, url, nil)
-	if err != nil {
-		return fmt.Errorf("dial %s: %w", url, err)
-	}
-	defer func() {
-		_ = conn.Close(websocket.StatusNormalClosure, "shutdown")
-	}()
-	keepCtx, keepCancel := context.WithCancel(ctx)
-	defer keepCancel()
-	interval := p.opts.userStreamKeepAliveDuration()
-	if interval <= 0 {
-		interval = 15 * time.Minute
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	go func() {
-		for {
-			select {
-			case <-keepCtx.Done():
-				return
-			case <-ticker.C:
-				if err := p.keepAliveListenKey(keepCtx, listenKey); err != nil {
-					p.reportError(fmt.Errorf("binance listen key keepalive: %w", err))
-				}
-			}
-		}
-	}()
-	for {
-		msgType, data, err := conn.Read(ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return context.Canceled
-			}
-			return fmt.Errorf("read %s: %w", url, err)
-		}
-		if msgType != websocket.MessageText {
-			continue
-		}
-		p.handleUserDataMessage(data)
-	}
-}
-
 func (p *Provider) handleUserDataMessage(data []byte) {
 	var header userDataEvent
 	if err := json.Unmarshal(data, &header); err != nil {
@@ -937,15 +731,22 @@ func (p *Provider) handleUserDataMessage(data []byte) {
 }
 
 func (p *Provider) handleAccountPosition(event accountPositionEvent) {
-	timestamp := time.UnixMilli(event.EventTime.Int64()).UTC()
+	ts := event.UpdatedAt.Int64()
+	if ts == 0 {
+		ts = event.EventTime.Int64()
+	}
+	if ts <= 0 {
+		return
+	}
+	timestamp := time.UnixMilli(ts).UTC()
 	for _, bal := range event.Balances {
 		asset := strings.ToUpper(strings.TrimSpace(bal.Asset))
 		if asset == "" {
 			continue
 		}
-		free, _ := parseDecimal(bal.Free)
-		locked, _ := parseDecimal(bal.Locked)
-		p.publishBalance(asset, free, locked, timestamp)
+		if !p.acceptBalance(asset, bal.Free, bal.Locked, timestamp) {
+			p.reportError(errors.New("binance: incomplete account balance"))
+		}
 	}
 }
 
@@ -955,21 +756,38 @@ func (p *Provider) handleBalanceDelta(event balanceDeltaEvent) {
 		return
 	}
 	delta, ok := parseDecimal(event.Delta)
-	if !ok {
+	ts := event.ClearedAt.Int64()
+	if ts == 0 {
+		ts = event.EventTime.Int64()
+	}
+	if ts <= 0 {
+		return
+	}
+	timestamp := time.UnixMilli(ts).UTC()
+	p.balanceMu.Lock()
+	snapshot := p.balances[asset]
+	// Buffered deltas at or before a full account snapshot are already
+	// included in the absolute balance returned by the exchange.
+	if !timestamp.After(snapshot.updatedAt) {
+		p.balanceMu.Unlock()
+		return
+	}
+	if !ok || snapshot.invalid || snapshot.updatedAt.IsZero() || snapshot.free.Add(delta).IsNegative() {
+		// A delta cannot restore an invalid baseline. It advances the
+		// watermark so a delayed position cannot resurrect a stale value.
+		p.balances[asset] = balanceSnapshot{invalid: true, updatedAt: timestamp, free: decimal.Zero, locked: decimal.Zero}
+		p.balanceMu.Unlock()
 		return
 	}
 	if delta.IsZero() {
+		p.balanceMu.Unlock()
 		return
 	}
-	timestamp := time.UnixMilli(event.EventTime.Int64()).UTC()
-	p.balanceMu.Lock()
-	snapshot := p.balances[asset]
 	snapshot.free = snapshot.free.Add(delta)
+	snapshot.updatedAt = timestamp
 	p.balances[asset] = snapshot
-	free := snapshot.free
-	locked := snapshot.locked
 	p.balanceMu.Unlock()
-	p.publishBalance(asset, free, locked, timestamp)
+	p.emitBalance(asset, snapshot.free, snapshot.locked, timestamp)
 }
 
 func (p *Provider) handleExecutionReport(event executionReportEvent) {
@@ -987,11 +805,19 @@ func (p *Provider) handleExecutionReport(event executionReportEvent) {
 		p.reportError(fmt.Errorf("binance exec order type: %w", err))
 		return
 	}
-	timestamp := time.UnixMilli(event.TransactionTime.Int64()).UTC()
-	if timestamp.IsZero() {
-		timestamp = time.UnixMilli(event.EventTime.Int64()).UTC()
+	ts := event.TransactionTime.Int64()
+	if ts == 0 {
+		ts = event.EventTime.Int64()
 	}
+	if event.OrderID <= 0 || ts <= 0 || event.CumulativeQuantity == "" {
+		p.reportError(fmt.Errorf("unverified account report identity or progress"))
+		return
+	}
+	timestamp := time.UnixMilli(ts).UTC()
 	clientOrderID := strings.TrimSpace(event.ClientOrderID)
+	if event.OrderStatus == "CANCELED" && event.OriginalClientID != "" {
+		clientOrderID = event.OriginalClientID
+	}
 	price := strings.TrimSpace(event.Price)
 	if price == "" {
 		price = strings.TrimSpace(event.LastExecutedPrice)
@@ -1005,7 +831,12 @@ func (p *Provider) handleExecutionReport(event executionReportEvent) {
 		commissionAsset = strings.TrimSpace(*event.CommissionAsset)
 	}
 	rejectReason := strings.TrimSpace(event.OrderRejectReason)
+	if binanceStatusToExecState(event.OrderStatus) == "" {
+		p.reportError(fmt.Errorf("unrecognized order status"))
+		return
+	}
 	payload := &schema.ExecReportPayload{
+		Matches: nil, LastQuantity: event.LastExecutedQty,
 		ClientOrderID:    clientOrderID,
 		ExchangeOrderID:  strconv.FormatInt(event.OrderID, 10),
 		State:            binanceStatusToExecState(event.OrderStatus),
@@ -1046,12 +877,36 @@ func (p *Provider) handleExecutionReport(event executionReportEvent) {
 	}
 }
 
+// A partial account update is not an authoritative zero. Invalidate
+// the delta base for this currency until a complete value arrives.
+func (p *Provider) acceptBalance(asset, freeRaw, lockedRaw string, at time.Time) bool {
+	free, ok := parseDecimal(freeRaw)
+	locked, valid := parseDecimal(lockedRaw)
+	if !ok || !valid || free.IsNegative() || locked.IsNegative() {
+		p.balanceMu.Lock()
+		if !at.Before(p.balances[asset].updatedAt) {
+			p.balances[asset] = balanceSnapshot{invalid: true, updatedAt: at, free: decimal.Zero, locked: decimal.Zero}
+		}
+		p.balanceMu.Unlock()
+		return false
+	}
+	p.publishBalance(asset, free, locked, at)
+	return true
+}
+
 func (p *Provider) publishBalance(asset string, free, locked decimal.Decimal, timestamp time.Time) {
-	total := free.Add(locked)
-	snapshot := balanceSnapshot{free: free, locked: locked}
 	p.balanceMu.Lock()
-	p.balances[asset] = snapshot
+	if timestamp.Before(p.balances[asset].updatedAt) {
+		p.balanceMu.Unlock()
+		return
+	}
+	p.balances[asset] = balanceSnapshot{invalid: false, free: free, locked: locked, updatedAt: timestamp}
 	p.balanceMu.Unlock()
+	p.emitBalance(asset, free, locked, timestamp)
+}
+
+func (p *Provider) emitBalance(asset string, free, locked decimal.Decimal, timestamp time.Time) {
+	total := free.Add(locked)
 	payload := schema.BalanceUpdatePayload{
 		Currency:  asset,
 		Total:     total.String(),
@@ -1086,190 +941,25 @@ func (p *Provider) publishBalanceSnapshot(ctx context.Context) error {
 	if !p.hasTradingCredentials() {
 		return nil
 	}
-	balances, err := p.fetchAccountBalances(ctx)
-	if err != nil {
-		return err
+	var account accountInfoResponse
+	if err := p.signedRead(ctx, "/api/v3/account", nil, &account); err != nil {
+		return fmt.Errorf("account snapshot unavailable: %w", err)
 	}
-	timestamp := p.clock().UTC()
-	for _, bal := range balances {
+	if account.UpdatedAt.Int64() <= 0 || account.Balances == nil {
+		return errors.New("binance: missing account update time or balances")
+	}
+	timestamp := time.UnixMilli(account.UpdatedAt.Int64()).UTC()
+	var failure error
+	for _, bal := range account.Balances {
 		asset := strings.ToUpper(strings.TrimSpace(bal.Asset))
-		if asset == "" {
-			continue
+		if asset == "" || !p.acceptBalance(asset, bal.Free, bal.Locked, timestamp) {
+			failure = errors.New("binance: incomplete account balance")
 		}
-		free, _ := parseDecimal(bal.Free)
-		locked, _ := parseDecimal(bal.Locked)
-		p.publishBalance(asset, free, locked, timestamp)
 	}
-	return nil
+	return failure
 }
 
-func (p *Provider) seedOrderBook(ctx context.Context, meta symbolMeta, handle *bookHandle) (schema.BookSnapshotPayload, error) {
-	var empty schema.BookSnapshotPayload
-	for {
-		if ctx == nil {
-			ctx = p.ctx
-		}
-		if ctx == nil {
-			return empty, errors.New("binance: missing context for seeding orderbook")
-		}
-
-		snapshotCtx, cancel := context.WithTimeout(ctx, p.opts.httpTimeoutDuration())
-		snapshot, err := p.fetchDepthSnapshot(snapshotCtx, meta.rest)
-		cancel()
-		if err != nil {
-			return empty, err
-		}
-		if snapshot.LastUpdateID < 0 {
-			continue
-		}
-		seq := uint64(snapshot.LastUpdateID)
-
-		firstBuffered := handle.firstBufferedUpdateID()
-		if firstBuffered != 0 && seq < firstBuffered {
-			continue
-		}
-
-		now := time.Now().UTC()
-		payload := &schema.BookSnapshotPayload{
-			Bids:          levelsToPriceLevels(snapshot.Bids),
-			Asks:          levelsToPriceLevels(snapshot.Asks),
-			Checksum:      "",
-			LastUpdate:    now,
-			FirstUpdateID: seq,
-			FinalUpdateID: seq,
-		}
-
-		if _, err := handle.assembler.ApplySnapshot(seq, *payload); err != nil {
-			return empty, fmt.Errorf("apply snapshot: %w", err)
-		}
-		handle.seqMu.Lock()
-		handle.lastSeq = seq
-		handle.seqMu.Unlock()
-
-		p.publisher.PublishBookSnapshot(p.ctx, meta.canonical, *payload)
-		if p.metrics != nil {
-			p.metrics.recordEvent(p.ctx, telemetry.EventTypeBookSnapshot, meta.canonical)
-		}
-		return *payload, nil
-	}
-}
-
-func (p *Provider) seedAndReplayBook(meta symbolMeta, handle *bookHandle) {
-	if handle == nil {
-		return
-	}
-	if !handle.seeding.CompareAndSwap(false, true) {
-		return
-	}
-	defer handle.seeding.Store(false)
-
-	backoffCfg := backoff.NewExponentialBackOff()
-
-outerLoop:
-	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		default:
-		}
-
-		snapshot, err := p.seedOrderBook(p.ctx, meta, handle)
-		if err != nil {
-			p.reportError(fmt.Errorf("seed orderbook %s: %w", meta.canonical, err))
-			sleep := backoffCfg.NextBackOff()
-			select {
-			case <-p.ctx.Done():
-				return
-			case <-time.After(sleep):
-				continue
-			}
-		}
-
-		backoffCfg.Reset()
-
-		currentSeq := snapshot.FinalUpdateID
-		for {
-			pending := handle.drainBuffered(currentSeq)
-			if len(pending) == 0 {
-				handle.seeded.Store(true)
-				return
-			}
-			if len(pending) > 1 {
-				sort.SliceStable(pending, func(i, j int) bool {
-					return pending[i].FinalUpdateID < pending[j].FinalUpdateID
-				})
-			}
-
-			for idx := range pending {
-				if err := p.applyDepthDiff(meta, handle, pending[idx]); err != nil {
-					handle.requeueDiffs(pending[idx:])
-					if errors.Is(err, errOrderbookOutOfSync) {
-						handle.seeded.Store(false)
-					} else {
-						p.reportError(fmt.Errorf("apply depth diff %s: %w", meta.canonical, err))
-					}
-					sleep := backoffCfg.NextBackOff()
-					select {
-					case <-p.ctx.Done():
-						return
-					case <-time.After(sleep):
-					}
-					continue outerLoop
-				}
-			}
-
-			currentSeq = handle.currentSeq()
-		}
-	}
-}
-
-func (p *Provider) applyDepthDiff(meta symbolMeta, handle *bookHandle, diff depthDiffMessage) error {
-	if diff.FinalUpdateID == 0 {
-		return nil
-	}
-	handle.seqMu.Lock()
-	lastSeq := handle.lastSeq
-	handle.seqMu.Unlock()
-
-	if diff.FinalUpdateID <= lastSeq {
-		return nil
-	}
-	if diff.FirstUpdateID > lastSeq+1 {
-		handle.seqMu.Lock()
-		handle.lastSeq = 0
-		handle.seqMu.Unlock()
-		return errOrderbookOutOfSync
-	}
-	if diff.FinalUpdateID < lastSeq+1 {
-		return nil
-	}
-
-	update := shared.OrderBookDiff{
-		SequenceID: diff.FinalUpdateID,
-		Bids:       toDiffLevels(diff.Bids),
-		Asks:       toDiffLevels(diff.Asks),
-		Timestamp:  time.UnixMilli(diff.EventTime.Int64()).UTC(),
-	}
-	snapshot, applied, err := handle.assembler.ApplyDiff(update)
-	if err != nil {
-		return fmt.Errorf("apply diff: %w", err)
-	}
-	if !applied {
-		return nil
-	}
-	handle.seqMu.Lock()
-	handle.lastSeq = diff.FinalUpdateID
-	handle.seqMu.Unlock()
-	snapshot.FirstUpdateID = diff.FirstUpdateID
-	snapshot.FinalUpdateID = diff.FinalUpdateID
-	p.publisher.PublishBookSnapshot(p.ctx, meta.canonical, snapshot)
-	if p.metrics != nil {
-		p.metrics.recordEvent(p.ctx, telemetry.EventTypeBookSnapshot, meta.canonical)
-	}
-	return nil
-}
-
-func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.OrderRequest) error {
+func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.OrderRequest, confirm func() error, bind func(string) error) error {
 	params := url.Values{}
 	params.Set("symbol", meta.rest)
 	side, err := binanceSide(req.Side)
@@ -1301,10 +991,6 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 			tifValue = "GTC"
 		}
 		params.Set("timeInForce", tifValue)
-	} else {
-		if tif := strings.ToUpper(strings.TrimSpace(req.TIF)); tif != "" {
-			params.Set("timeInForce", tif)
-		}
 	}
 	if req.ClientOrderID != "" {
 		params.Set("newClientOrderId", req.ClientOrderID)
@@ -1313,11 +999,13 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 	if p.opts.recvWindowDuration() > 0 {
 		params.Set("recvWindow", strconv.FormatInt(p.opts.recvWindowDuration().Milliseconds(), 10))
 	}
+	if err := confirm(); err != nil {
+		return fmt.Errorf("send not authorized: %w", err)
+	}
 	params.Set("timestamp", strconv.FormatInt(p.clock().UTC().UnixMilli(), 10))
 	basePayload := params.Encode()
 	signature := signPayload(basePayload, p.opts.Config.APISecret)
-	params.Set("signature", signature)
-	body := params.Encode()
+	body := basePayload + "&signature=" + signature
 	endpoint := p.opts.orderEndpoint()
 	if strings.TrimSpace(endpoint) == "" {
 		return errors.New("binance: order endpoint not configured")
@@ -1328,66 +1016,35 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 	}
 	httpReq.Header.Set("X-MBX-APIKEY", p.opts.Config.APIKey)
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := p.httpClient().Do(httpReq)
+
+	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("submit order: %w", err)
+		return fmt.Errorf("%w: submit order: %w", schema.ErrOrderOutcomeUnknown, err)
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("read order response: %w", err)
+		return fmt.Errorf("%w: read order response: %w", schema.ErrOrderOutcomeUnknown, err)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: unexpected redirect", schema.ErrOrderOutcomeUnknown)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		return parseOrderError(resp.StatusCode, respBody)
 	}
 	var order orderResponse
 	if err := json.Unmarshal(respBody, &order); err != nil {
-		return fmt.Errorf("decode order response: %w", err)
+		return fmt.Errorf("%w: decode order response: %w", schema.ErrOrderOutcomeUnknown, err)
 	}
-	p.publishOrderAcknowledgement(meta, req, order, quantity, limitPrice)
-	return nil
-}
-
-func (p *Provider) publishOrderAcknowledgement(meta symbolMeta, req schema.OrderRequest, order orderResponse, fallbackQty, fallbackPrice string) {
-	price := strings.TrimSpace(order.Price)
-	if price == "" {
-		price = strings.TrimSpace(fallbackPrice)
+	payload, err := fullOrder(meta, req, order)
+	if err != nil {
+		return err
 	}
-	quantity := defaultIfEmpty(strings.TrimSpace(order.OrigQty), strings.TrimSpace(fallbackQty))
-	filled := strings.TrimSpace(order.ExecutedQty)
-	remaining := calculateRemaining(order.OrigQty, order.ExecutedQty)
-	avgPrice := strings.TrimSpace(order.AvgPrice)
-	if avgPrice == "" {
-		cumQuote := defaultIfEmpty(strings.TrimSpace(order.CummulativeQuoteQty), strings.TrimSpace(order.CumQuote))
-		avgPrice = calculateAveragePrice(cumQuote, order.ExecutedQty)
-	}
-	timestamp := resolveTimestamp(order.TransactTime, p.clock)
-	if timestamp.IsZero() && order.UpdateTime > 0 {
-		timestamp = resolveTimestamp(order.UpdateTime, p.clock)
-	}
-	clientOrderID := strings.TrimSpace(req.ClientOrderID)
-	if clientOrderID == "" {
-		clientOrderID = strings.TrimSpace(order.ClientOrderID)
-	}
-	payload := &schema.ExecReportPayload{
-		ClientOrderID:    clientOrderID,
-		ExchangeOrderID:  strconv.FormatInt(order.OrderID, 10),
-		State:            binanceStatusToExecState(order.Status),
-		Side:             req.Side,
-		OrderType:        req.OrderType,
-		Price:            price,
-		Quantity:         quantity,
-		FilledQuantity:   filled,
-		RemainingQty:     remaining,
-		AvgFillPrice:     avgPrice,
-		CommissionAmount: "",
-		CommissionAsset:  "",
-		Timestamp:        timestamp,
-		RejectReason:     nil,
-	}
-	p.publisher.PublishExecReport(p.ctx, meta.canonical, *payload)
+	receiptErr := bind(payload.ExchangeOrderID)
+	p.publisher.PublishExecReport(p.ctx, meta.canonical, payload)
+	timestamp := payload.Timestamp
 	if p.metrics != nil {
 		tif := strings.ToUpper(strings.TrimSpace(order.TimeInForce))
 		state := payload.State
@@ -1402,32 +1059,80 @@ func (p *Provider) publishOrderAcknowledgement(meta symbolMeta, req schema.Order
 		}
 		p.metrics.recordOrderLatency(p.ctx, meta.canonical, req.Side, req.OrderType, tif, state, latency)
 	}
+	return receiptErr
+}
+
+// FULL is not a trusted echo of the request. Never fabricate missing
+// identity, direction or order terms from local values after a network write.
+func fullOrder(meta symbolMeta, req schema.OrderRequest, order orderResponse) (schema.ExecReportPayload, error) {
+	var r schema.ExecReportPayload
+	unknown := fmt.Errorf("%w: invalid Binance FULL response", schema.ErrOrderOutcomeUnknown)
+	if order.ExecutedQty == "" || order.OrderID <= 0 || order.TransactTime <= 0 || order.Symbol != meta.rest || order.ClientOrderID != req.ClientOrderID || req.ClientOrderID == "" {
+		return r, unknown
+	}
+	var err error
+	r.Side, err = binanceSideFromString(order.Side)
+	if err != nil {
+		return r, unknown
+	}
+	r.OrderType, err = binanceOrderTypeFromString(order.Type)
+	if err != nil {
+		return r, unknown
+	}
+	r.ClientOrderID, r.ExchangeOrderID = order.ClientOrderID, strconv.FormatInt(order.OrderID, 10)
+	r.State = binanceStatusToExecState(order.Status)
+	r.Timestamp = time.UnixMilli(order.TransactTime).UTC()
+	r.Price, r.Quantity = order.Price, order.OrigQty
+	r.FilledQuantity, r.RemainingQty = order.ExecutedQty, calculateRemaining(order.OrigQty, order.ExecutedQty)
+	r.AvgFillPrice = calculateAveragePrice(order.CummulativeQuoteQty, order.ExecutedQty)
+	var terms orderstore.Progress
+	terms.Quantity, terms.Side, terms.Type = req.Quantity, string(req.Side), string(req.OrderType)
+	if req.Price != nil {
+		terms.Price = *req.Price
+	}
+	var quote decimal.Decimal
+	for _, v := range order.Fills {
+		q, qty := funds.Amount(v.Qty)
+		p, px := funds.Amount(v.Price)
+		if !qty || !px {
+			return r, unknown
+		}
+		quote = quote.Add(q.Mul(p))
+		r.Matches = append(r.Matches, schema.MatchedFill{Price: v.Price, Quantity: v.Qty, Fee: v.Commission, FeeAsset: v.Asset, TradeID: v.TradeID.String()})
+	}
+	if !terms.Accepts(r) || len(order.Fills) > 0 && !funds.SameAmount(quote.String(), order.CummulativeQuoteQty) {
+		return r, unknown
+	}
+	return r, nil
 }
 
 func parseOrderError(status int, body []byte) error {
 	var apiErr binanceError
-	if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Msg != "" {
-		if apiErr.Code != 0 {
-			return fmt.Errorf("binance order error (%d): %s", apiErr.Code, apiErr.Msg)
+	if status >= 500 || status == http.StatusRequestTimeout {
+		return fmt.Errorf("%w: Binance HTTP %d", schema.ErrOrderOutcomeUnknown, status)
+	}
+	if err := json.Unmarshal(body, &apiErr); err == nil {
+		switch apiErr.Code {
+		case -1002, -1003, -1013, -1014, -1015, -1020, -1021, -1022, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1121, -2014, -2015:
+			return fmt.Errorf("binance order error (%d)", apiErr.Code)
+		case -2010:
+			if apiErr.Msg != "" && !strings.Contains(strings.ToLower(apiErr.Msg), "duplicate") {
+				return fmt.Errorf("binance order error (%d)", apiErr.Code)
+			}
 		}
-		return fmt.Errorf("binance order error: %s", apiErr.Msg)
+		if apiErr.Code != 0 {
+			return fmt.Errorf("%w: Binance error %d", schema.ErrOrderOutcomeUnknown, apiErr.Code)
+		}
+		return fmt.Errorf("%w: Binance response missing code", schema.ErrOrderOutcomeUnknown)
 	}
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" {
-		return fmt.Errorf("binance order error status %d", status)
-	}
-	return fmt.Errorf("binance order error status %d: %s", status, trimmed)
+	return fmt.Errorf("%w: Binance order error status %d", schema.ErrOrderOutcomeUnknown, status)
 }
 
 func (p *Provider) reportError(err error) {
 	if err == nil {
 		return
 	}
-	select {
-	case <-p.ctx.Done():
-	case p.errs <- err:
-	default:
-	}
+	p.publisher.ReportError(err)
 	if p.metrics != nil {
 		op, result, disruption := classifyBinanceError(err)
 		if op == "" {
@@ -1491,6 +1196,7 @@ func (ts binanceTimestamp) Int64() int64 {
 }
 
 type tradeMessage struct {
+	Ignore       bool             `json:"M"`
 	EventType    string           `json:"e"`
 	EventTime    binanceTimestamp `json:"E"`
 	Symbol       string           `json:"s"`
@@ -1502,13 +1208,16 @@ type tradeMessage struct {
 }
 
 type tickerMessage struct {
-	EventType string           `json:"e"`
-	EventTime binanceTimestamp `json:"E"`
-	Symbol    string           `json:"s"`
-	LastPrice string           `json:"c"`
-	BidPrice  string           `json:"b"`
-	AskPrice  string           `json:"a"`
-	Volume    string           `json:"v"`
+	BestBidQty string           `json:"B"`
+	BestAskQty string           `json:"A"`
+	CloseTime  binanceTimestamp `json:"C"`
+	EventType  string           `json:"e"`
+	EventTime  binanceTimestamp `json:"E"`
+	Symbol     string           `json:"s"`
+	LastPrice  string           `json:"c"`
+	BidPrice   string           `json:"b"`
+	AskPrice   string           `json:"a"`
+	Volume     string           `json:"v"`
 }
 
 type depthDiffMessage struct {
@@ -1527,6 +1236,7 @@ type userDataEvent struct {
 }
 
 type accountPositionEvent struct {
+	UpdatedAt binanceTimestamp         `json:"u"`
 	EventType string                   `json:"e"`
 	EventTime binanceTimestamp         `json:"E"`
 	Balances  []accountPositionBalance `json:"B"`
@@ -1539,6 +1249,7 @@ type accountPositionBalance struct {
 }
 
 type balanceDeltaEvent struct {
+	ClearedAt binanceTimestamp `json:"T"`
 	EventType string           `json:"e"`
 	EventTime binanceTimestamp `json:"E"`
 	Asset     string           `json:"a"`
@@ -1546,6 +1257,11 @@ type balanceDeltaEvent struct {
 }
 
 type executionReportEvent struct {
+	OriginalClientID   string           `json:"C"`
+	ExecutionType      string           `json:"x"`
+	TradeID            int64            `json:"t"`
+	ExecutionID        int64            `json:"I"`
+	QuoteOrderQty      string           `json:"Q"`
 	EventType          string           `json:"e"`
 	EventTime          binanceTimestamp `json:"E"`
 	Symbol             string           `json:"s"`
@@ -1586,21 +1302,14 @@ func levelsToPriceLevels(levels [][]string) []schema.PriceLevel {
 	return out
 }
 
-func toDiffLevels(levels [][]string) []shared.DiffLevel {
-	if len(levels) == 0 {
-		return nil
-	}
-	out := make([]shared.DiffLevel, 0, len(levels))
-	for _, level := range levels {
-		if len(level) < 2 {
-			continue
-		}
-		out = append(out, shared.DiffLevel{Price: level[0], Quantity: level[1]})
-	}
-	return out
-}
-
 type orderResponse struct {
+	Fills []struct {
+		Price      string      `json:"price"`
+		Qty        string      `json:"qty"`
+		Commission string      `json:"commission"`
+		Asset      string      `json:"commissionAsset"`
+		TradeID    json.Number `json:"tradeId"`
+	} `json:"fills"`
 	Symbol              string `json:"symbol"`
 	OrderID             int64  `json:"orderId"`
 	ClientOrderID       string `json:"clientOrderId"`
@@ -1610,8 +1319,6 @@ type orderResponse struct {
 	OrigQty             string `json:"origQty"`
 	ExecutedQty         string `json:"executedQty"`
 	CummulativeQuoteQty string `json:"cummulativeQuoteQty"`
-	CumQuote            string `json:"cumQuote"`
-	AvgPrice            string `json:"avgPrice"`
 	Status              string `json:"status"`
 	TimeInForce         string `json:"timeInForce"`
 	Type                string `json:"type"`
@@ -1685,10 +1392,10 @@ func binanceStatusToExecState(status string) schema.ExecReportState {
 		return schema.ExecReportStateCANCELLED
 	case "REJECTED":
 		return schema.ExecReportStateREJECTED
-	case "EXPIRED":
+	case "EXPIRED", "EXPIRED_IN_MATCH":
 		return schema.ExecReportStateEXPIRED
 	default:
-		return schema.ExecReportStateACK
+		return ""
 	}
 }
 
@@ -1711,25 +1418,8 @@ func calculateAveragePrice(quote, executed string) string {
 	if !okQuote || !okExec || execDec.Sign() == 0 {
 		return ""
 	}
-	avg := quoteDec.Div(execDec)
+	avg := quoteDec.DivRound(execDec, 36)
 	return avg.String()
-}
-
-func resolveTimestamp(ms int64, clock func() time.Time) time.Time {
-	if ms > 0 {
-		return time.UnixMilli(ms).UTC()
-	}
-	if clock != nil {
-		return clock().UTC()
-	}
-	return time.Now().UTC()
-}
-
-func defaultIfEmpty(primary, fallback string) string {
-	if strings.TrimSpace(primary) != "" {
-		return primary
-	}
-	return strings.TrimSpace(fallback)
 }
 
 func parseDecimal(value string) (decimal.Decimal, bool) {
@@ -1745,8 +1435,10 @@ func parseDecimal(value string) (decimal.Decimal, bool) {
 }
 
 type balanceSnapshot struct {
-	free   decimal.Decimal
-	locked decimal.Decimal
+	invalid   bool
+	updatedAt time.Time
+	free      decimal.Decimal
+	locked    decimal.Decimal
 }
 
 func (b balanceSnapshot) total() decimal.Decimal {

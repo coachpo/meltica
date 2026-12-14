@@ -8,7 +8,7 @@ import (
 )
 
 func TestStrategyStoreNilPool(t *testing.T) {
-	store := NewStrategyStore(nil)
+	store := NewContextStore(nil, context.Context.Err)
 	ctx := context.Background()
 	snapshot := strategystore.Snapshot{ID: "alpha"}
 	if err := store.Save(ctx, snapshot); err == nil {

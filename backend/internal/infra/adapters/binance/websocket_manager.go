@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,8 +44,9 @@ type streamManager struct {
 	subscriptions map[string]struct{}
 	subsMu        sync.Mutex
 
-	handler   func([]byte) error
-	errorChan chan<- error
+	handler    func([]byte) error
+	onError    func(error)
+	connection func(bool)
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -74,7 +76,7 @@ type wsError struct {
 }
 
 // newStreamManager creates a new stream manager instance.
-func newStreamManager(ctx context.Context, baseURL string, handler func([]byte) error, errorChan chan<- error, stream, providerName string) *streamManager {
+func newStreamManager(ctx context.Context, baseURL string, handler func([]byte) error, onError func(error), stream, providerName string) *streamManager {
 	managerCtx, cancel := context.WithCancel(ctx)
 	normalizedProvider := strings.TrimSpace(providerName)
 	if normalizedProvider == "" {
@@ -90,7 +92,8 @@ func newStreamManager(ctx context.Context, baseURL string, handler func([]byte) 
 		subscriptions:   make(map[string]struct{}),
 		subsMu:          sync.Mutex{},
 		handler:         handler,
-		errorChan:       errorChan,
+		onError:         onError,
+		connection:      nil,
 		ready:           make(chan struct{}),
 		readyOnce:       sync.Once{},
 		controlMu:       sync.Mutex{},
@@ -114,6 +117,7 @@ func (sm *streamManager) start() error {
 	case <-sm.ready:
 		return nil
 	case <-time.After(10 * time.Second):
+		sm.stop()
 		return errors.New("timeout waiting for websocket connection")
 	case <-sm.ctx.Done():
 		return fmt.Errorf("stream manager context done: %w", sm.ctx.Err())
@@ -124,67 +128,58 @@ func (sm *streamManager) start() error {
 func (sm *streamManager) stop() {
 	sm.cancel()
 	sm.connMu.Lock()
-	if sm.conn != nil {
-		_ = sm.conn.Close(websocket.StatusNormalClosure, "shutdown")
-		sm.conn = nil
-	}
+	conn := sm.conn
+	sm.conn = nil
 	sm.connMu.Unlock()
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+	sm.subsMu.Lock()
+	defer sm.subsMu.Unlock()
+	clear(sm.subscriptions)
+	sm.metrics.recordSubscriptions(context.WithoutCancel(sm.ctx), 0)
+	sm.metrics.recordConnected(context.WithoutCancel(sm.ctx), false)
 }
 
-// subscribe adds one or more stream subscriptions.
 func (sm *streamManager) subscribe(streams []string) error {
-	if len(streams) == 0 {
-		return nil
-	}
+	return sm.changeSubscription("SUBSCRIBE", streams)
+}
 
+func (sm *streamManager) unsubscribe(streams []string) error {
+	return sm.changeSubscription("UNSUBSCRIBE", streams)
+}
+
+func (sm *streamManager) changeSubscription(method string, streams []string) error {
 	sm.subsMu.Lock()
-	newStreams := make([]string, 0, len(streams))
+	defer sm.subsMu.Unlock()
+	if err := sm.ctx.Err(); err != nil {
+		return fmt.Errorf("change subscription: %w", err)
+	}
+	add := method == "SUBSCRIBE"
+	pending := make([]string, 0, len(streams))
+	seen := make(map[string]bool, len(streams))
 	for _, stream := range streams {
-		if _, exists := sm.subscriptions[stream]; !exists {
-			newStreams = append(newStreams, stream)
-			sm.subscriptions[stream] = struct{}{}
+		_, exists := sm.subscriptions[stream]
+		if exists != add && !seen[stream] {
+			seen[stream] = true
+			pending = append(pending, stream)
 		}
 	}
-	sm.subsMu.Unlock()
-
-	if len(newStreams) == 0 {
-		return nil // All streams already subscribed
-	}
-
-	if sm.metrics != nil {
-		sm.metrics.adjustSubscriptions(sm.ctx, len(newStreams))
-	}
-
-	return sm.sendBatchedControlRequests(sm.ctx, "SUBSCRIBE", newStreams)
-}
-
-// unsubscribe removes one or more stream subscriptions.
-// NOTE: Currently unused in favor of persistent subscriptions to support multi-lambda scenarios.
-// Kept for potential future use (e.g., resource optimization, testing, or explicit cleanup).
-func (sm *streamManager) unsubscribe(streams []string) error {
-	if len(streams) == 0 {
+	if len(pending) == 0 {
 		return nil
 	}
-
-	sm.subsMu.Lock()
-	existingStreams := make([]string, 0, len(streams))
-	for _, stream := range streams {
-		if _, exists := sm.subscriptions[stream]; exists {
-			existingStreams = append(existingStreams, stream)
+	if err := sm.sendBatchedControlRequests(sm.ctx, method, pending); err != nil {
+		return err
+	}
+	for _, stream := range pending {
+		if add {
+			sm.subscriptions[stream] = struct{}{}
+		} else {
 			delete(sm.subscriptions, stream)
 		}
 	}
-	sm.subsMu.Unlock()
-
-	if len(existingStreams) == 0 {
-		return nil // No streams to unsubscribe
-	}
-
-	if sm.metrics != nil {
-		sm.metrics.adjustSubscriptions(sm.ctx, -len(existingStreams))
-	}
-
-	return sm.sendBatchedControlRequests(sm.ctx, "UNSUBSCRIBE", existingStreams)
+	sm.metrics.recordSubscriptions(sm.ctx, len(sm.subscriptions))
+	return nil
 }
 
 // connect maintains the WebSocket connection with automatic reconnection and exponential backoff.
@@ -223,27 +218,28 @@ func (sm *streamManager) connect() error {
 			sm.metrics.recordReconnect(sm.ctx, "success")
 		}
 
-		sm.connMu.Lock()
-		sm.conn = conn
-		sm.connMu.Unlock()
-
 		conn.SetReadLimit(binanceReadLimit)
 
 		sm.controlMu.Lock()
 		sm.lastControlSend = time.Time{}
 		sm.controlMu.Unlock()
 
-		// Signal ready on first successful connection
-		sm.readyOnce.Do(func() {
-			close(sm.ready)
-		})
-
-		backoffCfg.Reset()
-
-		// Resubscribe to all active streams after reconnection
-		if err := sm.subscribeAll(); err != nil {
+		if err := sm.subscribeAll(conn); err != nil {
 			sm.reportError(fmt.Errorf("resubscribe after reconnect: %w", err))
+			_ = conn.CloseNow()
+			select {
+			case <-sm.ctx.Done():
+				return context.Canceled
+			case <-time.After(backoffCfg.NextBackOff()):
+				continue
+			}
 		}
+		sm.metrics.recordConnected(sm.ctx, true)
+		if sm.connection != nil {
+			sm.connection(true)
+		}
+		sm.readyOnce.Do(func() { close(sm.ready) })
+		backoffCfg.Reset()
 
 		// Each connection instance runs isolated read and ping loops that can cancel one another.
 		connCtx, connCancel := context.WithCancel(sm.ctx)
@@ -262,6 +258,10 @@ func (sm *streamManager) connect() error {
 		}()
 
 		firstErr := <-errCh
+		sm.metrics.recordConnected(context.WithoutCancel(sm.ctx), false)
+		if sm.connection != nil {
+			sm.connection(false)
+		}
 		connCancel()
 
 		sm.connMu.Lock()
@@ -270,7 +270,7 @@ func (sm *streamManager) connect() error {
 		}
 		sm.connMu.Unlock()
 
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.CloseNow()
 
 		wg.Wait()
 		close(errCh)
@@ -301,13 +301,17 @@ func (sm *streamManager) connect() error {
 
 // subscribeAll sends a bulk SUBSCRIBE request for all active subscriptions.
 // This is called after reconnection to restore the subscription state.
-func (sm *streamManager) subscribeAll() error {
+func (sm *streamManager) subscribeAll(conn *websocket.Conn) error {
 	sm.subsMu.Lock()
+	defer sm.subsMu.Unlock()
+	sm.connMu.Lock()
+	sm.conn = conn
+	sm.connMu.Unlock()
 	streams := make([]string, 0, len(sm.subscriptions))
 	for stream := range sm.subscriptions {
 		streams = append(streams, stream)
 	}
-	sm.subsMu.Unlock()
+	sort.Strings(streams)
 
 	if len(streams) == 0 {
 		return nil
@@ -512,7 +516,7 @@ func (sm *streamManager) readLoop(ctx context.Context, conn *websocket.Conn) err
 		var resp subscribeResponse
 		if err := json.Unmarshal(data, &resp); err == nil && resp.ID > 0 {
 			if resp.Error != nil {
-				sm.reportError(fmt.Errorf("websocket error (id=%d): code=%d, msg=%s", resp.ID, resp.Error.Code, resp.Error.Msg))
+				return fmt.Errorf("websocket error (id=%d): code=%d, msg=%s", resp.ID, resp.Error.Code, resp.Error.Msg)
 			}
 			continue // Skip processing control messages
 		}
@@ -523,22 +527,20 @@ func (sm *streamManager) readLoop(ctx context.Context, conn *websocket.Conn) err
 				sm.metrics.recordMessage(ctx, len(data))
 			}
 			if err := sm.handler(data); err != nil {
-				sm.reportError(fmt.Errorf("handle message: %w", err))
+				return fmt.Errorf("handle message: %w", err)
 			}
 		}
 	}
 }
 
 func (sm *streamManager) reportError(err error) {
-	if err == nil || sm.errorChan == nil {
+	if err == nil || sm.onError == nil {
 		return
 	}
 	if sm.providerName != "" || sm.streamName != "" {
 		err = fmt.Errorf("binance stream manager [%s/%s]: %w", sm.providerName, sm.streamName, err)
 	}
-	select {
-	case <-sm.ctx.Done():
-	case sm.errorChan <- err:
-	default:
+	if sm.ctx.Err() == nil {
+		sm.onError(err)
 	}
 }

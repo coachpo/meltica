@@ -1,18 +1,18 @@
 package httpserver
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
-	json "github.com/goccy/go-json"
-
 	"github.com/coachpo/meltica/internal/app/lambda/js"
 	"github.com/coachpo/meltica/internal/app/lambda/runtime"
+	"github.com/coachpo/meltica/internal/app/provider"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 )
 
 func (s *httpServer) getStrategies(w http.ResponseWriter, _ *http.Request) {
@@ -34,17 +34,31 @@ func (s *httpServer) getStrategy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, meta)
 }
 
+func (s *httpServer) canReadSource(r *http.Request) bool {
+	return s.accessToken != "" && subtle.ConstantTimeCompare([]byte(bearerToken(r)), []byte(s.accessToken)) == 1
+}
+
+// Public catalog metadata is sufficient to identify a publisher and commit.
+// Local repository paths and private remote addresses are operator data.
+func hideAddresses(module *js.ModuleSummary) {
+	module.Origin.RepositoryURL = ""
+	for i := range module.Revisions {
+		module.Revisions[i].Origin.RepositoryURL = ""
+	}
+}
+
 func (s *httpServer) listStrategyModules(w http.ResponseWriter, r *http.Request) {
 	modules := []js.ModuleSummary{}
 	if s.manager != nil {
 		modules = s.manager.StrategyModules()
-	}
-	strategyDirectory := ""
-	if s.manager != nil {
-		strategyDirectory = s.manager.StrategyDirectory()
+		if !s.canReadSource(r) {
+			for i := range modules {
+				hideAddresses(&modules[i])
+			}
+		}
 	}
 	values := r.URL.Query()
-	if raw := values.Get("runningOnly"); raw != "" {
+	if values.Has("runningOnly") {
 		writeError(w, http.StatusBadRequest, "runningOnly is no longer supported; use /strategies/modules/{selector}/usage")
 		return
 	}
@@ -53,14 +67,10 @@ func (s *httpServer) listStrategyModules(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	for i := range filtered {
-		filtered[i].Running = nil
-	}
 	response := map[string]any{
-		"modules":           filtered,
-		"total":             total,
-		"offset":            offset,
-		"strategyDirectory": strategyDirectory,
+		"modules": filtered,
+		"total":   total,
+		"offset":  offset,
 	}
 	if limit >= 0 {
 		response["limit"] = limit
@@ -69,10 +79,6 @@ func (s *httpServer) listStrategyModules(w http.ResponseWriter, r *http.Request)
 }
 
 func filterModuleSummaries(modules []js.ModuleSummary, values url.Values) ([]js.ModuleSummary, int, int, int, error) {
-	if len(modules) == 0 {
-		return modules, 0, 0, -1, nil
-	}
-
 	strategyFilter := strings.TrimSpace(values.Get("strategy"))
 	hashFilter := strings.TrimSpace(values.Get("hash"))
 
@@ -112,7 +118,7 @@ func filterModuleSummaries(modules []js.ModuleSummary, values url.Values) ([]js.
 		offset = total
 	}
 	end := total
-	if limit >= 0 && offset+limit < end {
+	if limit >= 0 && limit < end-offset {
 		end = offset + limit
 	}
 	paged := filtered[offset:end]
@@ -168,14 +174,10 @@ func (s *httpServer) buildInstanceLinksFromSnapshot(snapshot runtime.InstanceSna
 }
 
 func buildUsageSelector(selector, identifier, hash string) string {
-	trimmed := strings.TrimSpace(selector)
-	if trimmed != "" {
-		return trimmed
-	}
 	name := strings.ToLower(strings.TrimSpace(identifier))
 	normalizedHash := strings.TrimSpace(hash)
 	if name == "" || normalizedHash == "" {
-		return ""
+		return strings.TrimSpace(selector)
 	}
 	return fmt.Sprintf("%s@%s", name, normalizedHash)
 }
@@ -189,13 +191,16 @@ func buildModuleUsageURL(selector string) string {
 }
 
 func (s *httpServer) createStrategyModule(w http.ResponseWriter, r *http.Request) {
+	s.writeStrategyModule(w, r, "", http.StatusCreated)
+}
+
+func (s *httpServer) writeStrategyModule(w http.ResponseWriter, r *http.Request, target string, status int) {
 	if s.manager == nil {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	limitRequestBody(w, r)
-	payload, err := decodeStrategyModulePayload(r)
-	if err != nil {
+	var payload strategyModulePayload
+	if err := decodeBody(r, &payload, false); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -203,43 +208,45 @@ func (s *httpServer) createStrategyModule(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "source required")
 		return
 	}
-	opts := js.ModuleWriteOptions{
-		Filename:      "",
-		Tag:           "",
-		Aliases:       nil,
-		ReassignTags:  nil,
-		PromoteLatest: true,
-	}
-	resolution, err := s.manager.UpsertStrategy([]byte(payload.Source), opts)
+	values := r.URL.Query()
+	control := s.controlRevision()
+	resolution, err := s.manager.UpsertStrategy(r.Context(), []byte(payload.Source), js.Upload{Target: target, Preview: values.Has("preview"), Review: values.Get("review"), MoveLatest: payload.MoveLatest, MoveTag: payload.MoveTag, ControlRevision: control, Bindings: nil, Verify: func() error {
+		if control != s.controlRevision() {
+			return errControlChanged
+		}
+		return nil
+	}})
 	if err != nil {
 		s.writeStrategyModuleError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"status":            "pending_refresh",
-		"strategyDirectory": s.manager.StrategyDirectory(),
-		"module":            moduleResolutionPayload(resolution),
+	if !s.canReadSource(r) {
+		resolution.Module.Origin.RepositoryURL = ""
+	}
+	if resolution.Review != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "validated", "module": moduleResolutionPayload(resolution), "review": resolution.Review})
+		return
+	}
+	writeJSON(w, status, map[string]any{
+		"status": "pending_refresh",
+		"module": moduleResolutionPayload(resolution),
 	})
 }
 
 func (s *httpServer) handleStrategyModule(w http.ResponseWriter, r *http.Request) {
-	rawPath := strings.Trim(r.URL.Path, "/")
+	rawPath := strings.Trim(strings.TrimPrefix(r.URL.Path, strategyModulePrefix), "/")
 	if rawPath == "" {
 		methodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
 		return
 	}
-	segments := stripModuleRoutePrefix(splitPathSegments(rawPath))
-	if len(segments) == 0 {
-		methodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
-		return
-	}
-	name := strings.TrimSpace(segments[0])
+	segments := strings.Split(rawPath, "/")
+	name := segments[0]
 	if name == "" {
 		writeError(w, http.StatusNotFound, "module identifier required")
 		return
 	}
 	if len(segments) >= 3 && strings.EqualFold(segments[1], "tags") {
-		tag := strings.TrimSpace(segments[2])
+		tag := segments[2]
 		if tag == "" {
 			writeError(w, http.StatusNotFound, "tag identifier required")
 			return
@@ -252,7 +259,9 @@ func (s *httpServer) handleStrategyModule(w http.ResponseWriter, r *http.Request
 		case http.MethodPut:
 			s.assignStrategyModuleTag(w, r, name, tag)
 		case http.MethodDelete:
-			s.deleteStrategyModuleTag(w, r, name, tag)
+			if noActionFields(w, r) {
+				s.deleteStrategyModuleTag(w, r, name, tag)
+			}
 		default:
 			methodNotAllowed(w, http.MethodPut, http.MethodDelete)
 		}
@@ -286,49 +295,19 @@ func (s *httpServer) handleStrategyModule(w http.ResponseWriter, r *http.Request
 
 	switch r.Method {
 	case http.MethodGet:
-		s.getStrategyModule(w, name)
+		s.getStrategyModule(w, r, name)
 	case http.MethodPut:
-		s.updateStrategyModule(w, r)
+		s.writeStrategyModule(w, r, name, http.StatusOK)
 	case http.MethodDelete:
-		s.deleteStrategyModule(w, name)
+		if s.requireReview(w, r) && noActionFields(w, r) {
+			s.deleteStrategyModule(w, r, name)
+		}
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodPut, http.MethodDelete)
 	}
 }
 
-func splitPathSegments(raw string) []string {
-	if raw == "" {
-		return nil
-	}
-	parts := strings.Split(raw, "/")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		out = append(out, part)
-	}
-	return out
-}
-
-func stripModuleRoutePrefix(segments []string) []string {
-	if len(segments) == 0 {
-		return segments
-	}
-	idx := 0
-	if strings.EqualFold(segments[0], "strategies") {
-		idx++
-	}
-	if len(segments) > idx && strings.EqualFold(segments[idx], "modules") {
-		idx++
-	}
-	if idx > 0 && idx <= len(segments) {
-		return segments[idx:]
-	}
-	return segments
-}
-
-func (s *httpServer) getStrategyModule(w http.ResponseWriter, name string) {
+func (s *httpServer) getStrategyModule(w http.ResponseWriter, r *http.Request, name string) {
 	if s.manager == nil {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
@@ -338,7 +317,9 @@ func (s *httpServer) getStrategyModule(w http.ResponseWriter, name string) {
 		s.writeStrategyModuleError(w, err)
 		return
 	}
-	summary.Running = nil
+	if !s.canReadSource(r) {
+		hideAddresses(&summary)
+	}
 	writeJSON(w, http.StatusOK, summary)
 }
 
@@ -391,7 +372,7 @@ func (s *httpServer) getStrategyModuleUsage(w http.ResponseWriter, r *http.Reque
 		offset = total
 	}
 	end := total
-	if limit >= 0 && offset+limit < end {
+	if limit >= 0 && limit < end-offset {
 		end = offset + limit
 	}
 	sliced := instances[offset:end]
@@ -399,6 +380,7 @@ func (s *httpServer) getStrategyModuleUsage(w http.ResponseWriter, r *http.Reque
 	for _, summary := range sliced {
 		responseInstances = append(responseInstances, instanceSummaryResponse{
 			InstanceSummary: summary,
+			Baseline:        s.manager.IsBaseline(summary.ID),
 			Links:           s.buildInstanceLinksFromSummary(summary),
 		})
 	}
@@ -420,7 +402,7 @@ func (s *httpServer) getStrategyModuleUsage(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *httpServer) exportStrategyRegistry(w http.ResponseWriter, _ *http.Request) {
+func (s *httpServer) exportStrategyRegistry(w http.ResponseWriter, r *http.Request) {
 	if s.manager == nil {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
@@ -430,53 +412,45 @@ func (s *httpServer) exportStrategyRegistry(w http.ResponseWriter, _ *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	revision := registry.Revision()
+	private := s.canReadSource(r)
+	for name, entry := range registry {
+		if len(entry.Hashes) == 0 {
+			delete(registry, name)
+			continue
+		}
+		if !private {
+			if entry.Owner != nil {
+				entry.Owner.RepositoryURL = ""
+			}
+			for hash, location := range entry.Hashes {
+				location.Origin.RepositoryURL = ""
+				entry.Hashes[hash] = location
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"registry": registry,
-		"usage":    usage,
+		"registry": registry, "registryRevision": revision,
+		"usage": usage,
 	})
 }
 
-func (s *httpServer) updateStrategyModule(w http.ResponseWriter, r *http.Request) {
+func (s *httpServer) registryGuard(r *http.Request) func() error {
+	reviewed := r.Header.Get(revisionHeader)
+	return func() error {
+		if s.controlRevision() != reviewed || s.contextBlocked() {
+			return errControlChanged
+		}
+		return r.Context().Err()
+	}
+}
+
+func (s *httpServer) deleteStrategyModule(w http.ResponseWriter, r *http.Request, name string) {
 	if s.manager == nil {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	limitRequestBody(w, r)
-	payload, err := decodeStrategyModulePayload(r)
-	if err != nil {
-		writeDecodeError(w, err)
-		return
-	}
-	source := payload.Source
-	if source == "" {
-		writeError(w, http.StatusBadRequest, "source required")
-		return
-	}
-	opts := js.ModuleWriteOptions{
-		Filename:      "",
-		Tag:           "",
-		Aliases:       nil,
-		ReassignTags:  nil,
-		PromoteLatest: true,
-	}
-	resolution, err := s.manager.UpsertStrategy([]byte(source), opts)
-	if err != nil {
-		s.writeStrategyModuleError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "pending_refresh",
-		"strategyDirectory": s.manager.StrategyDirectory(),
-		"module":            moduleResolutionPayload(resolution),
-	})
-}
-
-func (s *httpServer) deleteStrategyModule(w http.ResponseWriter, name string) {
-	if s.manager == nil {
-		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
-		return
-	}
-	if err := s.manager.RemoveStrategy(name); err != nil {
+	if err := s.manager.RemoveStrategy(name, s.registryGuard(r)); err != nil {
 		s.writeStrategyModuleError(w, err)
 		return
 	}
@@ -488,12 +462,8 @@ func (s *httpServer) assignStrategyModuleTag(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	limitRequestBody(w, r)
-	defer func() { _ = r.Body.Close() }()
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
 	var payload strategyTagPayload
-	if err := decoder.Decode(&payload); err != nil {
+	if err := decodeBody(r, &payload, false); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -506,7 +476,18 @@ func (s *httpServer) assignStrategyModuleTag(w http.ResponseWriter, r *http.Requ
 	if payload.Refresh != nil {
 		refresh = *payload.Refresh
 	}
-	previous, err := s.manager.AssignStrategyTag(r.Context(), name, tag, hash, refresh)
+	if !s.requireReview(w, r) {
+		return
+	}
+	if refresh && payload.RegistryRevision == "" {
+		writeError(w, http.StatusPreconditionRequired, "review the registry before refreshing")
+		return
+	}
+	previous, err := s.manager.AssignStrategyTag(r.Context(), name, tag, hash, refresh, js.TagReview{RegistryRevision: payload.RegistryRevision, Verify: s.registryGuard(r)})
+	if errors.Is(err, js.ErrRegistryChanged) && !errors.Is(err, runtime.ErrTagAssigned) {
+		writeError(w, http.StatusPreconditionFailed, js.ErrRegistryChanged.Error())
+		return
+	}
 	if err != nil {
 		s.writeStrategyModuleError(w, err)
 		return
@@ -526,16 +507,11 @@ func (s *httpServer) deleteStrategyModuleTag(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	allowOrphan := false
-	if raw := r.URL.Query().Get("allowOrphan"); raw != "" {
-		val, err := strconv.ParseBool(raw)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "allowOrphan must be a boolean")
-			return
-		}
-		allowOrphan = val
+	allowOrphan := r.URL.Query().Get("allowOrphan") == "true"
+	if !s.requireReview(w, r) {
+		return
 	}
-	hash, err := s.manager.DeleteStrategyTag(name, tag, allowOrphan)
+	hash, err := s.manager.DeleteStrategyTag(name, tag, allowOrphan, s.registryGuard(r))
 	if err != nil {
 		s.writeStrategyModuleError(w, err)
 		return
@@ -549,19 +525,32 @@ func (s *httpServer) deleteStrategyModuleTag(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *httpServer) getStrategyModuleSource(w http.ResponseWriter, _ *http.Request, name string) {
+func (s *httpServer) getStrategyModuleSource(w http.ResponseWriter, r *http.Request, name string) {
 	if s.manager == nil {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	source, err := s.manager.StrategySource(name)
-	if err != nil {
-		s.writeStrategyModuleError(w, err)
+	source, err := s.manager.StrategySource(name, s.canReadSource(r))
+	if errors.Is(err, js.ErrSourceRestricted) {
+		if s.accessToken == "" {
+			writeError(w, http.StatusForbidden, "configure gateway authentication before viewing Git source")
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="meltica-control-plane"`)
+		writeError(w, http.StatusUnauthorized, "missing or invalid bearer token")
 		return
 	}
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(source)
+	if err != nil {
+		if errors.Is(err, js.ErrModuleNotFound) {
+			writeError(w, http.StatusNotFound, js.ErrModuleNotFound.Error())
+		} else {
+			writeError(w, 500, "strategy source unavailable")
+		}
+		return
+	}
+	// The operator reads the original bytes. Browsers must never treat an
+	// uploaded strategy as an executable script from the gateway origin.
+	serveScript(w, r, source)
 }
 
 func (s *httpServer) refreshStrategies(w http.ResponseWriter, r *http.Request) {
@@ -569,38 +558,38 @@ func (s *httpServer) refreshStrategies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "strategy manager unavailable")
 		return
 	}
-	limitRequestBody(w, r)
-	defer func() { _ = r.Body.Close() }()
-
 	var payload strategyRefreshPayload
-	if r.Body != nil {
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
-			writeDecodeError(w, err)
-			return
-		}
+	if err := decodeBody(r, &payload, true); err != nil {
+		writeDecodeError(w, err)
+		return
 	}
 
-	if len(payload.Hashes) == 0 && len(payload.Strategies) == 0 {
-		if err := s.manager.RefreshJavaScriptStrategies(r.Context()); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "refreshed"})
+	if payload.RegistryRevision == "" {
+		writeError(w, http.StatusPreconditionRequired, "review the registry before refreshing")
 		return
+	}
+	status := "partial_refresh"
+	if len(payload.Hashes) == 0 && len(payload.Strategies) == 0 {
+		status = "refreshed"
 	}
 
 	results, err := s.manager.RefreshJavaScriptStrategiesWithTargets(r.Context(), runtime.RefreshTargets{
-		Hashes:     payload.Hashes,
-		Strategies: payload.Strategies,
+		Verify:           s.registryGuard(r),
+		RegistryRevision: payload.RegistryRevision,
+		Hashes:           payload.Hashes,
+		Strategies:       payload.Strategies,
 	})
+	if errors.Is(err, js.ErrRegistryChanged) {
+		// The loader rejected this direct refresh before publishing anything.
+		writeError(w, http.StatusPreconditionFailed, err.Error())
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeStrategyModuleError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "partial_refresh",
+		"status":  status,
 		"results": results,
 	})
 }
@@ -620,11 +609,55 @@ func moduleResolutionPayload(res js.ModuleResolution) map[string]any {
 	if res.Module != nil {
 		payload["file"] = res.Module.Filename
 		payload["path"] = res.Module.Path
+		payload["origin"] = res.Module.Origin
+		payload["contract"] = res.Module.Contract
 	}
 	return payload
 }
 
 func (s *httpServer) writeStrategyModuleError(w http.ResponseWriter, err error) {
+	tag := errors.Is(err, runtime.ErrTagAssigned)
+	var partial *runtime.IncompleteRefreshError
+	if errors.As(err, &partial) {
+		message := "Catalog reloaded. Check the listed instances before a new review."
+		if tag {
+			message = "Tag assigned. Catalog reloaded. Check the listed instances before a new review."
+		}
+		details := map[string]any{"tagAssigned": tag, "results": partial.Results, "issues": partial.Issues}
+		if state := s.contextStatus(); state.State != contextReady {
+			details["context"] = state
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"status": "error", "error": "refresh_incomplete", "message": message,
+			"details": details,
+		})
+		return
+	}
+	if tag && !errors.Is(err, js.ErrRegistryChanged) {
+		writeError(w, http.StatusConflict, "tag was assigned but the catalog could not be reloaded; check the registry and instance pins")
+		return
+	}
+	var cleanup *js.RevisionCleanupError
+	if errors.As(err, &cleanup) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"status": "error", "error": "revision_cleanup_incomplete",
+			"message": "Removed from registry. Verify the listed local files. Do not repeat the deletion.",
+			"details": map[string]any{"selector": cleanup.Selector, "remainingHashes": cleanup.RemainingHashes},
+		})
+		return
+	}
+	var pinned *runtime.PinnedRevisionError
+	if errors.As(err, &pinned) {
+		usage := map[string]any{"count": len(pinned.Instances), "instances": pinned.Instances}
+		if pinned.Hash != "" {
+			usage["hash"] = pinned.Hash
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"status": "error", "error": "strategy_revision_in_use", "message": pinned.Error(),
+			"details": map[string]any{"selector": pinned.Selector, "usage": usage},
+		})
+		return
+	}
 	if diagErr, ok := js.AsDiagnosticError(err); ok {
 		diagnostics := diagErr.Diagnostics()
 		payload := map[string]any{
@@ -642,6 +675,18 @@ func (s *httpServer) writeStrategyModuleError(w http.ResponseWriter, err error) 
 		return
 	}
 	switch {
+	case errors.Is(err, errControlChanged):
+		writeError(w, http.StatusPreconditionFailed, errControlChanged.Error())
+	case errors.Is(err, contextstore.ErrUnverified):
+		writeError(w, 503, "source update unconfirmed; verify the sources and registry before retrying")
+	case errors.Is(err, js.ErrRegistryChanged):
+		// A tag update committed before its optional refresh. This is
+		// not a failed precondition: invalidate all outstanding reviews.
+		writeError(w, http.StatusConflict, "tag was assigned but the registry changed; inspect instance pins before refreshing again")
+	case errors.Is(err, js.ErrStaleReview):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, provider.ErrPersistence), errors.Is(err, runtime.ErrPersistence):
+		s.writeManagerError(w, err)
 	case errors.Is(err, js.ErrModuleNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	default:

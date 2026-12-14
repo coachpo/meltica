@@ -10,14 +10,16 @@ import (
 	"testing"
 
 	"github.com/coachpo/meltica/internal/app/lambda/js"
+	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/domain/schema"
 	"github.com/coachpo/meltica/internal/domain/strategystore"
+	"github.com/coachpo/meltica/internal/infra/bus/eventbus"
 	"github.com/coachpo/meltica/internal/infra/config"
 	strategiestest "github.com/coachpo/meltica/internal/testutil/strategies"
 )
 
-func managerTestRiskConfig() config.RiskConfig {
-	return config.RiskConfig{
+func managerTestRiskConfig() schema.RiskConfig {
+	return schema.RiskConfig{
 		MaxPositionSize:     "10",
 		MaxNotionalValue:    "1000",
 		NotionalCurrency:    "USD",
@@ -37,7 +39,7 @@ func newTestManager(t *testing.T, opts ...Option) *Manager {
 		},
 		Risk: managerTestRiskConfig(),
 	}
-	manager, err := NewManager(cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil, opts...)
+	manager, err := NewManager(t.Context(), cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil, opts...)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -80,7 +82,7 @@ func TestManagerRefreshJavaScriptStrategies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	if _, err := preloader.Store([]byte(initialSource), js.ModuleWriteOptions{Filename: "alpha.js", Tag: "v1.0.0", PromoteLatest: true}); err != nil {
+	if _, err := preloader.Store(t.Context(), []byte(initialSource), js.Upload{}); err != nil {
 		t.Fatalf("store initial strategy: %v", err)
 	}
 
@@ -99,7 +101,7 @@ func TestManagerRefreshJavaScriptStrategies(t *testing.T) {
 		},
 	}
 
-	mgr, err := NewManager(cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
+	mgr, err := NewManager(t.Context(), cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -113,7 +115,7 @@ func TestManagerRefreshJavaScriptStrategies(t *testing.T) {
 	}
 
 	updatedSource := strings.ReplaceAll(initialSource, "Alpha v1", "Alpha v2")
-	if _, err := mgr.UpsertStrategy([]byte(updatedSource), js.ModuleWriteOptions{Filename: "alpha.js", PromoteLatest: true}); err != nil {
+	if _, err := stageLatest(t.Context(), mgr, []byte(updatedSource), ""); err != nil {
 		t.Fatalf("UpsertStrategy: %v", err)
 	}
 
@@ -137,7 +139,7 @@ func TestManagerRefreshJavaScriptStrategies(t *testing.T) {
 		t.Fatalf("expected refreshed metadata, got %q", meta.Description)
 	}
 
-	source, err := mgr.StrategySource("alpha")
+	source, err := mgr.StrategySource("alpha", false)
 	if err != nil {
 		t.Fatalf("StrategySource: %v", err)
 	}
@@ -157,26 +159,34 @@ func baseLambdaSpec() config.LambdaSpec {
 	}
 }
 
+type testProviderCatalog struct{ provider.Instance }
+
+func (catalog testProviderCatalog) Provider(string) (provider.Instance, bool) {
+	return catalog.Instance, true
+}
+
 func TestManagerStrategyPersistenceLifecycle(t *testing.T) {
 	store := &recordingStrategyStore{}
 	mgr := newTestManager(t, WithStrategyStore(store))
 	spec := baseLambdaSpec()
 
-	if err := mgr.ensureSpec(&spec, false); err != nil {
-		t.Fatalf("ensureSpec: %v", err)
+	mgr.bus = eventbus.NewMemoryBus(eventbus.MemoryConfig{})
+	mgr.providers = testProviderCatalog{}
+	t.Cleanup(mgr.bus.Close)
+	if _, err := mgr.Create(spec); err != nil {
+		t.Fatalf("create: %v", err)
 	}
 	if len(store.saved) == 0 {
-		t.Fatalf("expected snapshot to be persisted after ensureSpec")
+		t.Fatalf("expected snapshot to be persisted after create")
 	}
 	initial := store.saved[len(store.saved)-1]
 	if initial.Running {
 		t.Fatalf("expected initial snapshot to be stopped")
 	}
 
-	mgr.mu.Lock()
-	mgr.instances[spec.ID] = &lambdaInstance{}
-	mgr.mu.Unlock()
-	mgr.persistStrategy(spec.ID)
+	if err := mgr.Start(t.Context(), spec.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	if len(store.saved) < 2 {
 		t.Fatalf("expected running snapshot to be persisted")
@@ -186,7 +196,9 @@ func TestManagerStrategyPersistenceLifecycle(t *testing.T) {
 		t.Fatalf("expected latest snapshot to be running")
 	}
 
-	mgr.deleteStrategy(spec.ID)
+	if err := mgr.Remove(spec.ID); err != nil {
+		t.Fatal(err)
+	}
 	if len(store.deleted) == 0 || store.deleted[len(store.deleted)-1] != spec.ID {
 		t.Fatalf("expected delete call for %s", spec.ID)
 	}
@@ -201,14 +213,14 @@ func TestManagerAssignStrategyTag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	if _, err := loader.Store([]byte(managerTagModule), js.ModuleWriteOptions{PromoteLatest: true}); err != nil {
+	if _, err := loader.Store(t.Context(), []byte(managerTagModule), js.Upload{}); err != nil {
 		t.Fatalf("Store module: %v", err)
 	}
 	cfg := config.AppConfig{
 		Strategies: config.StrategiesConfig{Directory: dir},
 		Risk:       managerTestRiskConfig(),
 	}
-	mgr, err := NewManager(cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
+	mgr, err := NewManager(t.Context(), cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -219,7 +231,7 @@ func TestManagerAssignStrategyTag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveStrategySelector: %v", err)
 	}
-	if _, err := mgr.AssignStrategyTag(context.Background(), "tagdemo", "prod", res.Hash, false); err != nil {
+	if _, err := mgr.AssignStrategyTag(context.Background(), "tagdemo", "prod", res.Hash, false, js.TagReview{Verify: t.Context().Err}); err != nil {
 		t.Fatalf("AssignStrategyTag: %v", err)
 	}
 	if _, err := mgr.ResolveStrategySelector("tagdemo:prod"); err != nil {
@@ -236,28 +248,32 @@ func TestManagerDeleteStrategyTagForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLoader: %v", err)
 	}
-	if _, err := loader.Store([]byte(managerTagModule), js.ModuleWriteOptions{PromoteLatest: true}); err != nil {
+	if _, err := loader.Store(t.Context(), []byte(managerTagModule), js.Upload{}); err != nil {
 		t.Fatalf("Store v1: %v", err)
 	}
 	v2Source := strings.Replace(managerTagModule, "v1.0.0", "v2.0.0", 1)
-	if _, err := loader.Store([]byte(v2Source), js.ModuleWriteOptions{PromoteLatest: true}); err != nil {
+	v2, err := loader.Store(t.Context(), []byte(v2Source), js.Upload{})
+	if err != nil {
 		t.Fatalf("Store v2: %v", err)
+	}
+	if _, err := loader.AssignTag("tagdemo", "latest", v2.Hash, js.TagReview{Verify: t.Context().Err}); err != nil {
+		t.Fatal(err)
 	}
 	cfg := config.AppConfig{
 		Strategies: config.StrategiesConfig{Directory: dir},
 		Risk:       managerTestRiskConfig(),
 	}
-	mgr, err := NewManager(cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
+	mgr, err := NewManager(t.Context(), cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	if err := mgr.RefreshJavaScriptStrategies(context.Background()); err != nil {
 		t.Fatalf("Refresh strategies: %v", err)
 	}
-	if _, err := mgr.DeleteStrategyTag("tagdemo", "v1.0.0", false); err == nil {
+	if _, err := mgr.DeleteStrategyTag("tagdemo", "v1.0.0", false, t.Context().Err); err == nil {
 		t.Fatalf("expected guard rail preventing orphan deletion")
 	}
-	if _, err := mgr.DeleteStrategyTag("tagdemo", "v1.0.0", true); err != nil {
+	if _, err := mgr.DeleteStrategyTag("tagdemo", "v1.0.0", true, t.Context().Err); err != nil {
 		t.Fatalf("DeleteStrategyTag force: %v", err)
 	}
 	if _, err := mgr.ResolveStrategySelector("tagdemo:v1.0.0"); err == nil {
@@ -265,7 +281,7 @@ func TestManagerDeleteStrategyTagForce(t *testing.T) {
 	}
 }
 
-func TestManagerUpdateImmutableFields(t *testing.T) {
+func TestManagerUpdateDefinition(t *testing.T) {
 	t.Run("strategy selector resolution", func(t *testing.T) {
 		mgr := newTestManager(t)
 		resolution, err := mgr.jsLoader.ResolveReference("delay")
@@ -335,47 +351,43 @@ func TestManagerUpdateImmutableFields(t *testing.T) {
 		}
 	})
 
-	t.Run("strategy immutable", func(t *testing.T) {
-		mgr := newTestManager(t)
-		spec := baseLambdaSpec()
-		if _, err := mgr.Create(spec); err != nil {
-			t.Fatalf("register spec: %v", err)
-		}
-
-		spec.Strategy.Identifier = "delay"
-		if err := mgr.Update(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "strategy is immutable") {
-			t.Fatalf("expected strategy immutability error, got %v", err)
-		}
-	})
-
-	t.Run("providers immutable", func(t *testing.T) {
-		mgr := newTestManager(t)
-		spec := baseLambdaSpec()
-		if _, err := mgr.Create(spec); err != nil {
-			t.Fatalf("register spec: %v", err)
-		}
-
-		spec.ProviderSymbols = nil
-		spec.Providers = []string{"binance-spot"}
-		if err := mgr.Update(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "providers are immutable") {
-			t.Fatalf("expected providers immutability error, got %v", err)
-		}
-	})
-
-	t.Run("scope immutable", func(t *testing.T) {
-		mgr := newTestManager(t)
-		spec := baseLambdaSpec()
-		if _, err := mgr.Create(spec); err != nil {
-			t.Fatalf("register spec: %v", err)
-		}
-
-		spec.ProviderSymbols = map[string]config.ProviderSymbols{
-			"okx-spot": {Symbols: []string{"ETH-USDT"}},
-		}
-		if err := mgr.Update(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "scope assignments are immutable") {
-			t.Fatalf("expected scope immutability error, got %v", err)
-		}
-	})
+	for name, change := range map[string]func(*config.LambdaSpec){
+		"strategy": func(spec *config.LambdaSpec) { spec.Strategy.Identifier = "delay" },
+		"providers": func(spec *config.LambdaSpec) {
+			spec.ProviderSymbols = map[string]config.ProviderSymbols{"binance-spot": {Symbols: []string{"BTC-USDT"}}}
+			spec.Providers = []string{"binance-spot"}
+		},
+		"scope": func(spec *config.LambdaSpec) {
+			spec.ProviderSymbols = map[string]config.ProviderSymbols{"okx-spot": {Symbols: []string{"ETH-USDT"}}}
+		},
+	} {
+		t.Run("replace "+name, func(t *testing.T) {
+			store := &recordingStrategyStore{}
+			m, _, table, spec := managedRoutes(t, store)
+			current, _ := m.Instance(spec.ID)
+			change(&spec)
+			if err := m.Update(t.Context(), spec); err != nil {
+				t.Fatal(err)
+			}
+			target, ok := m.Instance(spec.ID)
+			if !ok || target.OriginID == current.OriginID || target.Strategy.Identifier != spec.Strategy.Identifier || !equalProviderSymbols(target.ProviderSymbols, spec.ProviderSymbols) || target.Running {
+				t.Fatalf("incorrect replacement: %+v", target)
+			}
+			saved := store.saved[len(store.saved)-1]
+			if saved.Running || saved.OriginID != target.OriginID || len(table.Routes()) != 0 {
+				t.Fatal("replacement auto-started or left a route active", saved)
+			}
+			if err := m.Start(t.Context(), spec.ID); err != nil {
+				t.Fatal(err)
+			}
+			if next, _ := m.Instance(spec.ID); !next.Running || next.OriginID != target.OriginID || len(table.Routes()) == 0 {
+				t.Fatal("explicit restart failed", next)
+			}
+			if err := m.Stop(spec.ID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 
 	t.Run("config mutable", func(t *testing.T) {
 		mgr := newTestManager(t)
@@ -503,10 +515,10 @@ func TestRemoveStrategyGuardedWhenHashInUse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("specForID: %v", err)
 	}
-	if err := mgr.RemoveStrategy("logging@" + stored.Strategy.Hash); err == nil {
+	if err := mgr.RemoveStrategy("logging@"+stored.Strategy.Hash, t.Context().Err); err == nil {
 		t.Fatalf("expected removal to fail for hash in use")
 	}
-	if err := mgr.RemoveStrategy("logging"); err == nil {
+	if err := mgr.RemoveStrategy("logging", t.Context().Err); err == nil {
 		t.Fatalf("expected removal to fail for strategy in use")
 	}
 }
@@ -519,7 +531,7 @@ func TestParseRiskLimitsRejectsInvalidRuntimeConfig(t *testing.T) {
 			Risk:       managerTestRiskConfig(),
 		}
 		cfg.Risk.MaxPositionSize = "not-a-decimal"
-		_, err := NewManager(cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
+		_, err := NewManager(t.Context(), cfg, nil, nil, nil, log.New(io.Discard, "", 0), nil)
 		if err == nil {
 			t.Fatal("expected NewManager to reject invalid risk config")
 		}
@@ -532,7 +544,7 @@ func TestParseRiskLimitsRejectsInvalidRuntimeConfig(t *testing.T) {
 		mgr := newTestManager(t)
 		before := mgr.RiskLimits()
 		cfg := managerTestRiskConfig()
-		cfg.CircuitBreaker = config.CircuitBreakerConfig{
+		cfg.CircuitBreaker = schema.CircuitBreakerConfig{
 			Enabled:   true,
 			Threshold: 1,
 			Cooldown:  "later",

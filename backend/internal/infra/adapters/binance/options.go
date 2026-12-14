@@ -20,9 +20,9 @@ type privateMetadata struct {
 	websocketBaseURL string
 	exchangeInfoPath string
 	depthPath        string
-	listenKeyPath    string
-	accountInfoPath  string
-	orderPath        string
+	websocketAPIURL  string
+
+	orderPath string
 }
 
 var binancePublicMetadata = publicMetadata{
@@ -37,9 +37,9 @@ var binancePrivateMetadata = privateMetadata{
 	websocketBaseURL: "wss://stream.binance.com/ws",
 	exchangeInfoPath: "/api/v3/exchangeInfo",
 	depthPath:        "/api/v3/depth",
-	listenKeyPath:    "/api/v3/userDataStream",
-	accountInfoPath:  "/api/v3/account",
-	orderPath:        "/api/v3/order",
+	websocketAPIURL:  "wss://ws-api.binance.com:443/ws-api/v3",
+
+	orderPath: "/api/v3/order",
 }
 
 var binanceAdapterMetadata = provider.AdapterMetadata{
@@ -47,7 +47,7 @@ var binanceAdapterMetadata = provider.AdapterMetadata{
 	DisplayName:  binancePublicMetadata.displayName,
 	Venue:        binancePublicMetadata.venue,
 	Description:  binancePublicMetadata.description,
-	Capabilities: []string{"market-data", "orders"},
+	Capabilities: []string{"market-data", "orders", "manual-transfers"},
 	SettingsSchema: []provider.AdapterSetting{
 		{Name: "api_key", Type: "string", Description: "API key used for authenticated REST and user data streams", Default: "", Required: false},
 		{Name: "api_secret", Type: "string", Description: "API secret used to sign REST requests", Default: "", Required: false},
@@ -55,28 +55,25 @@ var binanceAdapterMetadata = provider.AdapterMetadata{
 		{Name: "http_timeout", Type: "duration", Description: "HTTP client timeout for REST requests", Default: defaultHTTPTimeout.String(), Required: false},
 		{Name: "instrument_refresh_interval", Type: "duration", Description: "Interval between instrument metadata refreshes", Default: defaultInstrumentRefresh.String(), Required: false},
 		{Name: "recv_window", Type: "duration", Description: "REST recvWindow applied to signed requests", Default: defaultRecvWindow.String(), Required: false},
-		{Name: "user_stream_keepalive", Type: "duration", Description: "Interval between user data stream keepalive heartbeats", Default: defaultUserStreamKeepAlive.String(), Required: false},
 	},
 }
 
 const (
-	defaultSnapshotDepth       = 1000
-	defaultHTTPTimeout         = 10 * time.Second
-	defaultInstrumentRefresh   = 30 * time.Minute
-	defaultRecvWindow          = 5 * time.Second
-	defaultUserStreamKeepAlive = 15 * time.Minute
+	defaultSnapshotDepth     = 1000
+	defaultHTTPTimeout       = 10 * time.Second
+	defaultInstrumentRefresh = 30 * time.Minute
+	defaultRecvWindow        = 5 * time.Second
 )
 
 // Config captures user-overridable Binance settings.
 type Config struct {
-	Name                string
-	APIKey              string
-	APISecret           string
-	SnapshotDepth       int
-	HTTPTimeout         time.Duration
-	InstrumentRefresh   time.Duration
-	RecvWindow          time.Duration
-	UserStreamKeepAlive time.Duration
+	Name              string
+	APIKey            string
+	APISecret         string
+	SnapshotDepth     int
+	HTTPTimeout       time.Duration
+	InstrumentRefresh time.Duration
+	RecvWindow        time.Duration
 }
 
 // Options configure the Binance adapter.
@@ -106,9 +103,6 @@ func withDefaults(in Options) Options {
 	if in.Config.RecvWindow <= 0 {
 		in.Config.RecvWindow = defaultRecvWindow
 	}
-	if in.Config.UserStreamKeepAlive <= 0 {
-		in.Config.UserStreamKeepAlive = defaultUserStreamKeepAlive
-	}
 	return in
 }
 
@@ -134,14 +128,6 @@ func (o Options) depthEndpoint() string {
 	return o.restEndpoint(o.privateMeta.depthPath)
 }
 
-func (o Options) listenKeyEndpoint() string {
-	return o.restEndpoint(o.privateMeta.listenKeyPath)
-}
-
-func (o Options) accountInfoEndpoint() string {
-	return o.restEndpoint(o.privateMeta.accountInfoPath)
-}
-
 func (o Options) orderEndpoint() string {
 	return o.restEndpoint(o.privateMeta.orderPath)
 }
@@ -156,10 +142,6 @@ func (o Options) instrumentRefreshDuration() time.Duration {
 
 func (o Options) recvWindowDuration() time.Duration {
 	return o.Config.RecvWindow
-}
-
-func (o Options) userStreamKeepAliveDuration() time.Duration {
-	return o.Config.UserStreamKeepAlive
 }
 
 func (o Options) websocketURL() string {

@@ -2,7 +2,7 @@
 environment: dev
 
 database:
-  dsn: postgresql://postgres:root@localhost:5432/meltica
+  dsn: "" # Set DATABASE_URL or provide database.dsn in a private local file.
   maxConns: 16
   minConns: 1
   maxConnLifetime: 30m
@@ -23,16 +23,18 @@ pools:
     size: 4096
     waitQueueSize: 4096
 
-# authToken is required for staging, prod, and ci; keep real values in local env-specific files.
 apiServer:
-  addr: ":8880"
-  authToken: ""
+  manualTransfers: false # Explicit operator transfers require a bearer token even in dev.
+  addr: "127.0.0.1:8880"
+  authToken: "" # Set MELTICA_API_AUTH_TOKEN; required outside dev.
+  allowedOrigins: ["http://127.0.0.1:3000", "http://localhost:3000"]
 
 telemetry:
-  otlpEndpoint: http://capy.lan:4318
+  otlpEndpoint: ""
   serviceName: meltica-gateway
   otlpInsecure: true
-  enableMetrics: true
+  enableMetrics: false
 
 strategies:
-  directory: strategies
+  marketplaceGitConfig: ""
+  directory: ../data/strategies

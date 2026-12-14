@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -159,7 +160,7 @@ func (b *reclaimingFailureBus) Publish(_ context.Context, evt *schema.Event) err
 	return b.err
 }
 
-func (*reclaimingFailureBus) Subscribe(context.Context, schema.EventType) (eventbus.SubscriptionID, <-chan *schema.Event, error) {
+func (*reclaimingFailureBus) Subscribe(context.Context, schema.EventType) (eventbus.SubscriptionID, *eventbus.Subscription, error) {
 	return "", nil, errors.New("reclaiming failure bus does not support subscriptions")
 }
 
@@ -203,3 +204,25 @@ func (s *testExtensionStrategy) SubscribedEvents() []schema.EventType {
 	return []schema.EventType{schema.ExtensionEventType}
 }
 func (s *testExtensionStrategy) WantsCrossProviderEvents() bool { return false }
+
+type riskObserver struct {
+	testExtensionStrategy
+	receivedRisk []string
+}
+
+func (s *riskObserver) OnRiskControl(_ context.Context, _ *schema.Event, payload schema.RiskControlPayload) {
+	s.receivedRisk = append(s.receivedRisk, payload.StrategyID)
+}
+
+func TestRiskNoticesDoNotCrossInstanceBoundaries(t *testing.T) {
+	observer := &riskObserver{}
+	lambda := NewBaseLambda("mine", Config{Providers: []string{"paper"}, ProviderSymbols: map[string][]string{"paper": {"ETH-USDT"}}}, nil, nil, nil, observer, nil, nil)
+	for _, payload := range []schema.RiskControlPayload{
+		{StrategyID: "other"}, {StrategyID: "mine"}, {StrategyID: "other", KillSwitchEngaged: true}, {StrategyID: ""},
+	} {
+		lambda.handleEvent(t.Context(), schema.EventTypeRiskControl, &schema.Event{Provider: "paper", Symbol: "ETH-USDT", Payload: payload})
+	}
+	if !slices.Equal(observer.receivedRisk, []string{"mine", "other", ""}) {
+		t.Fatalf("notices: %v", observer.receivedRisk)
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	json "github.com/goccy/go-json"
+
 	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
@@ -55,6 +57,7 @@ func ValidateMetadata(meta Metadata) []MetadataIssue {
 		}
 	}
 
+	seen := make(map[string]bool, len(meta.Config))
 	for idx, cfg := range meta.Config {
 		name := strings.TrimSpace(cfg.Name)
 		if name == "" {
@@ -63,7 +66,25 @@ func ValidateMetadata(meta Metadata) []MetadataIssue {
 				Message: "name required",
 			})
 		}
+		if name == "__proto__" {
+			issues = append(issues, MetadataIssue{Path: fmt.Sprintf("metadata.config[%d].name", idx), Message: "reserved configuration key"})
+		}
+		if seen[name] {
+			issues = append(issues, MetadataIssue{Path: fmt.Sprintf("metadata.config[%d].name", idx), Message: "duplicate field name"})
+		}
+		seen[name] = true
+		if _, err := json.Marshal(cfg.Default); err != nil {
+			issues = append(issues, MetadataIssue{Path: fmt.Sprintf("metadata.config[%d].default", idx), Message: "default must be a JSON value with finite numbers"})
+		}
 		fieldType := strings.TrimSpace(cfg.Type)
+		if name == "dry_run" && (fieldType != "bool" || cfg.Default != nil && cfg.Default != true) {
+			issues = append(issues, MetadataIssue{Path: fmt.Sprintf("metadata.config[%d]", idx), Message: "dry_run must be a boolean with a safe default of true"})
+		}
+		if strings.EqualFold(fieldType, "duration") && cfg.Default != nil {
+			if _, err := DurationMillis(cfg.Default); err != nil {
+				issues = append(issues, MetadataIssue{Path: fmt.Sprintf("metadata.config[%d].default", idx), Message: err.Error()})
+			}
+		}
 		if fieldType == "" {
 			issues = append(issues, MetadataIssue{
 				Path:    fmt.Sprintf("metadata.config[%d].type", idx),

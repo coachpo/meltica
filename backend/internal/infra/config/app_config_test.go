@@ -44,6 +44,8 @@ providers:
 }
 
 func TestLoadCIConfig(t *testing.T) {
+	t.Setenv("MELTICA_API_AUTH_TOKEN", "ci-test-value")
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/meltica")
 	cfg, err := Load(context.Background(), filepath.Join("..", "..", "..", "config", "app.ci.yaml"))
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
@@ -52,8 +54,8 @@ func TestLoadCIConfig(t *testing.T) {
 	if cfg.Environment != EnvCI {
 		t.Fatalf("expected environment %s, got %s", EnvCI, cfg.Environment)
 	}
-	if cfg.APIServer.AuthToken != "ci-placeholder-token" {
-		t.Fatalf("expected CI auth token placeholder to load, got %q", cfg.APIServer.AuthToken)
+	if cfg.APIServer.AuthToken != "ci-test-value" {
+		t.Fatal("expected CI token from environment")
 	}
 }
 
@@ -107,6 +109,7 @@ func TestAPIServerAuthTokenValidation(t *testing.T) {
 }
 
 func TestLoadFromYAML(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.yaml")
 	yaml := `
@@ -205,7 +208,7 @@ database:
 		t.Fatalf("expected telemetry metrics disabled")
 	}
 
-	if cfg.Strategies.Directory != "strategies" {
+	if cfg.Strategies.Directory != filepath.Join(dir, "..", "data", "strategies") {
 		t.Fatalf("expected default strategies directory, got %q", cfg.Strategies.Directory)
 	}
 
@@ -278,6 +281,7 @@ func TestFanoutWorkersMissing(t *testing.T) {
 }
 
 func TestDatabaseDefaultsApplied(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/meltica")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.yaml")
 	yaml := `
@@ -303,7 +307,6 @@ telemetry:
   serviceName: svc
   otlpInsecure: true
   enableMetrics: true
-lambdaManifest: {}
 `
 	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
 		t.Fatalf("write temp config: %v", err)
@@ -315,7 +318,7 @@ lambdaManifest: {}
 	}
 
 	if cfg.Database.DSN != "postgresql://localhost:5432/meltica" {
-		t.Fatalf("expected default DSN, got %q", cfg.Database.DSN)
+		t.Fatalf("expected supplied DSN, got %q", cfg.Database.DSN)
 	}
 	if cfg.Database.MaxConns != 16 {
 		t.Fatalf("expected default maxConns 16, got %d", cfg.Database.MaxConns)
@@ -335,6 +338,7 @@ lambdaManifest: {}
 }
 
 func TestLoadAppliesRiskDefaultsWhenMissing(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/meltica")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.yaml")
 	yaml := `
@@ -372,6 +376,7 @@ telemetry:
 }
 
 func TestEventbusExtensionPayloadCapOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/meltica")
 	dir := t.TempDir()
 	validPath := filepath.Join(dir, "valid.yaml")
 	validYAML := `
@@ -479,6 +484,7 @@ func validBaseConfig() AppConfig {
 }
 
 func loadConfigWithFanout(t *testing.T, fanoutLine string) AppConfig {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/meltica")
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.yaml")
@@ -511,15 +517,6 @@ telemetry:
   serviceName: test-service
   otlpInsecure: true
   enableMetrics: false
-lambdaManifest:
-  lambdas:
-    - id: test-lambda
-      scope:
-        binance-spot:
-          symbols:
-            - BTC-USDT
-      strategy:
-        identifier: delay
 `, fanoutLine)
 
 	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
@@ -560,7 +557,7 @@ func TestGatewayRejectsInvalidRiskConfigFromLoad(t *testing.T) {
 			orderBurst:       1,
 			maxRiskBreaches:  0,
 			breakerThreshold: -1,
-			wantErr:          "risk circuitBreaker threshold",
+			wantErr:          "risk circuitBreaker.threshold",
 		},
 	}
 
@@ -602,6 +599,151 @@ telemetry:
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestSuppliedConfigsRequireExplicitDatabaseAndResolveRegistry(t *testing.T) {
+	t.Setenv("MELTICA_API_AUTH_TOKEN", "unit-test-control")
+	t.Setenv("DATABASE_URL", "")
+	for _, name := range []string{"app.yaml", "app.ci.yaml", "app.example.yaml"} {
+		file := filepath.Join("..", "..", "..", "config", name)
+		if _, err := Load(t.Context(), file); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+			t.Errorf("%s: allowed ambiguous database: %v", name, err)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/explicit")
+	for _, name := range []string{"app.yaml", "app.ci.yaml", "app.example.yaml"} {
+		file := filepath.Join("..", "..", "..", "config", name)
+		app, err := Load(t.Context(), file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if app.APIServer.AuthToken != "unit-test-control" || app.Database.DSN != "postgres://localhost:5432/explicit" || app.Telemetry.EnableMetrics {
+			t.Fatal("unexpected supplied config overrides")
+		}
+		if app.Strategies.MarketplaceGitConfig != "" {
+			t.Fatal("Git must be opt-in")
+		}
+		expected, err := filepath.Abs(filepath.Join("..", "..", "..", "data", "strategies"))
+		if err != nil || app.Strategies.Directory != expected {
+			t.Fatalf("registry root %q, want %q (%v)", app.Strategies.Directory, expected, err)
+		}
+	}
+}
+
+func TestLoadRejectsUnknownFieldsOrSecondDocument(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/explicit")
+	contents, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "app.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"\nproviderz: {}\n", "\n---\nenvironment: prod\n"} {
+		file := filepath.Join(t.TempDir(), "app.yaml")
+		if err := os.WriteFile(file, append(contents, []byte(suffix)...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(t.Context(), file); err == nil {
+			t.Fatal("accepted ambiguous config")
+		}
+	}
+}
+
+func TestManualTransfersRequireTokenEvenInDevelopment(t *testing.T) {
+	cfg := validBaseConfig()
+	cfg.APIServer.AuthToken = ""
+	if cfg.APIServer.ManualTransfers {
+		t.Fatal("manual transfers must be explicitly enabled")
+	}
+	cfg.APIServer.ManualTransfers = true
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "manual transfers") {
+		t.Fatal(err)
+	}
+	cfg.APIServer.AuthToken = "test-grant"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResourceKeysAgreeWithStartupUniqueness(t *testing.T) {
+	for _, pair := range [][2]string{{"Σ", "ς"}, {"Straße", "STRASSE"}, {"I", "ı"}, {"K", "K"}, {"İ", "i"}, {"β", "ϐ"}, {"desk-A", "DESK-a"}} {
+		if strings.EqualFold(pair[0], pair[1]) != (ResourceKey(pair[0]) == ResourceKey(pair[1])) {
+			t.Fatal(pair)
+		}
+	}
+}
+
+func TestMarketplaceGitConfigIsRelativeToYAMLAndOptionalAtStartup(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/explicit")
+	t.Setenv("MELTICA_API_AUTH_TOKEN", "unit-test-control")
+	contents, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "app.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	input := strings.Replace(string(contents), "marketplaceGitConfig: \"\"", "marketplaceGitConfig: ./settings/source.gitconfig", 1)
+	file := filepath.Join(dir, "gateway.yaml")
+	if err := os.WriteFile(file, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(t.Context(), file)
+	if err != nil || cfg.Strategies.MarketplaceGitConfig != filepath.Join(dir, "settings", "source.gitconfig") {
+		t.Fatal("Git config resolved before sync", err)
+	}
+}
+
+func TestLoadRequiresLosslessRiskNumbers(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/explicit")
+	baseline, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "app.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, setting string
+		valid        bool
+	}{
+		{"priceBandPercent", "1e-400", false},
+		{"priceBandPercent", "0.000e-9", true},
+		{"priceBandPercent", "0.00001000", true},
+		{"priceBandPercent", "1.00000000000000001", false},
+		{"orderThrottle", "12.345678901234567891", false},
+		{"orderThrottle", "1e16", false},
+		{"priceBandPercent", "9007199254740991", true},
+		{"priceBandPercent", "1e16", false},
+		{"maxRiskBreaches", "0.9", false},
+		{"maxRiskBreaches", "null", false},
+		{"maxConcurrentOrders", "1.00000000000000001", false},
+		{"maxConcurrentOrders", "9007199254740993", false},
+		{"maxConcurrentOrders", "1_000", true},
+		{"maxConcurrentOrders", "0", true},
+		{"circuitBreaker", "{enabled: false, threshold: 1.5}", false},
+		{"circuitBreaker", "{enabled: false, threshold: 0}", true},
+	} {
+		t.Run(tc.key+"="+tc.setting, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "app.yaml")
+			risk := map[string]string{
+				"maxPositionSize": "\"25\"", "maxNotionalValue": "\"1000\"", "notionalCurrency": "USD", "orderThrottle": "5", "orderBurst": "1",
+			}
+			risk[tc.key] = tc.setting
+			s := string(baseline) + "\nrisk:\n"
+			for _, k := range []string{"maxPositionSize", "maxNotionalValue", "notionalCurrency", "orderThrottle", "orderBurst", "priceBandPercent", "maxRiskBreaches", "maxConcurrentOrders", "circuitBreaker"} {
+				if v, ok := risk[k]; ok {
+					s += "  " + k + ": " + v + "\n"
+				}
+			}
+			if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(t.Context(), path)
+			if tc.valid && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.valid && err == nil {
+				t.Errorf("accepted %s as %+v", tc.setting, cfg.Risk)
+			}
+			if tc.setting == "1_000" && cfg.Risk.MaxConcurrentOrders != 1000 {
+				t.Fatal("valid quantity changed")
 			}
 		})
 	}

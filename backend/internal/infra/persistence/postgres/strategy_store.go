@@ -4,48 +4,23 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/coachpo/meltica/internal/domain/strategystore"
 	"github.com/coachpo/meltica/internal/infra/persistence/postgres/sqlc"
 	json "github.com/goccy/go-json"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// StrategyStore persists lambda strategy instance metadata.
-type StrategyStore struct {
-	pool    *pgxpool.Pool
-	queries *sqlc.Queries
-}
-
-// NewStrategyStore constructs a StrategyStore backed by the provided pgx pool.
-func NewStrategyStore(pool *pgxpool.Pool) *StrategyStore {
-	if pool == nil {
-		return &StrategyStore{
-			pool:    nil,
-			queries: nil,
-		}
-	}
-	return &StrategyStore{
-		pool:    pool,
-		queries: sqlc.New(pool),
-	}
-}
-
-func (s *StrategyStore) ensureQueries() (*sqlc.Queries, error) {
-	if s.pool == nil || s.queries == nil {
-		return nil, fmt.Errorf("strategy store: nil pool")
-	}
-	return s.queries, nil
-}
-
 // Save upserts the provided strategy snapshot.
-func (s *StrategyStore) Save(ctx context.Context, snapshot strategystore.Snapshot) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
+func (s *ContextStore) Save(ctx context.Context, snapshot strategystore.Snapshot) error {
+	return s.write(ctx, func(q *sqlc.Queries) error { return saveStrategy(ctx, q, snapshot) })
+}
+
+func saveStrategy(ctx context.Context, q *sqlc.Queries, snapshot strategystore.Snapshot) error {
 	id := strings.TrimSpace(snapshot.ID)
 	if id == "" {
 		return fmt.Errorf("strategy store: instance id required")
@@ -66,7 +41,12 @@ func (s *StrategyStore) Save(ctx context.Context, snapshot strategystore.Snapsho
 		return fmt.Errorf("strategy store: encode metadata: %w", err)
 	}
 
+	origin, err := parseUUID(snapshot.OriginID)
+	if err != nil {
+		return fmt.Errorf("strategy origin: %w", err)
+	}
 	params := sqlc.UpsertStrategyInstanceParams{
+		OriginID:           origin,
 		InstanceID:         id,
 		StrategyIdentifier: strings.TrimSpace(snapshot.Strategy.Identifier),
 		Tag:                strings.TrimSpace(snapshot.Strategy.Tag),
@@ -76,29 +56,32 @@ func (s *StrategyStore) Save(ctx context.Context, snapshot strategystore.Snapsho
 		Metadata:           metadataBytes,
 	}
 	if _, err := q.UpsertStrategyInstance(ctx, params); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("strategy origin does not match stored identity")
+		}
 		return fmt.Errorf("strategy store: upsert snapshot: %w", err)
 	}
 	return nil
 }
 
-// Delete removes a strategy snapshot.
-func (s *StrategyStore) Delete(ctx context.Context, id string) error {
-	q, err := s.ensureQueries()
-	if err != nil {
-		return err
-	}
+// Delete retires a strategy but keeps its immutable order origin.
+func (s *ContextStore) Delete(ctx context.Context, id string) error {
+	return s.write(ctx, func(q *sqlc.Queries) error { return retireStrategy(ctx, q, id) })
+}
+
+func retireStrategy(ctx context.Context, q *sqlc.Queries, id string) error {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
 		return fmt.Errorf("strategy store: instance id required")
 	}
-	if err := q.DeleteStrategyInstance(ctx, trimmed); err != nil {
-		return fmt.Errorf("strategy store: delete snapshot: %w", err)
+	if err := q.RetireStrategyInstance(ctx, trimmed); err != nil {
+		return fmt.Errorf("strategy store: retire instance: %w", err)
 	}
 	return nil
 }
 
-// Load retrieves all strategy snapshots.
-func (s *StrategyStore) Load(ctx context.Context) ([]strategystore.Snapshot, error) {
+// Load retrieves active definitions only; retired owners never resume.
+func (s *ContextStore) Load(ctx context.Context) ([]strategystore.Snapshot, error) {
 	q, err := s.ensureQueries()
 	if err != nil {
 		return nil, err
@@ -114,6 +97,7 @@ func (s *StrategyStore) Load(ctx context.Context) ([]strategystore.Snapshot, err
 			return nil, err
 		}
 		snapshot := strategystore.Snapshot{
+			OriginID:        row.ID.String(),
 			ID:              row.InstanceID,
 			Strategy:        decoded.Strategy,
 			Providers:       decoded.Providers,
@@ -151,6 +135,7 @@ func encodeStrategyMetadata(snapshot strategystore.Snapshot) (strategyMetadata, 
 			Selector:   strings.TrimSpace(snapshot.Strategy.Selector),
 			Tag:        strings.TrimSpace(snapshot.Strategy.Tag),
 			Hash:       strings.TrimSpace(snapshot.Strategy.Hash),
+			Contract:   snapshot.Strategy.Contract,
 			Config:     cloneMap(snapshot.Strategy.Config),
 		},
 		Providers:       cloneStringSlice(snapshot.Providers),
@@ -170,6 +155,7 @@ func decodeStrategyMetadata(raw []byte) (strategyMetadata, error) {
 				Selector:   "",
 				Tag:        "",
 				Hash:       "",
+				Contract:   0,
 				Config:     make(map[string]any),
 			},
 			Providers:       []string{},

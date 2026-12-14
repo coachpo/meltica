@@ -34,100 +34,72 @@ func NewSubscriptionManager(subscriber RouteSubscriber) *SubscriptionManager {
 	}
 }
 
-// Activate registers the given route and notifies the provider.
+// Activate reconciles the requested route with the last acknowledged state.
 func (m *SubscriptionManager) Activate(ctx context.Context, route dispatcher.Route) error {
-	_ = ctx
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("activate route: %w", err)
+	}
 	key := makeRouteKey(route)
-
-	m.mu.Lock()
-	existing, ok := m.active[key]
-	m.mu.Unlock()
-
-	if ok && dispatcher.EqualRoutes(existing, route) {
+	existing, found := m.active[key]
+	if found && dispatcher.EqualRoutes(existing, route) {
 		return nil
 	}
-
-	if !ok {
-		if m.subscriber != nil {
-			if err := m.subscriber.SubscribeRoute(route); err != nil {
-				return fmt.Errorf("subscribe route: %w", err)
-			}
+	if m.subscriber != nil {
+		remove, add := existing, route
+		hasRemovals, hasAdditions := found, true
+		if found && sameNonFilterConfig(existing, route) {
+			remove.Filters = diffFilters(existing.Filters, route.Filters)
+			add.Filters = diffFilters(route.Filters, existing.Filters)
+			hasRemovals, hasAdditions = len(remove.Filters) > 0, len(add.Filters) > 0
 		}
-		m.mu.Lock()
-		m.active[key] = route
-		m.mu.Unlock()
-		return nil
-	}
-
-	if !sameNonFilterConfig(existing, route) {
-		if m.subscriber != nil {
-			if err := m.subscriber.UnsubscribeRoute(existing); err != nil {
-				return fmt.Errorf("unsubscribe route: %w", err)
-			}
-			if err := m.subscriber.SubscribeRoute(route); err != nil {
-				// best-effort rollback
-				_ = m.subscriber.SubscribeRoute(existing)
-				return fmt.Errorf("subscribe route: %w", err)
-			}
-		}
-		m.mu.Lock()
-		m.active[key] = route
-		m.mu.Unlock()
-		return nil
-	}
-
-	var subscribeErr error
-	if !sameNonFilterConfig(existing, route) {
-		if m.subscriber != nil {
-			subscribeErr = m.subscriber.SubscribeRoute(route)
-		}
-	} else {
-		removals := buildDeltaRoute(existing, diffFilters(existing.Filters, route.Filters))
-		if m.subscriber != nil && len(removals.Filters) > 0 {
-			if err := m.subscriber.UnsubscribeRoute(removals); err != nil {
+		if hasRemovals {
+			if err := m.subscriber.UnsubscribeRoute(remove); err != nil {
 				return fmt.Errorf("unsubscribe route: %w", err)
 			}
 		}
-		additions := buildDeltaRoute(route, diffFilters(route.Filters, existing.Filters))
-		if m.subscriber != nil && len(additions.Filters) > 0 {
-			subscribeErr = m.subscriber.SubscribeRoute(additions)
+		if hasAdditions {
+			if err := m.subscriber.SubscribeRoute(add); err != nil {
+				if hasRemovals {
+					if restoreErr := m.subscriber.SubscribeRoute(remove); restoreErr != nil {
+						// Record only the subset still subscribed so the next
+						// reconciliation actually retries what was lost.
+						existing.Filters = diffFilters(existing.Filters, remove.Filters)
+						if len(existing.Filters) == 0 {
+							delete(m.active, key)
+						} else {
+							m.active[key] = existing
+						}
+						return fmt.Errorf("subscribe route: %w; restore prior route: %w", err, restoreErr)
+					}
+				}
+				return fmt.Errorf("subscribe route: %w", err)
+			}
 		}
 	}
-	if subscribeErr != nil {
-		return fmt.Errorf("subscribe route: %w", subscribeErr)
-	}
-
-	// Merge route state
-	merged := mergeRouteState(existing, route)
-
-	m.mu.Lock()
-	m.active[key] = merged
-	m.mu.Unlock()
+	m.active[key] = cloneDispatcherRoute(route)
 	return nil
 }
 
-// Deactivate removes the route from the active set and notifies the provider.
+// Deactivate retains the active route on failure so callers can retry.
 func (m *SubscriptionManager) Deactivate(ctx context.Context, route dispatcher.Route) error {
-	_ = ctx
-	key := makeRouteKey(route)
-
 	m.mu.Lock()
-	existing, ok := m.active[key]
-	if ok {
-		delete(m.active, key)
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("deactivate route: %w", err)
 	}
-	m.mu.Unlock()
-
+	key := makeRouteKey(route)
+	existing, ok := m.active[key]
 	if !ok {
 		return nil
 	}
-
 	if m.subscriber != nil {
 		if err := m.subscriber.UnsubscribeRoute(existing); err != nil {
 			return fmt.Errorf("unsubscribe route: %w", err)
 		}
 	}
-
+	delete(m.active, key)
 	return nil
 }
 
@@ -159,39 +131,13 @@ func sameNonFilterConfig(a, b dispatcher.Route) bool {
 	return dispatcher.EqualRoutes(lhs, rhs)
 }
 
-func buildDeltaRoute(base dispatcher.Route, filters []dispatcher.FilterRule) dispatcher.Route {
-	if len(filters) == 0 {
-		var empty dispatcher.Route
-		return empty
-	}
-	route := &dispatcher.Route{
-		Provider: base.Provider,
-		Type:     base.Type,
-		WSTopics: base.WSTopics,
-		RestFns:  base.RestFns,
-		Filters:  filters,
-	}
-	return *route
-}
-
-func mergeRouteState(existing, updated dispatcher.Route) dispatcher.Route {
-	merged := updated
-	if len(merged.WSTopics) == 0 {
-		merged.WSTopics = existing.WSTopics
-	}
-	if len(merged.RestFns) == 0 {
-		merged.RestFns = existing.RestFns
-	}
-	return merged
-}
-
 type routeKey struct {
 	provider string
 	typ      schema.RouteType
 }
 
 func makeRouteKey(route dispatcher.Route) routeKey {
-	provider := strings.ToLower(strings.TrimSpace(route.Provider))
+	provider := strings.TrimSpace(route.Provider)
 	typ := schema.NormalizeRouteType(route.Type)
 	return routeKey{provider: provider, typ: typ}
 }
@@ -207,6 +153,14 @@ func cloneDispatcherRoute(route dispatcher.Route) dispatcher.Route {
 	if len(route.Filters) > 0 {
 		filters := make([]dispatcher.FilterRule, len(route.Filters))
 		copy(filters, route.Filters)
+		for i, filter := range filters {
+			switch values := filter.Value.(type) {
+			case []string:
+				filters[i].Value = append([]string(nil), values...)
+			case []any:
+				filters[i].Value = append([]any(nil), values...)
+			}
+		}
 		cloned.Filters = filters
 	}
 	return cloned

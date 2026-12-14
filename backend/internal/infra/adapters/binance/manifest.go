@@ -50,9 +50,6 @@ func RegisterFactory(reg *provider.Registry) {
 		if recvWindow, ok := durationFromConfig(userCfg, "recv_window"); ok {
 			opts.Config.RecvWindow = recvWindow
 		}
-		if keepAlive, ok := durationFromConfig(userCfg, "user_stream_keepalive"); ok {
-			opts.Config.UserStreamKeepAlive = keepAlive
-		}
 
 		provider := NewProvider(opts)
 		if err := provider.Start(ctx); err != nil {
@@ -60,6 +57,7 @@ func RegisterFactory(reg *provider.Registry) {
 		}
 		return provider, nil
 	}, binanceAdapterMetadata)
+	reg.RegisterWallet(binancePublicMetadata.identifier, []string{"api_key", "api_secret"}, newWallet)
 }
 
 func stringFromConfig(cfg map[string]any, key string) (string, bool) {

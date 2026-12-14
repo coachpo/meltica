@@ -6,7 +6,7 @@ linters:
     - revive
     - nilerr
     - gosec
-    - exhaustruct
+    - exhaustruct_v5
     - exhaustive
     - forbidigo
     - depguard
@@ -19,10 +19,10 @@ linters:
     rules:
       - path: '(.+)_test\.go'
         linters:
-          - exhaustruct
+          - exhaustruct_v5
       - path: '^tests/'
         linters:
-          - exhaustruct
+          - exhaustruct_v5
           - depguard
           - errcheck
           - gosec

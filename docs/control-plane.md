@@ -1,22 +1,109 @@
-# Control-plane contract
+# 控制与恢复契约
 
-> **读取时机**：变更控制面路由、调用方或策略选择与刷新语义前。
-> **适用路径**：`frontend/frontend-api.yaml`、`frontend/src/lib/api/**`、`backend/internal/infra/server/http/**`、`backend/internal/app/lambda/runtime/strategy_modules.go`、`frontend/src/app/strategies/modules/page.tsx`
+> **读取时机**：调整网关控制 API、审批、策略选择与刷新、客户端写入、身份验证或上下文迁移之前
+>
+> **适用路径**：`backend/internal/infra/server/http/**`、`frontend/frontend-api.yaml`、`frontend/src/lib/api/**`、`frontend/src/lib/hooks/**`、`backend/internal/app/lambda/runtime/strategy_modules.go`、`frontend/src/app/library/**`
 
-Use the [wire contract](../frontend/frontend-api.yaml) and [shared terms](glossary.md). A successful write and a change to running state are separate outcomes.
+[OpenAPI](../frontend/frontend-api.yaml) 是请求、响应与状态码的唯一公用描述。[网关路由](../backend/internal/infra/server/http/server.go)执行鉴权和写入前提。这里说明一次操作跨越多次请求时如何判断结果。
 
-## Providers and instances
+## 授权与边界
 
-The [provider API](../backend/internal/infra/server/http/provider_handlers.go) requests startup by default on create and update. Pass `enabled: false` to save without starting. Creation and explicit start schedule startup asynchronously; confirm the provider is running before starting dependent instances. An update replaces the settings, including secrets, before a synchronous restart. Re-enter masked values and check the saved configuration after a failed restart: failure does not undo the edit.
+- 开发环境可不设 Bearer；此时普通写操作也没有令牌保护。未设令牌不会强制试运行：有真实凭据且显式关闭试运行的实例仍可能派单，而人工停单、恢复和手动核对会返回 403。非开发环境必须设置。[Git 来源、快照](strategy-marketplace.md)、Git 名称下的脚本、跨实例订单台账、人工停单/恢复/订单核对和内部划转有额外要求，即使本地开发也不因省略令牌而放开。
+- 以每个操作的 `security` 为准。`[]` 表示读取无需 Bearer，不表示数据可对外公开。模块列表、单项详情与注册表导出允许匿名读取，只有有效授权时才含仓库地址。原文能否匿名读取要看该名称的 `sourceRestricted`。浏览器来源检查独立于 Bearer；被拒绝的读取不代表台账为空。
+- 本机令牌不是交易所权限或访问控制列表。Git 名称下的本地编辑稿也要通过令牌检查才能读取源码。未绑定 Git 来源的本地源码、部分配置和历史读取并非全部私有，包括按实例查询订单与成交、连接余额和仿真报告。部署前保护整个入口及数据库。浏览器来源白名单不能代替身份验证。
+- 操作台按页面会话持有令牌。401 要核对授权，403 要区分来源、未配置身份和未开放能力。不能把“已填写”显示为已通过交易所认证。不要在策略参数、日志、文件名或查询字符串中放凭据。
+- 直接调用创建或更新连接接口时，省略 `enabled` 会请求启动。已有完整凭据时即使没有运行实例也可能建立私有订阅；只保存配置应明确传 `false`。
+- 按名称向[脱敏规则](../backend/internal/domain/schema/settings.go)登记敏感字段；新增此类字段也须同步[客户端](../frontend/src/lib/settings.ts)。脱敏无法识别伪装成普通字段的机密。连接的隐去字段不等于空值：同适配器编辑默认保留，清除要明确选择，换适配器不沿用。
 
-New instances start out stopped. An instance’s strategy identifier, providers and symbol assignments are immutable; updates can restart a running instance. A provider with dependent instances cannot be removed.
+## 可核对的写入
 
-## Revision management
+写操作只接受该动作声明的查询参数，不忽略拼错的预览选项或重复开关。需要正文时发送一个 UTF-8 JSON 对象，结构字段只接受约定的名称和类型；不以 `null` 代表省略或采用默认值。自由配置中的值仍按具体适配器或策略解释。
 
-Upload or update the complete source as specified by the [metadata decision](adr/0001-source-owned-metadata.md). The module determines the write target even on update. A successful upload promotes `latest` on disk and still requires a refresh. Compilation and metadata diagnostics belong to the validation response, not the generic error message.
+对 [OpenAPI](../frontend/frontend-api.yaml) 未声明 `requestBody` 的动作（连接和实例启停、删除、停止任务及模拟撤单等），按路径、约定的查询参数和请求头确定对象，**不填正文**。空对象 `{}` 同样表示执行这个动作，不是预览。额外字段（即使是 `confirm: false`）、错误的对象或多个文档会在操作前被拒绝。不要用附加字段试探真实写入。
 
-The module list is a loaded catalog, not a list of consumers. Query revision usage separately, including stopped instances when checking pins. The registry export pairs the on-disk manifest with live usage; do not install the whole export as a manifest.
+1. **先取版本，再读对象**。对契约要求 `X-Meltica-Revision` 的操作，打开审阅时先取控制版本，再核对定义、连接版本、范围、运行和试运行状态、实际策略哈希及受影响对象。实例创建也要绑定所见连接。编辑期间连接被替换，应重新打开并核对。
+2. **冻结审阅内容**。展示提交对象和影响。提交携带原版本；后台轮询不能替换它。刷新还要带同次核对的清单版本，包括分配标签时显式或默认启用的同步刷新；恢复下单须同时绑定停单版本。Git 登记还要带来源提交、尝试版本、清单版本与确认键。失去原账户核对入口的操作还须审阅[相关连接的划转](transfers.md#更换或移除连接前)。本地上传预览、划转及仿真各自使用对应的确认依据，不能拿控制版本替代。
+3. **按证据处理响应**。428 表示缺少前提，412 表示审阅已过时。先重读、重做比较，不自动换版本重试。409 可能是依赖冲突，也可能是部分操作已经生效。超时或断线不证明未执行。202 表示接受了任务，并不保证连接就绪、归档完整或模拟订单成交。详情或任务状态才是下一步依据。
+4. **更新关联视图**。实例、策略使用情况、连接及余额、订单、风险状态可能同时改变。核对新版本与原请求 ID；令牌变化时清理旧身份的私有读取。以[策略生命周期](strategy-runtime.md)、[订单与风控](order-safety.md)和[内部划转](transfers.md)的不同恢复语义为准。
 
-Moving an alias leaves the previous revision on disk. A tag change can refresh the strategy immediately unless refresh is explicitly disabled. Removing an alias does not remove its revision. Reassign `latest` rather than deleting it; removing the last alias of a revision requires an explicit orphan override.
+### 审阅的有效范围
 
-A targeted refresh reloads the catalog but limits which instance selectors or pins are reconsidered. Empty target lists request a full refresh. A retired result may mean no matching instance, and a successful response does not attest that every restart succeeded. Check instance state after [activation](operations.md#strategy-activation-and-retirement).
+最终点击与发送之间可能还要重新读取依赖和台账。离开原审阅、切换操作对象、离开文档或更换授权后，尚未发送的变更失效。回到相同地址或重新输入相同令牌都不能恢复原确认。保留的草稿只供编辑。切到其他浏览器标签页本身不等于结束本页的审阅；回来时仍要以网关对版本、绑定与新占用的核对为准。
+
+边界是操作台把请求交给浏览器发送的时刻，不是收到 HTTP 回执的时刻。**已经发送的写入不会因离页而撤销，也不自动重发**。离开前没看到回执时，要回到原对象核对。迟到的回应仍可刷新数据，不应关闭新编辑器或改变当前页面。风险页第一次点“停止新单”只打开确认框。操作员在框内确认后立即发送紧急停单，不增加前置查询，不等待其他审阅。再以[回执与重读结果](order-safety.md#如何判断停单是否生效)核对是否已锁存。
+
+### 连接操作回执
+
+创建返回 202 和连接详情，未请求启动时为 `pending`。更新返回 200，未请求启动时为 `stopped`。两者保存设置时都生成新的连接配置版本。请求启动时只能确认 `starting`，不能据此交易。单独启动返回 202，停止成功返回 200，单独启停不换连接配置版本。删除返回原名称与 `removed`。依赖列表含已停止的实例，停用连接不会自动撤单或平仓。
+
+操作台在有连接启动时每 2 秒读取摘要，其余时间每 10 秒读取。摘要失败、暂停或 30 秒没有新读数时，不沿用旧的私有流就绪结论。这是界面新鲜度提示，不是下单阈值。`instrumentRevision` 标识一次标的目录发布；数量没变也可能是新目录，不等于连接配置版本或审阅许可。目录版本、配置版本或运行阶段变化时重读详情。停止后摘要的在线标的数为零，详情可有缓存，不能当作实时目录。详见[实测边界](../backend/docs/gateway-e2e.md#连接目录和状态)。
+
+[多步操作](../backend/internal/infra/server/http/provider_progress.go)中途失败时，先查错误码与 `details.providerChange`，不要重发原请求：
+
+- `409 provider_start_incomplete`：设置已保存，启动未受理。确认名称、新版本和脱敏设置；需要启动时另做一次启动审阅。普通的 409 冲突不代表设置已经保存。
+- `409 provider_stop_incomplete`：`dependents` 表示处理依赖时中断，尚未修改连接；`disconnect` 表示已尝试断连。按原实例 ID 和归属核对是否尝试、实际运行和清理状态。已停止但 `pendingStop` 为真不表示重启意图已持久化。先核对连接和实例，处理确定失败的原因后再重新审阅。
+- 503 中的部分结果只证明已知步骤。若 `startup` 受理丢失确认，原设置仍已保存。后续遇到确定失败也不会清掉先前记录的未决项。优先遵守[存储核对与冻结要求](#回执和配置不一致)。
+
+[操作台](../frontend/src/app/connections)会比较目标、操作、连接配置版本、启停状态、公开设置、是否具有完整凭据和依赖集合，不能据此判断隐藏字段的值。回执缺失或自相矛盾时不报告成功，保留原稿供核对；不同授权不能沿用旧确认。已发出的操作返回可核实的脱敏部分结果时，仍显示其实际影响。背景刷新不得替换审阅对象。
+
+### 浏览器前进与后退
+
+在可取消的同文档历史跳转中，未保存的编辑可能触发浏览器确认。选择留下不发请求。不要把它当作可靠备份：[浏览器会限制取消](https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigateevent-interface)，且[整页离开提示](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)并不覆盖所有返回或关闭方式。**选择留下后，使用编辑器的关闭按钮退出**，再选择继续编辑或明确放弃。连续第二次后退在部分浏览器中可能跳过上一页，见[三引擎实测](control-plane-e2e.md#浏览器历史限制)。
+
+在连接表单未提交时离开，操作台在本标签页内存中短暂保留连接名、适配器和可编辑的公开数字及时长。只在同一授权、同一编辑目标与原配置版本下恢复。改变显式预选或现有连接的适配器不会把另一交易所的设置带回。不会恢复凭据、清除凭据、启动选项或审批。刷新、换授权、放弃或缓存回收后不再可用。重新打开时核对各字段，必需的凭据应重新输入。
+
+### 实例编辑草稿
+
+只在当前标签页的会话存储中尝试保留可解析、已脱敏的实例规格，按编辑目标和预选策略区分。未通过解析的文本、未完成的字段和浏览器拒绝保存的输入不保证恢复。草稿不是审批，重开后要重新核对目标和依赖。实例归属、运行状态、清理状态或定义已变时，旧稿只供查看和复制；关闭不会删除它，也不能应用到同名的新实例。核对旧稿后选择“放弃草稿”，再打开当前实例编辑。实例暂时不可读取时，可展开旧稿；详情恢复后再比较。
+
+### 数字往返
+
+控制 JSON 中不加引号的数字必须保留十进制数值：读入 binary64 后按最短往返形式输出，忽略无意义的前后零和指数写法，不能把非零改成零或小数改成整数。可交换的绝对值不超过 9,007,199,254,740,991。整数边界参考 [RFC 8259 §6](https://www.rfc-editor.org/info/rfc8259/#section-6)，校验是 Meltica 在浏览器与网关间使用的表示约束，不是交易所的风控阈值。超界输入在[网关解码](../backend/internal/infra/jsondoc/decode.go)时返回 400；这同样适用于嵌套设置、导入上下文和仿真参数。
+
+按字段类型传递原始值。数值字段 `priceBandPercent: 0` 明确关闭价格带，`1e-19` 仍为正，`1e-400` 无法表示，不能当成 0。金额、数量上限、原始标识和脚本 `decimal` 等**文本**字段不先转为数字；仍需满足各自的位数、步长和取值限制。若收到精度错误，须修正输入，不可自动取整、改写为 0 或为数值字段添加引号。
+
+## 任务回执
+
+历史下载、连续录制、回测和模拟盘的启动请求可带 `X-Meltica-Launch-ID`，操作台每次生成一个新的小写 UUIDv4。该标识会出现在公开的[任务列表](../backend/internal/app/archive/jobs.go)，只能用作查找线索，不能填凭据、账户或业务标识。网关实际分配的任务 ID 与它不同。仿真在首次可读快照建立后才会出现在列表中。
+
+- 启动回执丢失或格式不对时，按原启动 ID、操作种类、完整市场键、数据流和起止时间在 `GET /markets/jobs` 中查找唯一匹配项。实时时段的两端为 0。找回后按**任务 ID** 打开采集详情或仿真报告；查不到不能认定未启动。
+- 同标的同数据流可有不同批次。用开始时间和短 ID 找行，在详情和停止确认中核对**完整 ID** 与时段。已结束任务的缺口是当时的回执；当前覆盖应重新查询。模拟任务以执行状态为准，公开流仍在接收不等于能撮合。
+- 当前进程保留活动任务和最近结束的 64 项。在此期间重复的启动 ID 会被拒绝。这不是跨重启幂等键。重启或记录移出后，另查实际[本地库存与缺口](markets.md#时间与完整性)或[仿真历史](simulation.md#看图和核对)。
+- 只有在向浏览器交付启动请求时才登记查找依据。原审阅仍在时由当前页面接收结果；离开后收到的回执留在本标签页对应的归档或仿真入口，不会把你带离当前页面。多个批次按各自的启动 ID 核对；打开对应任务或显式清除一项，不会清除其他项。
+- 会话存储只暂存公开查找字段，不保存任务结果、请求正文或授权。刷新后点击“查找原任务”重新匹配；禁用会话存储时只在当前文档内保留。核对前不能将原数据流随同另一批重新提交。清除提示不停止任务。
+
+## 上下文恢复
+
+来源订阅和已登记源码不随上下文导入或导出。上下文是**完整替换**，空数组代表明确清空对应动态定义，缺字段不是“不变”。导出不包括由启动配置提供的基线对象，导入也不能覆盖它们。保留目标依赖的基线连接、适配器和所有固定版本；仅有模块名不足以复现旧定义。备份包含固定哈希时同时保留 `strategy.contract`，没有此字段的旧固定版本按契约 1 核对。重复名称、错误的字段大小写、重复 JSON 键或保留映射键不能静默改写。
+
+- 先导出当前脱敏上下文。在恢复页核对待增加、替换和移除的连接与实例、当前运行项、未结单、风险限额和需重新提供的凭据。连接仍在启动时应等待并刷新比较。最终确认包含本次限额变动和受影响的对象，授权中途失效需重新审阅。界面校验通过不等于网关已接受；同名同适配器可能保留目标网关的原凭据。外部文件不是下单授权。
+- [恢复协调](../backend/internal/app/control/backup.go)校验适配器、范围和策略版本，停止原动态实例后用一个数据库事务提交替换。历史订单引用可能阻止连接删除；删除连接会同时删除该连接的历史余额。恢复前按原连接名核对[划转影响](transfers.md#更换或移除连接前)。相同实例名不强制复用原[订单归属](order-safety.md#实例变化与旧单)。
+- 恢复成功时动态对象处于停止状态，回执不能说明其他操作员随后是否已启动它们。核对当前连接、限额及每个实际版本后再决定是否启动。限额覆盖也约束基线实例，但只作用于当前进程；重启按启动配置加载。停单锁、订单与成交历史、划转台账和未决占用不会被上下文覆盖。
+- [事务提交](../backend/internal/infra/persistence/postgres/store.go)回执丢失时，网关用完整事务 ID 向主库查询 [PostgreSQL 16 的事务结果](https://www.postgresql.org/docs/16/functions-info.html#FUNCTIONS-PG-SNAPSHOT)。确认提交才发布停止的新定义。确认未提交且仍能核实写入权时，才尝试恢复之前运行的实例；仍要查看每项实际运行状态。若停止或重新启用失败，先完成遗留停止并修复依赖。
+
+### 回执和配置不一致
+
+只有 HTTP 200 和单一的 `{"status":"restored"}` 同时成立才是成功回执。直接导出、比较或控制请求发现未决事务时，不等下一次轮询就停止沿用旧快照。使用“重新检查网关”读取当前状态；校验失败的草稿不会随之丢弃。
+
+| 证据 | 应做什么 |
+| --- | --- |
+| HTTP 503，带有效的 `transfer_review_unavailable` | 在停止任何实例前已拒绝本次恢复。恢复划转台账读取后刷新比较，核对最新未决请求；此项拒绝本身不冻结其他操作 |
+| HTTP 500，带有效的 `context_not_applied` 或 `context_resume_failed` | 替换未生效。后者表示至少一个原实例未能重新运行。检查旧定义的运行与停止结果，修复依赖后重新比较。不要复用原确认 |
+| 客户端没有收到明确结果，例如中断、非 200 的成功正文、相互矛盾的字段、其他未识别的 5xx | 不据此判断数据库成功或失败，不重复发送。读取 `GET /control/revision`；若 `contextState` 为 `ready`，检查当前导出、实际连接与实例、风控和订单台账。这只表示当前进程没有未决配置事务，**不是**旧请求的成功凭证。需要变更时重新比较并确认 |
+| HTTP 503 且错误码为 `context_change_unverified`，或 `contextState: change_unverified` | 按返回的 `uncertainInstances`、`uncertainProviders` 定位单项变更。不再接受配置变更、启动、恢复下单或划转 POST，不从可疑快照导出。**其他实例、连接和账户回报可以继续运行**。检查实际状态，必要时明确停单、手动停止或核对旧单。停止可以结束本地执行，但不能用旧定义覆盖未知结果 |
+| HTTP 503 且错误码为 `context_restore_unverified`，或 `contextState: restore_unverified` | 动态连接和实例保持离线，界面只保留进程最后所见定义，不再提供导出。网关拒绝配置写入、启动、恢复下单及划转 POST。仍可查看本地台账，停止资源，发起紧急停单，对仍在运行的连接核对旧单。后两项仍需要原有授权、存储和连接条件；不自动撤单或平仓 |
+| 数据库不可读、事务未结束或无法确定唯一写入者 | 不重试恢复、不依据旧页面启动策略。排除并发网关，等待原事务结束并在主库核对。启动前会检查[事务级互斥锁](https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS)，尚有恢复事务时拒绝载入。保持主库和数据库身份稳定；此机制不为跨集群切换提供一致性证明 |
+
+两种未决都不能复用旧确认。单项写入未核实时，不尝试重启旧策略或补写连接的失败状态。多连接订阅只恢复原运行时订阅，不用此前的路由快照回写数据库。已受理的连接若还在初始化，发布最终状态前要重新核对；没有持久化成功的启动意图不能当成已上线。策略目录或标签部分生效时还要核对 [409 逐项回执](strategy-runtime.md)。人工停单与账户原单核对仍走独立入口，未决配置本身不是停单证明。没有强制清除未决的接口。
+
+在明确获准访问的数据库上只读核对，勿导出连接密钥或任意策略参数。以下是定位字段，不等同于内容全部一致：
+
+```sql
+SELECT alias, adapter_identifier, status FROM providers ORDER BY alias;
+SELECT instance_id, id, strategy_identifier, tag, status,
+       metadata->'strategy'->>'Hash' AS pin,
+       metadata->'strategy'->'Config'->>'dry_run' AS dry_run
+FROM strategy_instances WHERE retired_at IS NULL ORDER BY instance_id;
+```
+
+若仍有 `running` 意图，先核实[启动行为](../backend/docs/operations.md)、基线连接、订单锁及配置。不要把重启当作试探结果的手段。完成核实后重启单一网关加载已落盘定义，重读脱敏配置、交易范围、风险和台账，核对与审阅目标的差异。需要回退定义时重新审阅旧导出；恢复数据按[系统运行手册](operations.md#升级与恢复)执行。

@@ -25,6 +25,8 @@ UPDATE SET
     status = EXCLUDED.status,
     metadata = EXCLUDED.metadata,
     updated_at = NOW()
+WHERE providers.adapter_identifier = EXCLUDED.adapter_identifier
+   OR NOT EXISTS (SELECT 1 FROM orders WHERE orders.provider_id = providers.id)
 RETURNING *;
 
 -- name: GetProviderByAlias :one

@@ -7,9 +7,13 @@ import (
 	"strconv"
 	"strings"
 
-	json "github.com/goccy/go-json"
+	"github.com/coachpo/meltica/internal/domain/schema"
+
+	"github.com/google/uuid"
 
 	"github.com/coachpo/meltica/internal/app/lambda/runtime"
+	"github.com/coachpo/meltica/internal/app/provider"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/infra/config"
 )
@@ -20,6 +24,7 @@ func (s *httpServer) listInstances(w http.ResponseWriter, _ *http.Request) {
 	for _, summary := range instances {
 		responses = append(responses, instanceSummaryResponse{
 			InstanceSummary: summary,
+			Baseline:        s.manager.IsBaseline(summary.ID),
 			Links:           s.buildInstanceLinksFromSummary(summary),
 		})
 	}
@@ -27,19 +32,26 @@ func (s *httpServer) listInstances(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *httpServer) createInstance(w http.ResponseWriter, r *http.Request) {
-	limitRequestBody(w, r)
 	spec, err := decodeInstanceSpec(r)
 	if err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	if _, err := s.manager.Create(spec); err != nil {
+	for _, name := range spec.Providers {
+		if !s.providers.HasProvider(name) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown provider %s", name))
+			return
+		}
+	}
+	snapshot, err := s.manager.Create(spec)
+	if err != nil {
 		s.writeManagerError(w, err)
 		return
 	}
-	snapshot, _ := s.manager.Instance(spec.ID)
+	snapshot.Strategy.Config = schema.RedactConfig(snapshot.Strategy.Config)
 	response := instanceSnapshotResponse{
 		InstanceSnapshot: snapshot,
+		Baseline:         s.manager.IsBaseline(snapshot.ID),
 		Links:            s.buildInstanceLinksFromSnapshot(snapshot),
 	}
 	writeJSON(w, http.StatusCreated, response)
@@ -76,13 +88,14 @@ func (s *httpServer) handleInstanceResource(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusNotFound, "strategy instance not found")
 			return
 		}
+		snapshot.Strategy.Config = schema.RedactConfig(snapshot.Strategy.Config)
 		response := instanceSnapshotResponse{
 			InstanceSnapshot: snapshot,
+			Baseline:         s.manager.IsBaseline(snapshot.ID),
 			Links:            s.buildInstanceLinksFromSnapshot(snapshot),
 		}
 		writeJSON(w, http.StatusOK, response)
 	case http.MethodPut:
-		limitRequestBody(w, r)
 		spec, err := decodeInstanceSpec(r)
 		if err != nil {
 			writeDecodeError(w, err)
@@ -93,17 +106,28 @@ func (s *httpServer) handleInstanceResource(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		spec.ID = id
+		for _, name := range spec.Providers {
+			if !s.providers.HasProvider(name) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown provider %s", name))
+				return
+			}
+		}
 		if err := s.manager.Update(r.Context(), spec); err != nil {
 			s.writeManagerError(w, err)
 			return
 		}
 		snapshot, _ := s.manager.Instance(id)
+		snapshot.Strategy.Config = schema.RedactConfig(snapshot.Strategy.Config)
 		response := instanceSnapshotResponse{
 			InstanceSnapshot: snapshot,
+			Baseline:         s.manager.IsBaseline(snapshot.ID),
 			Links:            s.buildInstanceLinksFromSnapshot(snapshot),
 		}
 		writeJSON(w, http.StatusOK, response)
 	case http.MethodDelete:
+		if !noActionFields(w, r) {
+			return
+		}
 		if err := s.manager.Remove(id); err != nil {
 			s.writeManagerError(w, err)
 			return
@@ -117,8 +141,7 @@ func (s *httpServer) handleInstanceResource(w http.ResponseWriter, r *http.Reque
 func (s *httpServer) handleInstanceAction(w http.ResponseWriter, r *http.Request, id, action string) {
 	switch action {
 	case "start":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, http.MethodPost)
+		if !lifecyclePost(w, r) {
 			return
 		}
 		if s.manager == nil {
@@ -131,8 +154,7 @@ func (s *httpServer) handleInstanceAction(w http.ResponseWriter, r *http.Request
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "id": id, "action": action})
 	case "stop":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, http.MethodPost)
+		if !lifecyclePost(w, r) {
 			return
 		}
 		if s.manager == nil {
@@ -178,6 +200,7 @@ func (s *httpServer) handleInstanceOrders(w http.ResponseWriter, r *http.Request
 	}
 	provider := strings.TrimSpace(values.Get("provider"))
 	records, err := s.orderStore.ListOrders(r.Context(), orderstore.OrderQuery{
+		Offset: 0, OriginID: "", OrderID: "", ArchivedOnly: false, Search: "",
 		StrategyInstance: id,
 		Provider:         provider,
 		States:           states,
@@ -207,7 +230,12 @@ func (s *httpServer) handleInstanceExecutions(w http.ResponseWriter, r *http.Req
 	}
 	provider := strings.TrimSpace(values.Get("provider"))
 	orderID := strings.TrimSpace(values.Get("orderId"))
+	if orderID != "" && (len(orderID) != 36 || uuid.Validate(orderID) != nil) {
+		writeError(w, http.StatusBadRequest, "orderId must be a UUID")
+		return
+	}
 	records, err := s.orderStore.ListExecutions(r.Context(), orderstore.ExecutionQuery{
+		Offset:           0,
 		StrategyInstance: id,
 		Provider:         provider,
 		OrderID:          orderID,
@@ -241,6 +269,12 @@ func parseLimitParam(raw string, fallback int) (int, error) {
 
 func (s *httpServer) writeManagerError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, contextstore.ErrUnverified):
+		s.writeContextUnavailable(w)
+	case errors.Is(err, provider.ErrPersistence):
+		s.writeProviderError(w, err)
+	case errors.Is(err, runtime.ErrPersistence):
+		writeError(w, http.StatusInternalServerError, "instance persistence failed")
 	case errors.Is(err, runtime.ErrInstanceExists):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, runtime.ErrInstanceAlreadyRunning):
@@ -255,37 +289,23 @@ func (s *httpServer) writeManagerError(w http.ResponseWriter, err error) {
 }
 
 func decodeInstanceSpec(r *http.Request) (config.LambdaSpec, error) {
-	defer func() {
-		_ = r.Body.Close()
-	}()
 	var spec config.LambdaSpec
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&spec); err != nil {
-		return spec, fmt.Errorf("decode payload: %w", err)
+	if err := decodeBody(r, &spec, false); err != nil {
+		return spec, err
 	}
-	spec.ID = strings.TrimSpace(spec.ID)
-	spec.Strategy.Normalize()
-	if len(spec.ProviderSymbols) > 0 {
-		symbolSets := make(map[string]config.ProviderSymbols, len(spec.ProviderSymbols))
-		for name, symbolSpec := range spec.ProviderSymbols {
-			trimmed := strings.TrimSpace(name)
-			if trimmed == "" {
-				continue
-			}
-			symbolSpec.Normalize()
-			symbolSets[trimmed] = symbolSpec
-		}
-		spec.ProviderSymbols = symbolSets
+	if spec.Strategy.Config == nil {
+		return spec, fmt.Errorf("strategy.config object required")
 	}
-	spec.RefreshProviders()
+	spec.Strategy.Config = schema.RedactConfig(spec.Strategy.Config)
+	if err := spec.Normalize(); err != nil {
+		return spec, fmt.Errorf("instance scope: %w", err)
+	}
 	if spec.ID == "" {
 		return spec, fmt.Errorf("id required")
 	}
 	if spec.Strategy.Identifier == "" {
 		return spec, fmt.Errorf("strategy required")
 	}
-	if len(spec.AllSymbols()) == 0 {
-		return spec, fmt.Errorf("symbols required")
-	}
+
 	return spec, nil
 }

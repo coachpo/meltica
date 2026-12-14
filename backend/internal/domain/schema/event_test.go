@@ -11,6 +11,11 @@ func TestRouteTypeValidate(t *testing.T) {
 		wantErr bool
 	}{
 		{
+			name:    "uppercase alphanumeric segments",
+			route:   RouteType("DEPTH.L2.500"),
+			wantErr: false,
+		},
+		{
 			name:    "valid simple type",
 			route:   RouteTypeTicker,
 			wantErr: false,

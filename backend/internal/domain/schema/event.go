@@ -83,22 +83,18 @@ func RouteRequiresAuthentication(route RouteType) bool {
 
 // Validate ensures the canonical route name adheres to spec.
 func (r RouteType) Validate() error {
-	normalized := NormalizeRouteType(r)
-	if normalized == "" {
-		return errs.New("schema/canonical-type", errs.CodeInvalid, errs.WithMessage("canonical type required"))
+	invalid := func(message string) error {
+		return fmt.Errorf("route %q: %w", r, errs.New("schema/canonical-type", errs.CodeInvalid, errs.WithMessage(message)))
 	}
-	if normalized != r {
-		return errs.New("schema/canonical-type", errs.CodeInvalid, errs.WithMessage("canonical type must be uppercase alphanumeric"))
+	if r == "" {
+		return invalid("canonical type required")
 	}
-	parts := strings.Split(string(normalized), ".")
-	for _, part := range parts {
+	for part := range strings.SplitSeq(string(r), ".") {
 		if part == "" {
-			return errs.New("schema/canonical-type", errs.CodeInvalid, errs.WithMessage("empty canonical type segment"))
+			return invalid("empty canonical type segment")
 		}
-		for _, ch := range part {
-			if ch < 'A' || ch > 'Z' && (ch < '0' || ch > '9') {
-				return errs.New("schema/canonical-type", errs.CodeInvalid, errs.WithMessage("canonical type must be uppercase alphanumeric"))
-			}
+		if !isUpperAlnum(part) {
+			return invalid("canonical type must be uppercase alphanumeric")
 		}
 	}
 	return nil
@@ -161,7 +157,7 @@ type Unsubscribe struct {
 func ValidateInstrument(symbol string) error {
 	symbol = strings.TrimSpace(symbol)
 	if symbol == "" {
-		return errs.New("schema/instrument", errs.CodeInvalid, errs.WithMessage("instrument required"))
+		return instrumentError("instrument required")
 	}
 	_, err := validateInstrumentSymbol(symbol)
 	return err
@@ -175,6 +171,10 @@ func BuildEventKey(instr string, route RouteType, seq uint64) string {
 // Event represents a canonical event emitted by providers or dispatcher.
 type Event struct {
 	returned       bool
+	Stream         uint64    `json:"-"`
+	Private        uint64    `json:"-"`
+	Replayed       bool      `json:"-"`
+	ConsumerID     string    `json:"-"` // Assigned by the ledger, never trusted from replay.
 	EventID        string    `json:"eventId"`
 	RoutingVersion int       `json:"routingVersion"`
 	Provider       string    `json:"provider"`
@@ -186,11 +186,21 @@ type Event struct {
 	Payload        any       `json:"payload"`
 }
 
+// Signal returns local, non-replayable provenance. A missing event timestamp
+// cannot be made fresh by the time a queued callback is dispatched.
+func (e *Event) Signal() Signal {
+	return Signal{Symbol: e.Symbol, Provider: e.Provider, At: e.IngestTS, Feed: e.Type, Stream: e.Stream, Private: e.Private}
+}
+
 // Reset zeroes the event for pool reuse.
 func (e *Event) Reset() {
 	if e == nil {
 		return
 	}
+	e.Stream = 0
+	e.Private = 0
+	e.Replayed = false
+	e.ConsumerID = ""
 	e.EventID = ""
 	e.RoutingVersion = 0
 	e.Provider = ""
@@ -311,6 +321,18 @@ const (
 	ExecReportStateEXPIRED ExecReportState = "EXPIRED"
 )
 
+// Terminal reports end the order lifecycle and release its reservation.
+func (s ExecReportState) Terminal() bool {
+	switch s {
+	case ExecReportStateFILLED, ExecReportStateCANCELLED, ExecReportStateREJECTED, ExecReportStateEXPIRED:
+		return true
+	case ExecReportStateACK, ExecReportStatePARTIAL:
+		return false
+	default:
+		return false
+	}
+}
+
 // OrderType enumerates order types supported in execution reports.
 type OrderType string
 
@@ -321,8 +343,20 @@ const (
 	OrderTypeMarket OrderType = "Market"
 )
 
-// ExecReportPayload represents state transitions for submitted orders.
+// MatchedFill is an exact component of a cumulative exchange response.
+// Different matches can pay commissions in different currencies.
+type MatchedFill struct {
+	Price    string `json:"price"`
+	Quantity string `json:"quantity"`
+	Fee      string `json:"fee"`
+	FeeAsset string `json:"feeAsset"`
+	TradeID  string `json:"tradeId"`
+}
+
+// ExecReportPayload carries cumulative FilledQuantity and its volume-weighted AvgFillPrice.
 type ExecReportPayload struct {
+	Matches          []MatchedFill   `json:"matches,omitempty"`
+	LastQuantity     string          `json:"lastQuantity,omitempty"`
 	ClientOrderID    string          `json:"clientOrderId"`
 	ExchangeOrderID  string          `json:"exchangeOrderId"`
 	State            ExecReportState `json:"state"`

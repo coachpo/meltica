@@ -3,9 +3,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,11 +16,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/coachpo/meltica/internal/app/archive"
+	"github.com/coachpo/meltica/internal/app/catalog"
 	"github.com/coachpo/meltica/internal/app/dispatcher"
+	"github.com/coachpo/meltica/internal/app/lab"
 	lambdaruntime "github.com/coachpo/meltica/internal/app/lambda/runtime"
+	"github.com/coachpo/meltica/internal/app/ledger"
 	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/app/risk"
-	"github.com/coachpo/meltica/internal/domain/orderstore"
+	"github.com/coachpo/meltica/internal/app/spending"
 	"github.com/coachpo/meltica/internal/domain/outboxstore"
 	"github.com/coachpo/meltica/internal/domain/providerstore"
 	"github.com/coachpo/meltica/internal/domain/schema"
@@ -26,6 +32,8 @@ import (
 	"github.com/coachpo/meltica/internal/infra/adapters"
 	"github.com/coachpo/meltica/internal/infra/bus/eventbus"
 	"github.com/coachpo/meltica/internal/infra/config"
+	"github.com/coachpo/meltica/internal/infra/gitmarket"
+	"github.com/coachpo/meltica/internal/infra/marketdata"
 	"github.com/coachpo/meltica/internal/infra/persistence/migrations"
 	postgresstore "github.com/coachpo/meltica/internal/infra/persistence/postgres"
 	"github.com/coachpo/meltica/internal/infra/pool"
@@ -52,86 +60,65 @@ const (
 	databaseShutdownTimeout      = 5 * time.Second
 )
 
-type gatewayRuntime struct {
-	composeGateway          composeGatewayFunc
-	startAPIServer          startAPIServerFunc
-	performGracefulShutdown gracefulShutdownFunc
-	newShutdownContext      shutdownContextFunc
-}
-
-type composeGatewayFunc func(context.Context, *log.Logger, string, context.CancelFunc) (gatewayComposition, error)
-type startAPIServerFunc func(*conc.WaitGroup, *log.Logger, apiServerStarter)
-type gracefulShutdownFunc func(context.Context, *log.Logger, gracefulShutdownConfig)
-type shutdownContextFunc func() (context.Context, context.CancelFunc)
-
 type gatewayComposition struct {
 	apiServer *http.Server
+	listener  net.Listener
 	lifecycle *conc.WaitGroup
 	shutdown  gracefulShutdownConfig
 }
 
-func defaultGatewayRuntime() gatewayRuntime {
-	return gatewayRuntime{
-		composeGateway:          composeGateway,
-		startAPIServer:          startAPIServer,
-		performGracefulShutdown: performGracefulShutdown,
-		newShutdownContext:      newGatewayShutdownContext,
-	}
-}
-
-func (rt gatewayRuntime) withDefaults() gatewayRuntime {
-	if rt.composeGateway == nil {
-		rt.composeGateway = composeGateway
-	}
-	if rt.startAPIServer == nil {
-		rt.startAPIServer = startAPIServer
-	}
-	if rt.performGracefulShutdown == nil {
-		rt.performGracefulShutdown = performGracefulShutdown
-	}
-	if rt.newShutdownContext == nil {
-		rt.newShutdownContext = newGatewayShutdownContext
-	}
-	return rt
-}
-
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "validate" {
+		os.Exit(validateSource(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	cfgPathFlag := parseFlags()
 	ctx, cancel := newSignalContext()
 	defer cancel()
-
 	logger := newGatewayLogger()
-	if err := runGateway(ctx, cancel, logger, resolveConfigPath(cfgPathFlag), defaultGatewayRuntime()); err != nil {
+	if err := runGateway(ctx, logger, resolveConfigPath(cfgPathFlag)); err != nil {
 		logger.Fatal(err)
 	}
 }
 
-func runGateway(ctx context.Context, cancel context.CancelFunc, logger *log.Logger, cfgPath string, runtime gatewayRuntime) error {
-	if cancel == nil {
-		cancel = func() {}
-	}
-	runtime = runtime.withDefaults()
-
-	composition, err := runtime.composeGateway(ctx, logger, cfgPath, cancel)
+func runGateway(signals context.Context, logger *log.Logger, cfgPath string) error {
+	// On a normal shutdown, drain the HTTP control surface before canceling
+	// the providers and VMs it manages. Initialization itself is cancelable.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(signals))
+	defer cancel()
+	stop := context.AfterFunc(signals, cancel)
+	composition, err := composeGateway(ctx, logger, cfgPath, cancel)
+	stop()
 	if err != nil {
 		return err
 	}
+	return serveGateway(signals, logger, composition)
+}
 
-	runtime.startAPIServer(composition.lifecycle, logger, composition.apiServer)
-	logger.Printf("control API listening on %s", composition.apiServer.Addr)
-
-	logger.Print("gateway started; awaiting shutdown signal")
-	<-ctx.Done()
-	logger.Print("shutdown signal received, initiating graceful shutdown")
-
-	shutdownCtx, shutdownCancel := runtime.newShutdownContext()
-	defer shutdownCancel()
-
-	shutdownStart := time.Now()
-	runtime.performGracefulShutdown(shutdownCtx, logger, composition.shutdown)
-
-	logger.Printf("shutdown completed in %v", time.Since(shutdownStart))
-	return nil
+func serveGateway(signals context.Context, logger *log.Logger, g gatewayComposition) error {
+	finished := make(chan error, 1)
+	g.lifecycle.Go(func() {
+		err := g.apiServer.Serve(g.listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		finished <- err
+	})
+	logger.Printf("control API listening on %s", g.listener.Addr())
+	var serveErr error
+	select {
+	case <-signals.Done():
+		logger.Print("shutdown signal received, initiating graceful shutdown")
+	case err := <-finished:
+		if err != nil {
+			serveErr = fmt.Errorf("serve control API: %w", err)
+		}
+	}
+	shutdownCtx, cancel := newGatewayShutdownContext()
+	defer cancel()
+	started := time.Now()
+	shutdownErr := performGracefulShutdown(shutdownCtx, logger, g.shutdown)
+	logger.Printf("shutdown completed in %v", time.Since(started))
+	return errors.Join(serveErr, shutdownErr)
 }
 
 func newGatewayShutdownContext() (context.Context, context.CancelFunc) {
@@ -143,69 +130,101 @@ func composeGateway(ctx context.Context, logger *log.Logger, cfgPath string, mai
 	if err != nil {
 		return gatewayComposition{}, fmt.Errorf("load config: %w", err)
 	}
-	logger.Printf("configuration loaded: env=%s, providers=%d",
-		appCfg.Environment, len(appCfg.Providers))
-
-	if err := validateStartupRiskConfig(appCfg.Risk); err != nil {
+	logger.Printf("configuration loaded: env=%s, providers=%d", appCfg.Environment, len(appCfg.Providers))
+	limits, err := risk.ParseLimits(appCfg.Risk)
+	if err != nil {
 		return gatewayComposition{}, fmt.Errorf("validate risk config: %w", err)
 	}
-
-	logger.Printf("providers configured: %d", len(appCfg.Providers))
-
+	// Reserve the endpoint before migrations, provider startup or any other
+	// durable writes. Serve takes ownership only after initialization.
+	listen := new(net.ListenConfig)
+	listener, err := listen.Listen(ctx, "tcp", appCfg.APIServer.Addr)
+	if err != nil {
+		return gatewayComposition{}, fmt.Errorf("bind control API: %w", err)
+	}
+	lifecycle := &conc.WaitGroup{}
+	var shutdown gracefulShutdownConfig
+	shutdown.mainCancel = mainCancel
+	shutdown.lifecycle = lifecycle
+	ready := false
+	defer func() {
+		if ready {
+			return
+		}
+		_ = listener.Close()
+		cleanup, cancel := newGatewayShutdownContext()
+		defer cancel()
+		if err := performGracefulShutdown(cleanup, logger, shutdown); err != nil {
+			logger.Printf("startup cleanup: %v", err)
+		}
+	}()
+	tp, err := initTelemetry(ctx, logger, appCfg)
+	if err != nil {
+		return gatewayComposition{}, fmt.Errorf("initialize telemetry: %w", err)
+	}
+	shutdown.telemetry = tp
 	if err := runDatabaseMigrations(ctx, logger, appCfg.Database); err != nil {
 		return gatewayComposition{}, fmt.Errorf("apply database migrations: %w", err)
 	}
-
 	dbPool, err := initDatabase(ctx, logger, appCfg.Database)
 	if err != nil {
 		return gatewayComposition{}, fmt.Errorf("connect database: %w", err)
 	}
-	providerStore := postgresstore.NewProviderStore(dbPool)
-	strategyStore := postgresstore.NewStrategyStore(dbPool)
-	orderStore := postgresstore.NewOrderStore(dbPool)
+	shutdown.dbPool = dbPool
 	outboxStore := postgresstore.NewOutboxStore(dbPool)
-
-	telemetryProvider, err := initTelemetry(ctx, logger, appCfg)
+	controls, err := risk.Open(ctx, limits, postgresstore.NewRiskJournal(dbPool))
 	if err != nil {
-		return gatewayComposition{}, fmt.Errorf("initialize telemetry: %w", err)
+		return gatewayComposition{}, fmt.Errorf("restore risk gate: %w", err)
 	}
-
+	shutdown.gate = controls
+	orderStore := postgresstore.NewOrderStore(dbPool, controls.VerifyWriter)
+	snapshots := postgresstore.NewContextStore(dbPool, controls.VerifyWriter)
+	if err := snapshots.CheckRestoreSettled(ctx); err != nil {
+		return gatewayComposition{}, fmt.Errorf("load context: %w", err)
+	}
+	wallets := spending.New(postgresstore.NewTransferStore(dbPool), controls.PendingIDs, controls.VerifyWriter)
+	accounts := &ledger.Ledger{Orders: orderStore, Risk: controls}
+	if err := accounts.Restore(ctx); err != nil {
+		return gatewayComposition{}, fmt.Errorf("restore accounts: %w", err)
+	}
 	poolMgr, err := buildPoolManager(appCfg.Pools)
 	if err != nil {
 		return gatewayComposition{}, fmt.Errorf("initialise pools: %w", err)
 	}
-
-	lifecycle := &conc.WaitGroup{}
-	bus := newEventBus(appCfg.Eventbus, poolMgr, outboxStore, logger)
+	shutdown.poolMgr = poolMgr
+	bus := newEventBus(appCfg.Eventbus, poolMgr, outboxStore, accounts, logger)
+	shutdown.dataBus = bus
 
 	table := dispatcher.NewTable()
-	providerManager, err := initProviders(ctx, logger, appCfg, poolMgr, table, bus, providerStore)
+	registry := provider.NewRegistry()
+	adapters.RegisterAll(registry)
+	providers := provider.NewManager(ctx, registry, poolMgr, bus, table, logger, provider.WithPersistence(snapshots), provider.WithAccountLoss(controls.Interrupt))
+	lifecycle.Go(func() { <-ctx.Done(); providers.Wait() })
+	registrar := dispatcher.NewRegistrar(table, providers)
+	manager, err := lambdaruntime.NewManager(ctx, appCfg, bus, poolMgr, providers, logger, registrar,
+		lambdaruntime.WithStrategyStore(snapshots), lambdaruntime.WithLedger(accounts, wallets))
 	if err != nil {
-		return gatewayComposition{}, fmt.Errorf("initialise providers: %w", err)
+		return gatewayComposition{}, fmt.Errorf("initialise strategy manager: %w", err)
 	}
-
-	registrar := dispatcher.NewRegistrar(table, providerManager)
-
-	lambdaManager, err := startLambdaManager(ctx, appCfg, bus, poolMgr, providerManager, registrar, logger, strategyStore, orderStore)
-	if err != nil {
-		return gatewayComposition{}, fmt.Errorf("initialise lambdas: %w", err)
+	lifecycle.Go(func() { <-ctx.Done(); manager.Wait() })
+	if err := restoreRuntime(ctx, appCfg, providers, manager, snapshots, snapshots); err != nil {
+		return gatewayComposition{}, fmt.Errorf("restore runtime: %w", err)
 	}
-	logger.Printf("strategy instances registered: %d", len(lambdaManager.Instances()))
+	logger.Printf("strategy instances registered: %d", len(manager.Instances()))
 
-	apiServer := buildAPIServer(appCfg, lambdaManager, providerManager, orderStore)
-	return gatewayComposition{
-		apiServer: apiServer,
-		lifecycle: lifecycle,
-		shutdown: gracefulShutdownConfig{
-			server:     apiServer,
-			mainCancel: mainCancel,
-			lifecycle:  lifecycle,
-			dataBus:    bus,
-			poolMgr:    poolMgr,
-			telemetry:  telemetryProvider,
-			dbPool:     dbPool,
-		},
-	}, nil
+	jobs := archive.NewJobs(ctx)
+	lifecycle.Go(func() { <-ctx.Done(); jobs.Close() })
+	data := archive.New(postgresstore.NewMarketStore(dbPool), marketdata.New())
+	simulator := lab.New(data, postgresstore.NewSimulationStore(dbPool), manager.ResolveStrategySelector)
+	apiServer := buildAPIServer(appCfg, httpserver.Services{
+		Instances: manager, Providers: providers, Orders: orderStore, Snapshots: snapshots,
+		Sources: catalog.New(snapshots, gitmarket.Fetcher{ConfigFile: appCfg.Strategies.MarketplaceGitConfig}),
+		Markets: data, Jobs: jobs, Lab: simulator, Transfers: wallets,
+	})
+	apiServer.BaseContext = func(net.Listener) context.Context { return ctx }
+	shutdown.server = apiServer
+	ready = true
+	return gatewayComposition{apiServer: apiServer, listener: listener, lifecycle: lifecycle, shutdown: shutdown}, nil
 }
 
 func parseFlags() string {
@@ -222,34 +241,6 @@ func newGatewayLogger() *log.Logger {
 	return log.New(os.Stdout, gatewayLoggerPrefix, log.LstdFlags|log.Lmicroseconds)
 }
 
-func validateStartupRiskConfig(cfg config.RiskConfig) error {
-	_, err := risk.ParseLimits(riskLimitsConfigFromConfig(cfg))
-	if err != nil {
-		return fmt.Errorf("validate startup risk config: %w", err)
-	}
-	return nil
-}
-
-func riskLimitsConfigFromConfig(cfg config.RiskConfig) risk.LimitsConfig {
-	return risk.LimitsConfig{
-		MaxPositionSize:     cfg.MaxPositionSize,
-		MaxNotionalValue:    cfg.MaxNotionalValue,
-		NotionalCurrency:    cfg.NotionalCurrency,
-		OrderThrottle:       cfg.OrderThrottle,
-		OrderBurst:          cfg.OrderBurst,
-		MaxConcurrentOrders: cfg.MaxConcurrentOrders,
-		PriceBandPercent:    cfg.PriceBandPercent,
-		AllowedOrderTypes:   cfg.AllowedOrderTypes,
-		KillSwitchEnabled:   cfg.KillSwitchEnabled,
-		MaxRiskBreaches:     cfg.MaxRiskBreaches,
-		CircuitBreaker: risk.CircuitBreakerConfig{
-			Enabled:   cfg.CircuitBreaker.Enabled,
-			Threshold: cfg.CircuitBreaker.Threshold,
-			Cooldown:  cfg.CircuitBreaker.Cooldown,
-		},
-	}
-}
-
 func initTelemetry(ctx context.Context, logger *log.Logger, appCfg config.AppConfig) (*telemetry.Provider, error) {
 	telemetryCfg := telemetry.DefaultConfig()
 	if appCfg.Telemetry.OTLPEndpoint != "" {
@@ -260,7 +251,7 @@ func initTelemetry(ctx context.Context, logger *log.Logger, appCfg config.AppCon
 	}
 	telemetryCfg.Environment = string(appCfg.Environment)
 	telemetryCfg.OTLPInsecure = appCfg.Telemetry.OTLPInsecure
-	telemetryCfg.EnableMetrics = appCfg.Telemetry.EnableMetrics
+	telemetryCfg.Enabled = telemetryCfg.Enabled && appCfg.Telemetry.EnableMetrics
 
 	provider, err := telemetry.NewProvider(ctx, telemetryCfg)
 	if err != nil {
@@ -268,7 +259,7 @@ func initTelemetry(ctx context.Context, logger *log.Logger, appCfg config.AppCon
 	}
 
 	if telemetryCfg.Enabled {
-		logger.Printf("telemetry initialized: endpoint=%s, service=%s", telemetryCfg.OTLPEndpoint, telemetryCfg.ServiceName)
+		logger.Printf("telemetry initialized: service=%s", telemetryCfg.ServiceName)
 	} else {
 		logger.Printf("telemetry disabled")
 	}
@@ -325,7 +316,7 @@ func buildPoolManager(cfg config.PoolConfig) (*pool.PoolManager, error) {
 	return manager, nil
 }
 
-func newEventBus(cfg config.EventbusConfig, pools *pool.PoolManager, outbox outboxstore.Store, logger *log.Logger) eventbus.Bus {
+func newEventBus(cfg config.EventbusConfig, pools *pool.PoolManager, outbox outboxstore.Store, accounts *ledger.Ledger, logger *log.Logger) eventbus.Bus {
 	memoryBus := eventbus.NewMemoryBus(eventbus.MemoryConfig{
 		BufferSize:               cfg.BufferSize,
 		FanoutWorkers:            cfg.FanoutWorkerCount(),
@@ -336,116 +327,91 @@ func newEventBus(cfg config.EventbusConfig, pools *pool.PoolManager, outbox outb
 		memoryBus,
 		outbox,
 		eventbus.WithDurableLogger(logger),
+		eventbus.WithProjection(accounts.Apply),
 		eventbus.WithDurablePoolManager(pools),
 		eventbus.WithExtensionPayloadCapBytes(cfg.ExtensionPayloadCapBytes),
 	)
 }
 
-func initProviders(ctx context.Context, logger *log.Logger, appCfg config.AppConfig, poolMgr *pool.PoolManager, table *dispatcher.Table, bus eventbus.Bus, store providerstore.Store) (*provider.Manager, error) {
-	registry := provider.NewRegistry()
-	adapters.RegisterAll(registry)
-
-	opts := []provider.Option{}
-	if store != nil {
-		opts = append(opts, provider.WithPersistence(store))
-	}
-	manager := provider.NewManager(registry, poolMgr, bus, table, logger, opts...)
-	manager.SetLifecycleContext(ctx)
-	restoreProviderSnapshots(ctx, logger, store, manager)
-	specs, err := config.BuildProviderSpecs(appCfg.Providers)
+// Validate both persisted catalogs before opening any provider connection
+// or activating a strategy. A stable alias cannot change venues at boot.
+func restoreRuntime(ctx context.Context, cfg config.AppConfig, providers *provider.Manager, manager *lambdaruntime.Manager, connections providerstore.Store, instances strategystore.Store) error {
+	snapshots, err := connections.LoadProviders(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("build provider specs: %w", err)
+		return fmt.Errorf("load provider snapshots: %w", err)
 	}
-	started := 0
-	for _, spec := range specs {
-		if manager.HasProvider(spec.Name) {
-			if _, err := manager.Update(ctx, spec, true); err != nil {
-				return nil, fmt.Errorf("update provider %s: %w", spec.Name, err)
+	known := make(map[string]string)
+	for _, item := range snapshots {
+		if !providers.Registry().HasAdapter(item.Adapter) {
+			return fmt.Errorf("provider %s: unknown persisted adapter %s", item.Name, item.Adapter)
+		}
+		if err := providers.Restore(item); err != nil {
+			return fmt.Errorf("restore provider %s: %w", item.Name, err)
+		}
+		known[item.Name] = item.Adapter
+	}
+	configured, err := config.BuildProviderSpecs(cfg.Providers)
+	if err != nil {
+		return fmt.Errorf("build provider specs: %w", err)
+	}
+	for _, spec := range configured {
+		if err := provider.ValidateSpec(spec); err != nil {
+			return fmt.Errorf("configured provider: %w", err)
+		}
+		if !providers.Registry().HasAdapter(spec.Adapter) {
+			return fmt.Errorf("provider %s: unknown adapter %s", spec.Name, spec.Adapter)
+		}
+		for name, adapter := range known {
+			if strings.EqualFold(name, spec.Name) && (name != spec.Name || adapter != spec.Adapter) {
+				return fmt.Errorf("configured provider %s conflicts with persisted name or adapter; use a distinct name", spec.Name)
 			}
-		} else {
-			if _, err := manager.Create(ctx, spec, true); err != nil {
-				return nil, fmt.Errorf("create provider %s: %w", spec.Name, err)
+		}
+		known[spec.Name] = spec.Adapter
+	}
+	stored, err := instances.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("load strategy snapshots: %w", err)
+	}
+	var resume []string
+	for _, item := range stored {
+		for name := range item.ProviderSymbols {
+			if _, ok := known[name]; !ok {
+				return fmt.Errorf("strategy %s: unknown persisted provider %s", item.ID, name)
 			}
 		}
-		started++
-	}
-	if started > 0 {
-		logger.Printf("providers started: %d", len(manager.Providers()))
-	} else {
-		logger.Printf("no providers configured; skipping provider startup")
-	}
-
-	return manager, nil
-}
-
-func restoreProviderSnapshots(ctx context.Context, logger *log.Logger, store providerstore.Store, manager *provider.Manager) {
-	if store == nil || manager == nil {
-		return
-	}
-	snapshots, err := store.LoadProviders(ctx)
-	if err != nil {
-		if logger != nil {
-			logger.Printf("provider persistence load failed: %v", err)
+		if err := manager.RestoreSnapshot(item); err != nil {
+			return fmt.Errorf("strategy %s: %w", item.ID, err)
 		}
-		return
-	}
-	if len(snapshots) == 0 {
-		return
-	}
-	for _, snapshot := range snapshots {
-		manager.Restore(snapshot)
-	}
-	if logger != nil {
-		logger.Printf("provider snapshots restored: %d", len(snapshots))
-	}
-}
-
-func restoreStrategySnapshots(ctx context.Context, logger *log.Logger, store strategystore.Store, manager *lambdaruntime.Manager) {
-	if store == nil || manager == nil {
-		return
-	}
-	snapshots, err := store.Load(ctx)
-	if err != nil {
-		if logger != nil {
-			logger.Printf("strategy persistence load failed: %v", err)
+		if item.Running {
+			resume = append(resume, item.ID)
 		}
-		return
 	}
-	if len(snapshots) == 0 {
-		return
+	for _, spec := range configured {
+		apply := providers.Create
+		if providers.HasProvider(spec.Name) {
+			apply = providers.Update
+		}
+		if _, err := apply(ctx, spec, true); err != nil {
+			return fmt.Errorf("start configured provider %s: %w", spec.Name, err)
+		}
 	}
-	for _, snapshot := range snapshots {
-		manager.RestoreSnapshot(ctx, snapshot)
+	if err := manager.Resume(ctx, resume, providers.ReconcileRestoredRoutes); err != nil {
+		return fmt.Errorf("resume strategies: %w", err)
 	}
-	if logger != nil {
-		logger.Printf("strategy snapshots restored: %d", len(snapshots))
-	}
+	return nil
 }
 
-func startLambdaManager(ctx context.Context, appCfg config.AppConfig, bus eventbus.Bus, poolMgr *pool.PoolManager, providers *provider.Manager, registrar lambdaruntime.RouteRegistrar, logger *log.Logger, strategyStore strategystore.Store, orderStore orderstore.Store) (*lambdaruntime.Manager, error) {
-	manager, err := lambdaruntime.NewManager(appCfg, bus, poolMgr, providers, logger, registrar,
-		lambdaruntime.WithStrategyStore(strategyStore),
-		lambdaruntime.WithOrderStore(orderStore),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("init lambda manager: %w", err)
-	}
-	manager.SetLifecycleContext(ctx)
-	restoreStrategySnapshots(ctx, logger, strategyStore, manager)
-	return manager, nil
-}
-
-func buildAPIServer(appCfg config.AppConfig, lambdaManager *lambdaruntime.Manager, providerManager *provider.Manager, orderStore orderstore.Store) *http.Server {
-	handler := httpserver.NewHandler(appCfg, lambdaManager, providerManager, orderStore)
+func buildAPIServer(appCfg config.AppConfig, services httpserver.Services) *http.Server {
+	handler := httpserver.NewHandler(appCfg, services)
 
 	return &http.Server{
 		Addr:                         appCfg.APIServer.Addr,
 		Handler:                      handler,
 		DisableGeneralOptionsHandler: false,
 		TLSConfig:                    nil,
-		ReadTimeout:                  0,
+		ReadTimeout:                  30 * time.Second,
 		WriteTimeout:                 0,
-		IdleTimeout:                  0,
+		IdleTimeout:                  90 * time.Second,
 		MaxHeaderBytes:               0,
 		TLSNextProto:                 nil,
 		ConnState:                    nil,
@@ -456,18 +422,6 @@ func buildAPIServer(appCfg config.AppConfig, lambdaManager *lambdaruntime.Manage
 		Protocols:                    nil,
 		ReadHeaderTimeout:            controlReadHeaderTimeout,
 	}
-}
-
-type apiServerStarter interface {
-	ListenAndServe() error
-}
-
-func startAPIServer(lifecycle *conc.WaitGroup, logger *log.Logger, server apiServerStarter) {
-	lifecycle.Go(func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Printf("control server: %v", err)
-		}
-	})
 }
 
 type gracefulServer interface {
@@ -495,6 +449,7 @@ type databaseCloser interface {
 }
 
 type gracefulShutdownConfig struct {
+	gate       *risk.Manager
 	server     gracefulServer
 	mainCancel context.CancelFunc
 	lifecycle  lifecycleWaiter
@@ -504,12 +459,14 @@ type gracefulShutdownConfig struct {
 	dbPool     databaseCloser
 }
 
-func performGracefulShutdown(ctx context.Context, logger *log.Logger, cfg gracefulShutdownConfig) {
+func performGracefulShutdown(ctx context.Context, logger *log.Logger, cfg gracefulShutdownConfig) error {
+	var failures error
 	shutdownStep := func(name string, timeout time.Duration, fn func(context.Context) error) {
 		stepCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		logger.Printf("shutdown: %s...", name)
 		if err := fn(stepCtx); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("%s: %w", name, err))
 			logger.Printf("shutdown: %s failed: %v", name, err)
 		} else {
 			logger.Printf("shutdown: %s completed", name)
@@ -528,43 +485,20 @@ func performGracefulShutdown(ctx context.Context, logger *log.Logger, cfg gracef
 	}
 
 	if cfg.lifecycle != nil {
-		shutdownStep("waiting for lifecycle goroutines", lifecycleShutdownTimeout, func(stepCtx context.Context) error {
-			done := make(chan struct{})
-			go func() {
-				cfg.lifecycle.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-				return nil
-			case <-stepCtx.Done():
-				return fmt.Errorf("timeout waiting for goroutines: %w", stepCtx.Err())
-			}
-		})
+		shutdownStep("waiting for lifecycle goroutines", lifecycleShutdownTimeout, bounded(cfg.lifecycle.Wait))
 	}
-
 	if cfg.dataBus != nil {
-		shutdownStep("closing data bus", dataBusShutdownTimeout, func(stepCtx context.Context) error {
-			done := make(chan struct{})
-			go func() {
-				cfg.dataBus.Close()
-				close(done)
-			}()
-			select {
-			case <-done:
-				return nil
-			case <-stepCtx.Done():
-				return stepCtx.Err()
-			}
-		})
+		shutdownStep("closing data bus", dataBusShutdownTimeout, bounded(cfg.dataBus.Close))
 	}
-
 	if cfg.poolMgr != nil {
 		shutdownStep("shutting down pool manager", poolManagerShutdownTimeout, func(stepCtx context.Context) error {
 			return cfg.poolMgr.Shutdown(stepCtx)
 		})
 	}
 
+	if cfg.gate != nil {
+		shutdownStep("checkpointing order gate", databaseShutdownTimeout, func(stepCtx context.Context) error { return cfg.gate.Close(stepCtx, failures == nil) })
+	}
 	if cfg.telemetry != nil {
 		shutdownStep("shutting down telemetry", telemetryShutdownTimeout, func(stepCtx context.Context) error {
 			return cfg.telemetry.Shutdown(stepCtx)
@@ -572,10 +506,21 @@ func performGracefulShutdown(ctx context.Context, logger *log.Logger, cfg gracef
 	}
 
 	if cfg.dbPool != nil {
-		shutdownStep("closing database pool", databaseShutdownTimeout, func(context.Context) error {
-			cfg.dbPool.Close()
+		shutdownStep("closing database pool", databaseShutdownTimeout, bounded(cfg.dbPool.Close))
+	}
+	return failures
+}
+
+func bounded(fn func()) func(context.Context) error {
+	return func(ctx context.Context) error {
+		done := make(chan struct{})
+		go func() { defer close(done); fn() }()
+		select {
+		case <-done:
 			return nil
-		})
+		case <-ctx.Done():
+			return fmt.Errorf("shutdown timeout: %w", ctx.Err())
+		}
 	}
 }
 

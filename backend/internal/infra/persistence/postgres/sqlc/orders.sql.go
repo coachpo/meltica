@@ -11,39 +11,57 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getOrderByClientID = `-- name: GetOrderByClientID :one
-SELECT id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at FROM orders
-WHERE provider_id = $1::bigint AND client_order_id = $2::text
+const armOrder = `-- name: ArmOrder :execrows
+UPDATE orders
+SET metadata = metadata - 'awaitingDispatch', updated_at = NOW()
+WHERE id = CAST($1::text AS uuid) AND owner_key = $2::text
+    AND state = 'PENDING' AND metadata ? 'awaitingDispatch'
 `
 
-type GetOrderByClientIDParams struct {
-	ProviderID    int64  `db:"provider_id" json:"provider_id"`
-	ClientOrderID string `db:"client_order_id" json:"client_order_id"`
+type ArmOrderParams struct {
+	ID       string `db:"id" json:"id"`
+	OwnerKey string `db:"owner_key" json:"owner_key"`
 }
 
-func (q *Queries) GetOrderByClientID(ctx context.Context, arg GetOrderByClientIDParams) (Order, error) {
-	row := q.db.QueryRow(ctx, getOrderByClientID, arg.ProviderID, arg.ClientOrderID)
-	var i Order
-	err := row.Scan(
-		&i.ID,
-		&i.ProviderID,
-		&i.StrategyInstanceID,
-		&i.ClientOrderID,
-		&i.Instrument,
-		&i.Side,
-		&i.OrderType,
-		&i.Quantity,
-		&i.Price,
-		&i.State,
-		&i.ExternalOrderRef,
-		&i.PlacedAt,
-		&i.AcknowledgedAt,
-		&i.CompletedAt,
-		&i.Metadata,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+func (q *Queries) ArmOrder(ctx context.Context, arg ArmOrderParams) (int64, error) {
+	result, err := q.db.Exec(ctx, armOrder, arg.ID, arg.OwnerKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const bindOrderReceipt = `-- name: BindOrderReceipt :execrows
+UPDATE orders AS o
+SET external_order_ref = $1::text, updated_at = NOW()
+FROM providers p
+WHERE o.provider_id = p.id AND p.alias = $2::text
+    AND o.instrument = $3::text AND o.client_order_id = $4::text
+    AND o.owner_key = $5::text AND o.state = 'PENDING'
+    AND NOT (o.metadata ? 'awaitingDispatch')
+    AND (o.external_order_ref IS NULL OR o.external_order_ref = $1::text)
+`
+
+type BindOrderReceiptParams struct {
+	ExternalRef   string `db:"external_ref" json:"external_ref"`
+	ProviderAlias string `db:"provider_alias" json:"provider_alias"`
+	Instrument    string `db:"instrument" json:"instrument"`
+	ClientID      string `db:"client_id" json:"client_id"`
+	OwnerKey      string `db:"owner_key" json:"owner_key"`
+}
+
+func (q *Queries) BindOrderReceipt(ctx context.Context, arg BindOrderReceiptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, bindOrderReceipt,
+		arg.ExternalRef,
+		arg.ProviderAlias,
+		arg.Instrument,
+		arg.ClientID,
+		arg.OwnerKey,
 	)
-	return i, err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const insertOrder = `-- name: InsertOrder :one
@@ -52,6 +70,7 @@ INSERT INTO orders (
     provider_id,
     strategy_instance_id,
     client_order_id,
+    owner_key,
     instrument,
     side,
     order_type,
@@ -72,17 +91,18 @@ VALUES (
     $5::text,
     $6::text,
     $7::text,
-    $8::numeric,
+    $8::text,
     $9::numeric,
-    $10::text,
+    $10::numeric,
     $11::text,
-    COALESCE($12::timestamptz, NOW()),
-    $13::timestamptz,
+    $12::text,
+    COALESCE($13::timestamptz, NOW()),
     $14::timestamptz,
-    COALESCE($15::jsonb, '{}'::jsonb)
+    $15::timestamptz,
+    COALESCE($16::jsonb, '{}'::jsonb)
 )
 ON CONFLICT (id) DO NOTHING
-RETURNING id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at
+RETURNING id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at, owner_key
 `
 
 type InsertOrderParams struct {
@@ -90,6 +110,7 @@ type InsertOrderParams struct {
 	ProviderID         int64              `db:"provider_id" json:"provider_id"`
 	StrategyInstanceID pgtype.UUID        `db:"strategy_instance_id" json:"strategy_instance_id"`
 	ClientOrderID      string             `db:"client_order_id" json:"client_order_id"`
+	OwnerKey           string             `db:"owner_key" json:"owner_key"`
 	Instrument         string             `db:"instrument" json:"instrument"`
 	Side               string             `db:"side" json:"side"`
 	OrderType          string             `db:"order_type" json:"order_type"`
@@ -109,6 +130,7 @@ func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) (Order
 		arg.ProviderID,
 		arg.StrategyInstanceID,
 		arg.ClientOrderID,
+		arg.OwnerKey,
 		arg.Instrument,
 		arg.Side,
 		arg.OrderType,
@@ -140,13 +162,126 @@ func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) (Order
 		&i.Metadata,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.OwnerKey,
 	)
 	return i, err
+}
+
+const listExecutedPositions = `-- name: ListExecutedPositions :many
+SELECT o.instrument,
+       SUM(CASE WHEN upper(o.side) = 'SELL' THEN -e.fill_quantity ELSE e.fill_quantity END)::text AS quantity
+FROM executions e JOIN orders o ON o.id = e.order_id
+GROUP BY o.instrument
+`
+
+type ListExecutedPositionsRow struct {
+	Instrument string `db:"instrument" json:"instrument"`
+	Quantity   string `db:"quantity" json:"quantity"`
+}
+
+func (q *Queries) ListExecutedPositions(ctx context.Context) ([]ListExecutedPositionsRow, error) {
+	rows, err := q.db.Query(ctx, listExecutedPositions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListExecutedPositionsRow
+	for rows.Next() {
+		var i ListExecutedPositionsRow
+		if err := rows.Scan(&i.Instrument, &i.Quantity); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenOrders = `-- name: ListOpenOrders :many
+SELECT p.alias, COALESCE(si.instance_id, '')::text AS instance_id,
+       COALESCE(si.id::text, '')::text AS origin_id,
+       o.client_order_id, o.owner_key, o.state, o.order_type,
+       (o.metadata ? 'localRejection')::boolean AS local_rejection,
+       (o.metadata ? 'awaitingDispatch')::boolean AS awaiting_dispatch,
+       COALESCE(o.external_order_ref, '')::text AS external_ref,
+       o.instrument, o.side, o.quantity::text AS quantity,
+       COALESCE(o.price::text, o.metadata->>'reservationPrice', '')::text AS price,
+       COALESCE(o.metadata->>'filledQuantity', '0')::text AS filled,
+       COALESCE(o.metadata->>'avgFillPrice', '')::text AS average,
+       COALESCE(o.metadata->'fillBoundaries', '{}'::jsonb)::jsonb AS boundaries
+FROM orders o
+JOIN providers p ON p.id = o.provider_id
+LEFT JOIN strategy_instances si ON si.id = o.strategy_instance_id
+WHERE o.state IN ('PENDING','ACK','PARTIAL') OR o.client_order_id = ANY($1::text[])
+ORDER BY o.placed_at, o.client_order_id
+`
+
+type ListOpenOrdersRow struct {
+	Alias            string `db:"alias" json:"alias"`
+	InstanceID       string `db:"instance_id" json:"instance_id"`
+	OriginID         string `db:"origin_id" json:"origin_id"`
+	ClientOrderID    string `db:"client_order_id" json:"client_order_id"`
+	OwnerKey         string `db:"owner_key" json:"owner_key"`
+	State            string `db:"state" json:"state"`
+	OrderType        string `db:"order_type" json:"order_type"`
+	LocalRejection   bool   `db:"local_rejection" json:"local_rejection"`
+	AwaitingDispatch bool   `db:"awaiting_dispatch" json:"awaiting_dispatch"`
+	ExternalRef      string `db:"external_ref" json:"external_ref"`
+	Instrument       string `db:"instrument" json:"instrument"`
+	Side             string `db:"side" json:"side"`
+	Quantity         string `db:"quantity" json:"quantity"`
+	Price            string `db:"price" json:"price"`
+	Filled           string `db:"filled" json:"filled"`
+	Average          string `db:"average" json:"average"`
+	Boundaries       []byte `db:"boundaries" json:"boundaries"`
+}
+
+func (q *Queries) ListOpenOrders(ctx context.Context, pending []string) ([]ListOpenOrdersRow, error) {
+	rows, err := q.db.Query(ctx, listOpenOrders, pending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenOrdersRow
+	for rows.Next() {
+		var i ListOpenOrdersRow
+		if err := rows.Scan(
+			&i.Alias,
+			&i.InstanceID,
+			&i.OriginID,
+			&i.ClientOrderID,
+			&i.OwnerKey,
+			&i.State,
+			&i.OrderType,
+			&i.LocalRejection,
+			&i.AwaitingDispatch,
+			&i.ExternalRef,
+			&i.Instrument,
+			&i.Side,
+			&i.Quantity,
+			&i.Price,
+			&i.Filled,
+			&i.Average,
+			&i.Boundaries,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listOrders = `-- name: ListOrders :many
 SELECT
     o.id::text AS order_id,
+    COALESCE(si.id::text, '')::text AS origin_id, si.retired_at,
+    COALESCE(si.strategy_identifier, '')::text AS strategy,
+    COALESCE(si.metadata->'strategy'->>'Hash', '')::text AS strategy_hash,
     p.alias AS provider_alias,
     COALESCE(si.instance_id, '') AS strategy_instance_id,
     o.client_order_id,
@@ -171,7 +306,7 @@ JOIN providers p ON p.id = o.provider_id
 LEFT JOIN strategy_instances si ON si.id = o.strategy_instance_id
 WHERE (
     $1::text IS NULL
-    OR COALESCE(si.instance_id, '') = $1::text
+    OR (si.instance_id = $1::text AND si.retired_at IS NULL)
 ) AND (
     $2::text IS NULL
     OR p.alias = $2::text
@@ -179,19 +314,32 @@ WHERE (
     $3::text[] IS NULL
     OR o.state = ANY($3::text[])
 )
-ORDER BY o.placed_at DESC
-LIMIT $4::int
+AND ($4::uuid IS NULL OR si.id = $4::uuid)
+AND ($5::uuid IS NULL OR o.id = $5::uuid)
+AND (NOT $6::boolean OR si.retired_at IS NOT NULL)
+AND ($7::text = '' OR strpos(lower(concat_ws(' ', si.instance_id, si.strategy_identifier, o.instrument, p.alias, o.id, o.external_order_ref, o.client_order_id)), lower($7::text)) > 0)
+ORDER BY o.placed_at DESC, o.id DESC
+LIMIT $9::int OFFSET $8::int
 `
 
 type ListOrdersParams struct {
 	StrategyInstance pgtype.Text `db:"strategy_instance" json:"strategy_instance"`
 	ProviderAlias    pgtype.Text `db:"provider_alias" json:"provider_alias"`
 	States           []string    `db:"states" json:"states"`
+	OriginID         pgtype.UUID `db:"origin_id" json:"origin_id"`
+	OrderID          pgtype.UUID `db:"order_id" json:"order_id"`
+	ArchivedOnly     bool        `db:"archived_only" json:"archived_only"`
+	Search           string      `db:"search" json:"search"`
+	SkipRows         int32       `db:"skip_rows" json:"skip_rows"`
 	Limit            int32       `db:"limit" json:"limit"`
 }
 
 type ListOrdersRow struct {
 	OrderID            string             `db:"order_id" json:"order_id"`
+	OriginID           string             `db:"origin_id" json:"origin_id"`
+	RetiredAt          pgtype.Timestamptz `db:"retired_at" json:"retired_at"`
+	Strategy           string             `db:"strategy" json:"strategy"`
+	StrategyHash       string             `db:"strategy_hash" json:"strategy_hash"`
 	ProviderAlias      string             `db:"provider_alias" json:"provider_alias"`
 	StrategyInstanceID string             `db:"strategy_instance_id" json:"strategy_instance_id"`
 	ClientOrderID      string             `db:"client_order_id" json:"client_order_id"`
@@ -215,6 +363,11 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]ListO
 		arg.StrategyInstance,
 		arg.ProviderAlias,
 		arg.States,
+		arg.OriginID,
+		arg.OrderID,
+		arg.ArchivedOnly,
+		arg.Search,
+		arg.SkipRows,
 		arg.Limit,
 	)
 	if err != nil {
@@ -226,6 +379,10 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]ListO
 		var i ListOrdersRow
 		if err := rows.Scan(
 			&i.OrderID,
+			&i.OriginID,
+			&i.RetiredAt,
+			&i.Strategy,
+			&i.StrategyHash,
 			&i.ProviderAlias,
 			&i.StrategyInstanceID,
 			&i.ClientOrderID,
@@ -253,84 +410,116 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]ListO
 	return items, nil
 }
 
-const listOrdersByProvider = `-- name: ListOrdersByProvider :many
-SELECT id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at FROM orders
-WHERE provider_id = $1::bigint
-ORDER BY placed_at DESC
-LIMIT $3::int OFFSET $2::int
+const lockOrder = `-- name: LockOrder :one
+SELECT o.id::text AS order_id, o.state, o.side, o.order_type,
+       COALESCE(si.id::text, '')::text AS origin_id, si.retired_at,
+       COALESCE(o.price::text, '')::text AS limit_price,
+       COALESCE(o.external_order_ref, '')::text AS external_ref,
+       o.quantity::text AS quantity, o.metadata, COALESCE(si.instance_id, '')::text AS instance_id
+FROM orders o
+JOIN providers p ON p.id = o.provider_id
+LEFT JOIN strategy_instances si ON si.id = o.strategy_instance_id
+WHERE p.alias = $1::text
+  AND o.instrument = $2::text
+  AND o.client_order_id = $3::text
+FOR UPDATE OF o
 `
 
-type ListOrdersByProviderParams struct {
-	ProviderID int64 `db:"provider_id" json:"provider_id"`
-	Offset     int32 `db:"offset" json:"offset"`
-	Limit      int32 `db:"limit" json:"limit"`
+type LockOrderParams struct {
+	ProviderAlias string `db:"provider_alias" json:"provider_alias"`
+	Instrument    string `db:"instrument" json:"instrument"`
+	ClientOrderID string `db:"client_order_id" json:"client_order_id"`
 }
 
-func (q *Queries) ListOrdersByProvider(ctx context.Context, arg ListOrdersByProviderParams) ([]Order, error) {
-	rows, err := q.db.Query(ctx, listOrdersByProvider, arg.ProviderID, arg.Offset, arg.Limit)
+type LockOrderRow struct {
+	OrderID     string             `db:"order_id" json:"order_id"`
+	State       string             `db:"state" json:"state"`
+	Side        string             `db:"side" json:"side"`
+	OrderType   string             `db:"order_type" json:"order_type"`
+	OriginID    string             `db:"origin_id" json:"origin_id"`
+	RetiredAt   pgtype.Timestamptz `db:"retired_at" json:"retired_at"`
+	LimitPrice  string             `db:"limit_price" json:"limit_price"`
+	ExternalRef string             `db:"external_ref" json:"external_ref"`
+	Quantity    string             `db:"quantity" json:"quantity"`
+	Metadata    []byte             `db:"metadata" json:"metadata"`
+	InstanceID  string             `db:"instance_id" json:"instance_id"`
+}
+
+func (q *Queries) LockOrder(ctx context.Context, arg LockOrderParams) (LockOrderRow, error) {
+	row := q.db.QueryRow(ctx, lockOrder, arg.ProviderAlias, arg.Instrument, arg.ClientOrderID)
+	var i LockOrderRow
+	err := row.Scan(
+		&i.OrderID,
+		&i.State,
+		&i.Side,
+		&i.OrderType,
+		&i.OriginID,
+		&i.RetiredAt,
+		&i.LimitPrice,
+		&i.ExternalRef,
+		&i.Quantity,
+		&i.Metadata,
+		&i.InstanceID,
+	)
+	return i, err
+}
+
+const raiseReservation = `-- name: RaiseReservation :execrows
+UPDATE orders
+SET metadata = jsonb_set(metadata, '{reservationPrice}', to_jsonb($1::text)),
+    updated_at = NOW()
+WHERE id = CAST($2::text AS uuid) AND state = 'PENDING'
+  AND owner_key = $3::text AND order_type = 'Market'
+  AND (metadata->>'reservationPrice')::numeric < CAST($1::text AS numeric)
+`
+
+type RaiseReservationParams struct {
+	Valuation string `db:"valuation" json:"valuation"`
+	ID        string `db:"id" json:"id"`
+	OwnerKey  string `db:"owner_key" json:"owner_key"`
+}
+
+func (q *Queries) RaiseReservation(ctx context.Context, arg RaiseReservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, raiseReservation, arg.Valuation, arg.ID, arg.OwnerKey)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	var items []Order
-	for rows.Next() {
-		var i Order
-		if err := rows.Scan(
-			&i.ID,
-			&i.ProviderID,
-			&i.StrategyInstanceID,
-			&i.ClientOrderID,
-			&i.Instrument,
-			&i.Side,
-			&i.OrderType,
-			&i.Quantity,
-			&i.Price,
-			&i.State,
-			&i.ExternalOrderRef,
-			&i.PlacedAt,
-			&i.AcknowledgedAt,
-			&i.CompletedAt,
-			&i.Metadata,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const updateOrderState = `-- name: UpdateOrderState :one
 UPDATE orders
 SET
     state = $1::text,
-    acknowledged_at = COALESCE($2::timestamptz, acknowledged_at),
-    completed_at = COALESCE($3::timestamptz, completed_at),
-    metadata = COALESCE($4::jsonb, metadata),
+    external_order_ref = COALESCE($2::text, external_order_ref),
+    acknowledged_at = COALESCE(acknowledged_at, $3::timestamptz),
+    completed_at = COALESCE($4::timestamptz, completed_at),
+    metadata = (metadata - 'awaitingDispatch') || COALESCE($5::jsonb, '{}'::jsonb),
     updated_at = NOW()
-WHERE id = $5::uuid
-RETURNING id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at
+WHERE id = $6::uuid
+  AND (NOT $7::boolean OR state = 'PENDING')
+RETURNING id, provider_id, strategy_instance_id, client_order_id, instrument, side, order_type, quantity, price, state, external_order_ref, placed_at, acknowledged_at, completed_at, metadata, created_at, updated_at, owner_key
 `
 
 type UpdateOrderStateParams struct {
-	State          string             `db:"state" json:"state"`
-	AcknowledgedAt pgtype.Timestamptz `db:"acknowledged_at" json:"acknowledged_at"`
-	CompletedAt    pgtype.Timestamptz `db:"completed_at" json:"completed_at"`
-	Metadata       []byte             `db:"metadata" json:"metadata"`
-	ID             pgtype.UUID        `db:"id" json:"id"`
+	State            string             `db:"state" json:"state"`
+	ExternalOrderRef pgtype.Text        `db:"external_order_ref" json:"external_order_ref"`
+	AcknowledgedAt   pgtype.Timestamptz `db:"acknowledged_at" json:"acknowledged_at"`
+	CompletedAt      pgtype.Timestamptz `db:"completed_at" json:"completed_at"`
+	Metadata         []byte             `db:"metadata" json:"metadata"`
+	ID               pgtype.UUID        `db:"id" json:"id"`
+	OnlyPending      bool               `db:"only_pending" json:"only_pending"`
 }
 
 func (q *Queries) UpdateOrderState(ctx context.Context, arg UpdateOrderStateParams) (Order, error) {
 	row := q.db.QueryRow(ctx, updateOrderState,
 		arg.State,
+		arg.ExternalOrderRef,
 		arg.AcknowledgedAt,
 		arg.CompletedAt,
 		arg.Metadata,
 		arg.ID,
+		arg.OnlyPending,
 	)
 	var i Order
 	err := row.Scan(
@@ -351,6 +540,31 @@ func (q *Queries) UpdateOrderState(ctx context.Context, arg UpdateOrderStatePara
 		&i.Metadata,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.OwnerKey,
 	)
 	return i, err
+}
+
+const venueIDAlreadyBound = `-- name: VenueIDAlreadyBound :one
+SELECT EXISTS (
+    SELECT 1
+    FROM orders current_order
+    JOIN orders other ON current_order.owner_key = other.owner_key
+        AND current_order.instrument = other.instrument AND current_order.id <> other.id
+    WHERE current_order.id = $1::uuid
+      AND other.owner_key <> '' AND other.external_order_ref <> ''
+      AND other.external_order_ref = $2::text
+) AS claimed
+`
+
+type VenueIDAlreadyBoundParams struct {
+	OrderID     pgtype.UUID `db:"order_id" json:"order_id"`
+	ExternalRef string      `db:"external_ref" json:"external_ref"`
+}
+
+func (q *Queries) VenueIDAlreadyBound(ctx context.Context, arg VenueIDAlreadyBoundParams) (bool, error) {
+	row := q.db.QueryRow(ctx, venueIDAlreadyBound, arg.OrderID, arg.ExternalRef)
+	var claimed bool
+	err := row.Scan(&claimed)
+	return claimed, err
 }

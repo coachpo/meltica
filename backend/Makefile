@@ -1,9 +1,12 @@
-GO111MODULE=on
 MIGRATE_BIN ?= go run ./cmd/migrate
-DATABASE_URL ?= postgresql://postgres:root@localhost:5432/meltica?sslmode=disable
-CONFIG_FILE ?= config/app.yaml
+COVERAGE_FILE ?= coverage.out
+TEST_TIMEOUT ?= 30s
+# PostgreSQL startup is shared by tests within a package, not across
+# packages. Bound simultaneous container starts, not t.Parallel or -race.
+TEST_PACKAGES ?= 4
+TEST_FLAGS = -race -count=1 -timeout=$(TEST_TIMEOUT) -p $(TEST_PACKAGES)
 
-.PHONY: test bench lint vet tidy build build-linux-arm64 clean coverage run migrate migrate-down sqlc
+.PHONY: test bench lint vet tidy build build-linux-arm64 clean coverage check-coverage run migrate migrate-down sqlc
 
 lint:
 	golangci-lint run --config .golangci.yml
@@ -12,52 +15,50 @@ vet:
 	go vet ./...
 
 test:
-	go test ./... -race -count=1 -timeout=30s
+	go test $(TEST_FLAGS) ./...
 
+# Include real use of each package by the gateway and contract tests.
 coverage:
-	@echo "Running tests with coverage (≥70% required by TS-01)..."
-	@go test ./... -race -coverprofile=coverage.out -count=1 -timeout=30s
-	@COVERAGE=$$(go tool cover -func=coverage.out | grep total | awk '{print $$3}' | sed 's/%//'); \
-	echo "Total coverage: $$COVERAGE%"; \
-	if [ $$(echo "$$COVERAGE < 70.0" | bc -l) -eq 1 ]; then \
-		echo "ERROR: Coverage $$COVERAGE% is below 70% threshold (TS-01)"; \
-		exit 1; \
-	fi; \
-	echo "✓ Coverage threshold satisfied: $$COVERAGE% ≥ 70%"
-	@echo "Generate HTML report with: go tool cover -html=coverage.out"
+	go test $(TEST_FLAGS) -coverpkg=./... -coverprofile="$(COVERAGE_FILE)" ./...
+	$(MAKE) check-coverage
+
+# A block can appear in the profiles of several test binaries. Count it once
+# if any suite exercised it; never compare a rounded display percentage.
+check-coverage:
+	@go tool cover -func="$(COVERAGE_FILE)" >/dev/null
+	@awk ' \
+	  NR == 1 { if ($$1 != "mode:") exit 1; next } \
+	  !($$1 in size) { size[$$1] = $$2; total += $$2 } \
+	  $$3 > 0 && !hit[$$1]++ { covered += $$2 } \
+	  END { \
+	    if (!total) { print "ERROR: empty coverage profile"; exit 1 } \
+	    printf "Total coverage: %d/%d = %.3f%% (TS-01 requires at least 70%%)\n", covered, total, 100*covered/total; \
+	    if (100*covered < 70*total) exit 1 \
+	  }' "$(COVERAGE_FILE)"
 
 bench:
 	go test -bench . -benchmem ./...
 
 build:
-	go build -o bin/ ./...
+	go build -o bin/ ./cmd/...
 
 build-linux-arm64:
-	mkdir -p bin/linux-arm64/ && GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/ ./... && cp config/*.yaml bin/linux-arm64/ 2>/dev/null || true
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/linux-arm64/ ./cmd/...
 
 tidy:
 	go mod tidy
 
 clean:
-	rm -rf bin/
-	rm -rf coverage/
+	rm -f bin/gateway bin/migrate bin/linux-arm64/gateway bin/linux-arm64/migrate coverage.out coverage.html
 
 run:
-	go run ./cmd/gateway/main.go -config $(CONFIG_FILE)
+	go run ./cmd/gateway $(if $(CONFIG_FILE),-config "$(CONFIG_FILE)")
 
 migrate:
-	@if [ -z "$(DATABASE_URL)" ]; then \
-		echo "DATABASE_URL must be set (e.g. postgresql://localhost:5432/meltica?sslmode=disable)"; \
-		exit 1; \
-	fi
-	$(MIGRATE_BIN) -database "$(DATABASE_URL)" -path db/migrations up
+	$(MIGRATE_BIN) up
 
 migrate-down:
-	@if [ -z "$(DATABASE_URL)" ]; then \
-		echo "DATABASE_URL must be set (e.g. postgresql://localhost:5432/meltica?sslmode=disable)"; \
-		exit 1; \
-	fi
-	$(MIGRATE_BIN) -database "$(DATABASE_URL)" -path db/migrations down 1
+	$(MIGRATE_BIN) down 1
 
 sqlc:
 	sqlc generate

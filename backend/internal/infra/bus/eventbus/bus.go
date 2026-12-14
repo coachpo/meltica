@@ -19,9 +19,16 @@ type Bus interface {
 	// Publish takes ownership of evt for pooled-event reclamation once called,
 	// including publish-failure paths.
 	Publish(ctx context.Context, evt *schema.Event) error
-	Subscribe(ctx context.Context, typ schema.EventType) (SubscriptionID, <-chan *schema.Event, error)
+	Subscribe(ctx context.Context, typ schema.EventType) (SubscriptionID, *Subscription, error)
 	Unsubscribe(id SubscriptionID)
 	Close()
+}
+
+// TradePublisher can group consecutive queued trades from one provider.
+// It owns every event on entry and must return one result per input, in order.
+// No other event type may enter this path.
+type TradePublisher interface {
+	PublishTrades(ctx context.Context, events []*schema.Event) []error
 }
 
 // MemoryConfig configures the in-memory bus buffers.

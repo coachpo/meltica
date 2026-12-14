@@ -1,67 +1,48 @@
 package pool
 
 import (
+	"container/list"
 	"context"
-	"errors"
 	"fmt"
-	"log"
 	"reflect"
 	"sync"
-	"sync/atomic"
-
-	concpool "github.com/sourcegraph/conc/pool"
 )
 
-var (
-	errPoolClosed = errors.New("pool: closed")
+type lease uint8
+
+const (
+	freeLease lease = iota
+	pooledLease
+	transientLease
+	queuedLease
 )
 
-// objectPool manages a bounded set of reusable objects by handing each request
-// off to a long-lived worker goroutine. Each worker owns exactly one object at
-// a time, ensuring the pool never lends out more than its capacity.
-//
-// activeLeases tracks the number of objects currently borrowed (delivered to callers
-// but not yet returned), enabling real-time availability and utilization metrics.
+// The free list, borrower queue and lease ownership change under a single
+// lock. No goroutine or channel is needed for an uncontended borrow.
 type objectPool struct {
-	name         string
-	objectType   string
-	factory      func() PooledObject
-	requests     chan *poolRequest
-	queueSize    int
-	stop         chan struct{}
-	leases       sync.Map // map[uintptr]*lease
-	workers      *concpool.Pool
-	closed       atomic.Bool
-	capacity     int
-	activeLeases atomic.Int64
+	mu         sync.Mutex
+	name       string
+	objectType string
+	capacity   int
+	free       []PooledObject
+	vacant     int
+	replace    func() PooledObject
+	leased     map[PooledObject]lease
+	queue      list.List
+	queueSize  int
+	closed     bool
+	drained    chan struct{}
 }
 
-type poolRequest struct {
-	ctx    context.Context
-	result chan poolResult
+type waiter struct {
+	count   int
+	ready   chan struct{}
+	entry   *list.Element
+	objects []PooledObject
+	err     error
 }
 
-type poolResult struct {
-	obj PooledObject
-	err error
-}
-
-type lease struct {
-	obj      PooledObject
-	returnCh chan PooledObject
-}
-
-func newPoolRequest(ctx context.Context) *poolRequest {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return &poolRequest{
-		ctx:    ctx,
-		result: make(chan poolResult, 1),
-	}
-}
-
-func newObjectPool(name string, objectType string, capacity int, queueSize int, factory func() PooledObject) (*objectPool, error) {
+func newObjectPool(name string, capacity, queueSize int, factory func() any) (*objectPool, error) {
 	if capacity <= 0 {
 		return nil, fmt.Errorf("pool %s: capacity must be positive", name)
 	}
@@ -71,305 +52,189 @@ func newObjectPool(name string, objectType string, capacity int, queueSize int, 
 	if queueSize <= 0 {
 		queueSize = capacity
 	}
-	//nolint:exhaustruct // zero values for leases and closed are intentional
-	op := &objectPool{
-		name:       name,
-		objectType: objectType,
-		factory:    factory,
-		requests:   make(chan *poolRequest, queueSize),
-		queueSize:  queueSize,
-		stop:       make(chan struct{}),
-		capacity:   capacity,
-		workers:    concpool.New().WithMaxGoroutines(capacity),
-	}
-	for i := 0; i < capacity; i++ {
-		op.workers.Go(op.worker)
-	}
-	return op, nil
-}
-
-func (op *objectPool) worker() {
-	obj := op.factory()
-	if obj == nil {
-		panic(fmt.Sprintf("pool %s: factory returned nil object", op.name))
-	}
-	obj.Reset()
-	obj.SetReturned(true)
-
-	for {
-		req, ok := op.nextRequest()
-		if !ok {
-			return
+	p := new(objectPool)
+	p.name = name
+	p.capacity = capacity
+	p.queueSize = queueSize
+	p.free = make([]PooledObject, capacity)
+	p.leased = make(map[PooledObject]lease, capacity)
+	p.drained = make(chan struct{})
+	for i := range p.free {
+		obj, ok := factory().(PooledObject)
+		if !ok || reflect.ValueOf(obj).Kind() != reflect.Pointer || reflect.ValueOf(obj).IsNil() {
+			return nil, fmt.Errorf("pool %s: factory must return a non-nil pooled pointer", name)
 		}
-		lease := op.checkout(obj)
-		if lease == nil {
-			continue
+		if _, exists := p.leased[obj]; exists {
+			return nil, fmt.Errorf("pool %s: factory reused an object", name)
 		}
-		if !op.deliver(req, obj) {
-			op.cancelLease(lease)
-			obj.SetReturned(true)
-			continue
+		if i == 0 {
+			p.objectType = fmt.Sprintf("%T", obj)
 		}
-		ret, ok := op.waitForReturn(lease)
-		if !ok {
-			return
-		}
-		obj = ret
 		obj.Reset()
 		obj.SetReturned(true)
+		p.free[i] = obj
+		p.leased[obj] = freeLease
 	}
+	return p, nil
 }
 
-func (op *objectPool) nextRequest() (*poolRequest, bool) {
-	select {
-	case <-op.stop:
-		return nil, false
-	case req, ok := <-op.requests:
-		if !ok {
-			return nil, false
-		}
-		return req, true
+func (p *objectPool) acquire(ctx context.Context, count int, wait bool) ([]PooledObject, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrPoolManagerClosed
 	}
-}
-
-func (op *objectPool) deliver(req *poolRequest, obj PooledObject) bool {
-	if req == nil {
-		return false
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("borrow %s: %w", p.name, err)
 	}
-	for {
-		select {
-		case <-op.stop:
-			return false
-		case <-req.ctx.Done():
-			return false
-		case req.result <- func() poolResult {
-			obj.Reset()
-			obj.SetReturned(false)
-			return poolResult{obj: obj, err: nil}
-		}():
-			op.activeLeases.Add(1)
-			return true
-		}
+	if p.queue.Len() == 0 && p.availableLocked() >= count {
+		objects := p.checkoutLocked(count)
+		p.mu.Unlock()
+		return objects, nil
 	}
-}
-
-func (op *objectPool) checkout(obj PooledObject) *lease {
-	l := &lease{
-		obj:      obj,
-		returnCh: make(chan PooledObject, 1),
+	if !wait {
+		p.mu.Unlock()
+		return nil, nil
 	}
-	op.leases.Store(pointerKey(obj), l)
-	return l
-}
-
-func (op *objectPool) cancelLease(l *lease) {
-	if l == nil {
-		return
-	}
-	op.leases.Delete(pointerKey(l.obj))
-	close(l.returnCh)
-}
-
-func (op *objectPool) waitForReturn(l *lease) (PooledObject, bool) {
-	for {
-		select {
-		case <-op.stop:
-			// Continue waiting to avoid leaking the object. Shutdown waits for
-			// all callers to return objects.
-		case returned, ok := <-l.returnCh:
-			op.leases.Delete(pointerKey(l.obj))
-			if !ok {
-				return nil, false
-			}
-			op.activeLeases.Add(-1)
-			return returned, true
-		}
-	}
-}
-
-func (op *objectPool) get(ctx context.Context) (PooledObject, error) {
-	if op.closed.Load() {
-		return nil, errPoolClosed
+	if count > p.capacity {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("pool %s: batch %d exceeds capacity %d", p.name, count, p.capacity)
 	}
 
-	req := newPoolRequest(ctx)
-	if err := op.enqueueRequest(req); err != nil {
-		return nil, err
+	if p.queue.Len() == p.queueSize {
+		p.finishLocked(p.queue.Front().Value.(*waiter), fmt.Errorf("pool %s: request dropped: queue full", p.name))
 	}
+	req := new(waiter)
+	req.count = count
+	req.ready = make(chan struct{})
+	req.entry = p.queue.PushBack(req)
+	p.grantLocked()
+	p.mu.Unlock()
 
 	select {
-	case <-op.stop:
-		return nil, errPoolClosed
-	case res, ok := <-req.result:
-		if !ok {
-			return nil, fmt.Errorf("pool %s: request closed", op.name)
+	case <-req.ready:
+	case <-ctx.Done():
+		p.mu.Lock()
+		// If delivery already won, the caller owns the objects. Returning
+		// a cancellation error in that case would strand the entire batch.
+		if req.entry != nil {
+			p.finishLocked(req, fmt.Errorf("borrow %s: %w", p.name, ctx.Err()))
+			p.grantLocked()
 		}
-		if res.err != nil {
-			return nil, res.err
+		p.mu.Unlock()
+	}
+	return req.objects, req.err
+}
+
+// A subscription owns this lease until consumption, eviction or close.
+// Give the ordinary slot back immediately but materialize a replacement
+// only if a borrower actually needs it. Under mu:
+// len(free) + vacant + ordinary outstanding == capacity.
+func (p *objectPool) buffer(obj PooledObject, replace func() PooledObject) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return ErrPoolManagerClosed
+	}
+	if p.leased[obj] != pooledLease {
+		return fmt.Errorf("pool %s: expected an active ordinary lease", p.name)
+	}
+	p.leased[obj] = queuedLease
+	p.replace = replace
+	p.vacant++
+	p.grantLocked()
+	return nil
+}
+
+func (p *objectPool) availableLocked() int { return len(p.free) + p.vacant }
+
+func (p *objectPool) checkoutLocked(count int) []PooledObject {
+	used := min(count, len(p.free))
+	start := len(p.free) - used
+	objects := make([]PooledObject, count)
+	copy(objects, p.free[start:])
+	clear(p.free[start:])
+	p.free = p.free[:start]
+	for i := used; i < count; i++ {
+		objects[i] = p.replace()
+		p.vacant--
+	}
+	for _, obj := range objects {
+		obj.SetReturned(false)
+		p.leased[obj] = pooledLease
+	}
+	return objects
+}
+
+func (p *objectPool) finishLocked(req *waiter, err error) {
+	p.queue.Remove(req.entry)
+	req.entry = nil
+	req.err = err
+	close(req.ready)
+}
+
+// Never lend a partial batch: concurrent fan-outs must not hold one another's
+// remaining capacity while waiting for the rest of their clones.
+func (p *objectPool) grantLocked() {
+	for p.queue.Len() != 0 {
+		req := p.queue.Front().Value.(*waiter)
+		if p.availableLocked() < req.count {
+			return
 		}
-		if res.obj == nil {
-			return nil, fmt.Errorf("pool %s: request delivered nil object", op.name)
-		}
-		return res.obj, nil
-	case <-req.ctx.Done():
-		return nil, fmt.Errorf("result wait context cancelled: %w", req.ctx.Err())
+		req.objects = p.checkoutLocked(req.count)
+		p.finishLocked(req, nil)
 	}
 }
 
-func (op *objectPool) tryGet() (PooledObject, bool, error) {
-	if op.closed.Load() {
-		return nil, false, errPoolClosed
-	}
-
-	req := newPoolRequest(context.Background())
-
-	select {
-	case <-op.stop:
-		return nil, false, errPoolClosed
-	case op.requests <- req:
-	default:
-		return nil, false, nil
-	}
-
-	select {
-	case <-op.stop:
-		return nil, false, errPoolClosed
-	case res, ok := <-req.result:
-		if !ok {
-			return nil, false, fmt.Errorf("pool %s: request closed", op.name)
-		}
-		if res.err != nil {
-			return nil, false, res.err
-		}
-		if res.obj == nil {
-			return nil, false, fmt.Errorf("pool %s: request delivered nil object", op.name)
-		}
-		return res.obj, true, nil
-	}
-}
-
-func (op *objectPool) enqueueRequest(req *poolRequest) error {
-	for {
-		select {
-		case <-op.stop:
-			return errPoolClosed
-		case <-req.ctx.Done():
-			return fmt.Errorf("request context cancelled: %w", req.ctx.Err())
-		default:
-		}
-
-		select {
-		case op.requests <- req:
-			return nil
-		default:
-			old := <-op.requests
-			if old != nil {
-				err := fmt.Errorf("pool %s: request dropped: queue full", op.name)
-				old.fail(err)
-				log.Printf("pool %s: request queue full (size=%d); dropping oldest borrower", op.name, op.queueSize)
-			}
-		}
-	}
-}
-
-func (op *objectPool) put(obj PooledObject) error {
-	if obj == nil {
-		return fmt.Errorf("pool %s: nil object returned", op.name)
-	}
-	key := pointerKey(obj)
-	value, ok := op.leases.Load(key)
-	if !ok {
-		return fmt.Errorf("pool %s: double put detected for %T", op.name, obj)
-	}
-	l, ok := value.(*lease)
-	if !ok {
-		op.leases.Delete(key)
-		return fmt.Errorf("pool %s: invalid lease type %T", op.name, value)
+func (p *objectPool) put(obj PooledObject) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ownership := p.leased[obj]
+	if ownership == freeLease {
+		return fmt.Errorf("pool %s: unowned or already returned object %T", p.name, obj)
 	}
 	obj.Reset()
 	obj.SetReturned(true)
-	select {
-	case l.returnCh <- obj:
-		return nil
-	default:
-		op.leases.Delete(key)
-		return fmt.Errorf("pool %s: unexpected lease state for %T", op.name, obj)
-	}
-}
-
-func (op *objectPool) tryPut(obj PooledObject) (bool, error) {
-	if obj == nil {
-		return false, fmt.Errorf("pool %s: nil object returned", op.name)
-	}
-	key := pointerKey(obj)
-	value, ok := op.leases.Load(key)
-	if !ok {
-		return false, fmt.Errorf("pool %s: double put detected for %T", op.name, obj)
-	}
-	l, ok := value.(*lease)
-	if !ok {
-		op.leases.Delete(key)
-		return false, fmt.Errorf("pool %s: invalid lease type %T", op.name, value)
-	}
-	obj.Reset()
-	obj.SetReturned(true)
-	select {
-	case l.returnCh <- obj:
-		return true, nil
-	default:
-		op.leases.Delete(key)
-		return false, fmt.Errorf("pool %s: unexpected lease state for %T", op.name, obj)
-	}
-}
-
-func (op *objectPool) close() {
-	if op.closed.Swap(true) {
-		return
-	}
-	close(op.stop)
-	op.leases.Range(func(_, value any) bool {
-		if l, ok := value.(*lease); ok {
-			close(l.returnCh)
+	if ownership == transientLease || ownership == queuedLease && p.vacant == 0 {
+		delete(p.leased, obj)
+	} else {
+		if ownership == queuedLease {
+			p.vacant--
 		}
-		return true
-	})
-	op.workers.Wait()
-}
-
-func (op *objectPool) getCapacity() int {
-	return op.capacity
-}
-
-func (op *objectPool) getAvailable() int64 {
-	active := op.activeLeases.Load()
-	available := int64(op.capacity) - active
-	if available < 0 {
-		available = 0
+		p.leased[obj] = freeLease
+		p.free = append(p.free, obj)
 	}
-	return available
-}
-
-func (op *objectPool) getObjectType() string {
-	return op.objectType
-}
-
-func (req *poolRequest) fail(err error) {
-	if req == nil {
-		return
+	if p.closed {
+		if len(p.free) == len(p.leased) {
+			close(p.drained)
+		}
+	} else {
+		p.grantLocked()
 	}
-	select {
-	case req.result <- poolResult{obj: nil, err: err}:
-	default:
+	return nil
+}
+
+func (p *objectPool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	for p.queue.Len() != 0 {
+		p.finishLocked(p.queue.Front().Value.(*waiter), ErrPoolManagerClosed)
+	}
+	if len(p.free) == len(p.leased) {
+		close(p.drained)
 	}
 }
 
-func pointerKey(obj PooledObject) uintptr {
-	if obj == nil {
-		return 0
-	}
-	rv := reflect.ValueOf(obj)
-	if rv.Kind() != reflect.Ptr || rv.IsNil() {
-		panic(fmt.Sprintf("pool object must be pointer, got %T", obj))
-	}
-	return rv.Pointer()
+func (p *objectPool) getAvailable() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return int64(p.availableLocked())
+}
+
+func (p *objectPool) outstanding() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.leased) - len(p.free)
 }

@@ -84,69 +84,68 @@ func (q *Queries) DeleteEvent(ctx context.Context, id int64) error {
 	return err
 }
 
-const enqueueEvent = `-- name: EnqueueEvent :one
+const enqueueEvents = `-- name: EnqueueEvents :many
 INSERT INTO events_outbox (
-    aggregate_type,
-    aggregate_id,
-    event_type,
-    payload,
-    headers,
-    available_at,
-    status,
-    claimed_at
+    aggregate_type, aggregate_id, event_type, payload, headers, available_at,
+    status, claimed_at
 )
-VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    COALESCE($4::jsonb, '{}'::jsonb),
-    COALESCE($5::jsonb, '{}'::jsonb),
-    COALESCE($6::timestamptz, NOW()),
-    'pending',
-    NULL
-)
-RETURNING id, aggregate_type, aggregate_id, event_type, payload, headers, available_at, published_at, attempts, last_error, delivered, created_at, status, claimed_at
+SELECT records.kind, records.identifier, records.event_type, records.body::jsonb,
+       records.attributes::jsonb, records.available, 'pending', NULL
+FROM (
+    SELECT unnest($1::text[]) AS kind,
+           unnest($2::text[]) AS identifier,
+           unnest($3::text[]) AS event_type,
+           unnest($4::text[]) AS body,
+           unnest($5::text[]) AS attributes,
+           unnest($6::timestamptz[]) AS available
+) AS records
+RETURNING id, aggregate_id
 `
 
-type EnqueueEventParams struct {
-	AggregateType string             `db:"aggregate_type" json:"aggregate_type"`
-	AggregateID   string             `db:"aggregate_id" json:"aggregate_id"`
-	EventType     string             `db:"event_type" json:"event_type"`
-	Payload       []byte             `db:"payload" json:"payload"`
-	Headers       []byte             `db:"headers" json:"headers"`
-	AvailableAt   pgtype.Timestamptz `db:"available_at" json:"available_at"`
+type EnqueueEventsParams struct {
+	Kinds       []string             `db:"kinds" json:"kinds"`
+	Identifiers []string             `db:"identifiers" json:"identifiers"`
+	EventTypes  []string             `db:"event_types" json:"event_types"`
+	Payloads    []string             `db:"payloads" json:"payloads"`
+	Headers     []string             `db:"headers" json:"headers"`
+	Available   []pgtype.Timestamptz `db:"available" json:"available"`
 }
 
-func (q *Queries) EnqueueEvent(ctx context.Context, arg EnqueueEventParams) (EventsOutbox, error) {
-	row := q.db.QueryRow(ctx, enqueueEvent,
-		arg.AggregateType,
-		arg.AggregateID,
-		arg.EventType,
-		arg.Payload,
+type EnqueueEventsRow struct {
+	ID          int64  `db:"id" json:"id"`
+	AggregateID string `db:"aggregate_id" json:"aggregate_id"`
+}
+
+// An aggregate ID is distinct within a single call, not across calls.
+// Return the key rather than assuming INSERT returns rows in input order.
+func (q *Queries) EnqueueEvents(ctx context.Context, arg EnqueueEventsParams) ([]EnqueueEventsRow, error) {
+	rows, err := q.db.Query(ctx, enqueueEvents,
+		arg.Kinds,
+		arg.Identifiers,
+		arg.EventTypes,
+		arg.Payloads,
 		arg.Headers,
-		arg.AvailableAt,
+		arg.Available,
 	)
-	var i EventsOutbox
-	err := row.Scan(
-		&i.ID,
-		&i.AggregateType,
-		&i.AggregateID,
-		&i.EventType,
-		&i.Payload,
-		&i.Headers,
-		&i.AvailableAt,
-		&i.PublishedAt,
-		&i.Attempts,
-		&i.LastError,
-		&i.Delivered,
-		&i.CreatedAt,
-		&i.Status,
-		&i.ClaimedAt,
-	)
-	return i, err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EnqueueEventsRow
+	for rows.Next() {
+		var i EnqueueEventsRow
+		if err := rows.Scan(&i.ID, &i.AggregateID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-const markEventDelivered = `-- name: MarkEventDelivered :one
+const markEventsDelivered = `-- name: MarkEventsDelivered :execrows
 UPDATE events_outbox
 SET
     status = 'delivered',
@@ -154,30 +153,31 @@ SET
     published_at = NOW(),
     claimed_at = NULL,
     last_error = NULL
-WHERE id = $1::bigint
-RETURNING id, aggregate_type, aggregate_id, event_type, payload, headers, available_at, published_at, attempts, last_error, delivered, created_at, status, claimed_at
+WHERE id = ANY($1::bigint[]) AND status <> 'quarantined'
 `
 
-func (q *Queries) MarkEventDelivered(ctx context.Context, id int64) (EventsOutbox, error) {
-	row := q.db.QueryRow(ctx, markEventDelivered, id)
-	var i EventsOutbox
-	err := row.Scan(
-		&i.ID,
-		&i.AggregateType,
-		&i.AggregateID,
-		&i.EventType,
-		&i.Payload,
-		&i.Headers,
-		&i.AvailableAt,
-		&i.PublishedAt,
-		&i.Attempts,
-		&i.LastError,
-		&i.Delivered,
-		&i.CreatedAt,
-		&i.Status,
-		&i.ClaimedAt,
-	)
-	return i, err
+func (q *Queries) MarkEventsDelivered(ctx context.Context, ids []int64) (int64, error) {
+	result, err := q.db.Exec(ctx, markEventsDelivered, ids)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const quarantineEvent = `-- name: QuarantineEvent :exec
+UPDATE events_outbox
+SET status = 'quarantined', claimed_at = NULL, last_error = $1::text
+WHERE id = $2::bigint AND status IN ('pending', 'processing')
+`
+
+type QuarantineEventParams struct {
+	LastError string `db:"last_error" json:"last_error"`
+	ID        int64  `db:"id" json:"id"`
+}
+
+func (q *Queries) QuarantineEvent(ctx context.Context, arg QuarantineEventParams) error {
+	_, err := q.db.Exec(ctx, quarantineEvent, arg.LastError, arg.ID)
+	return err
 }
 
 const resetEventForRetry = `-- name: ResetEventForRetry :one

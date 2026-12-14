@@ -2,21 +2,14 @@ package persistence_test
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	json "github.com/goccy/go-json"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/domain/outboxstore"
@@ -24,115 +17,14 @@ import (
 	"github.com/coachpo/meltica/internal/domain/schema"
 	"github.com/coachpo/meltica/internal/domain/strategystore"
 	pgstore "github.com/coachpo/meltica/internal/infra/persistence/postgres"
-
-	"github.com/golang-migrate/migrate/v4"
-	pgxmigrate "github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/coachpo/meltica/internal/testutil/testpostgres"
 )
-
-var (
-	testPool    *pgxpool.Pool
-	pgContainer testcontainers.Container
-	setupErr    error
-)
-
-func TestMain(m *testing.M) {
-	ctx := context.Background()
-	req := testcontainers.ContainerRequest{
-		Image:        "postgres:16-alpine",
-		Env:          map[string]string{"POSTGRES_PASSWORD": "secret", "POSTGRES_USER": "postgres", "POSTGRES_DB": "meltica"},
-		ExposedPorts: []string{"5432/tcp"},
-		WaitingFor:   wait.ForListeningPort("5432/tcp").WithStartupTimeout(60 * time.Second),
-	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: req,
-		Started:          true,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to start postgres container: %v\n", err)
-		os.Exit(1)
-	}
-	pgContainer = container
-
-	setupErr = initialiseDatabase(ctx)
-	exitCode := 0
-	if setupErr != nil {
-		fmt.Fprintf(os.Stderr, "postgres contract tests skipped: %v\n", setupErr)
-	} else {
-		exitCode = m.Run()
-	}
-
-	if testPool != nil {
-		testPool.Close()
-	}
-	if pgContainer != nil {
-		_ = pgContainer.Terminate(ctx)
-	}
-	os.Exit(exitCode)
-}
-
-func initialiseDatabase(ctx context.Context) error {
-	host, err := pgContainer.Host(ctx)
-	if err != nil {
-		return fmt.Errorf("container host: %w", err)
-	}
-	port, err := pgContainer.MappedPort(ctx, "5432/tcp")
-	if err != nil {
-		return fmt.Errorf("container port: %w", err)
-	}
-	dsn := fmt.Sprintf("postgres://postgres:secret@%s:%s/meltica?sslmode=disable", host, port.Port())
-
-	if err := applyMigrations(dsn); err != nil {
-		return fmt.Errorf("apply migrations: %w", err)
-	}
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		return fmt.Errorf("pgx pool: %w", err)
-	}
-	testPool = pool
-	return nil
-}
-
-func applyMigrations(dsn string) error {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return fmt.Errorf("runtime caller lookup failed")
-	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
-	migrationsDir := filepath.Join(root, "db", "migrations")
-	sourceURL := fmt.Sprintf("file://%s", migrationsDir)
-
-	sqlDB, err := sql.Open("pgx", dsn)
-	if err != nil {
-		return fmt.Errorf("open sql connection: %w", err)
-	}
-	defer sqlDB.Close()
-
-	driver, err := pgxmigrate.WithInstance(sqlDB, &pgxmigrate.Config{})
-	if err != nil {
-		return fmt.Errorf("postgres driver: %w", err)
-	}
-	m, err := migrate.NewWithDatabaseInstance(sourceURL, "postgres", driver)
-	if err != nil {
-		return fmt.Errorf("migrate instance: %w", err)
-	}
-	defer m.Close()
-	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		return fmt.Errorf("migrate up: %w", err)
-	}
-	return nil
-}
 
 func TestPostgresPersistenceStores(t *testing.T) {
-	if setupErr != nil {
-		t.Skipf("postgres contract setup unavailable: %v", setupErr)
-	}
-	ctx := context.Background()
-
-	providerStore := pgstore.NewProviderStore(testPool)
-	strategyStore := pgstore.NewStrategyStore(testPool)
-	orderStore := pgstore.NewOrderStore(testPool)
+	ctx := t.Context()
+	testPool := testpostgres.New(t)
+	resources := pgstore.NewContextStore(testPool, context.Context.Err)
+	orderStore := pgstore.NewOrderStore(testPool, context.Context.Err)
 	outboxStore := pgstore.NewOutboxStore(testPool)
 
 	providerSnapshot := providerstore.Snapshot{
@@ -148,7 +40,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			"region": "sg",
 		},
 	}
-	if err := providerStore.SaveProvider(ctx, providerSnapshot); err != nil {
+	if err := resources.SaveProvider(ctx, providerSnapshot); err != nil {
 		t.Fatalf("save provider: %v", err)
 	}
 
@@ -173,17 +65,18 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			},
 		},
 	}
-	if err := providerStore.SaveRoutes(ctx, providerSnapshot.Name, routes); err != nil {
+	if err := resources.SaveRoutes(ctx, providerSnapshot.Name, routes); err != nil {
 		t.Fatalf("save routes: %v", err)
 	}
 
-	strategySnapshot := strategystore.Snapshot{
+	strategySnapshot := strategystore.Snapshot{OriginID: uuid.NewString(),
 		ID: "strat-" + uuid.NewString(),
 		Strategy: strategystore.Strategy{
 			Identifier: "momentum",
 			Selector:   "momentum-v1",
 			Tag:        "beta",
 			Hash:       "hash-123",
+			Contract:   2,
 			Config: map[string]any{
 				"window": "24h",
 			},
@@ -197,22 +90,31 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			"owner": "qa",
 		},
 	}
-	if err := strategyStore.Save(ctx, strategySnapshot); err != nil {
+	if err := resources.Save(ctx, strategySnapshot); err != nil {
 		t.Fatalf("save strategy: %v", err)
 	}
 
+	modified := strategySnapshot
+	modified.Strategy.Contract = 1
+	if err := resources.Save(ctx, modified); err == nil {
+		t.Fatal("reused an order owner for a different script API")
+	}
 	secondSnapshot := strategySnapshot
+	secondSnapshot.OriginID = uuid.NewString()
 	secondSnapshot.ID = "strat-" + uuid.NewString()
-	if err := strategyStore.Save(ctx, secondSnapshot); err != nil {
+	if err := resources.Save(ctx, secondSnapshot); err != nil {
 		t.Fatalf("save duplicate strategy identifier: %v", err)
 	}
-	snapshots, err := strategyStore.Load(ctx)
+	snapshots, err := resources.Load(ctx)
 	if err != nil {
 		t.Fatalf("load strategy snapshots: %v", err)
 	}
 	var duplicateCount int
 	for _, snapshot := range snapshots {
 		if snapshot.Strategy.Identifier == strategySnapshot.Strategy.Identifier && snapshot.Strategy.Tag == strategySnapshot.Strategy.Tag {
+			if snapshot.Strategy.Contract != 2 {
+				t.Fatal("lost pinned contract", snapshot.Strategy.Contract)
+			}
 			duplicateCount++
 		}
 	}
@@ -224,15 +126,15 @@ func TestPostgresPersistenceStores(t *testing.T) {
 	clientOrderID := "cli-" + uuid.NewString()
 	price := "27500.50"
 	fee := "3.21"
-	filledAt := time.Now().Add(2 * time.Minute).Unix()
-	ackAt := time.Now().Add(30 * time.Second).Unix()
-	doneAt := time.Now().Add(4 * time.Minute).Unix()
+	filledAt := time.Now().Add(2 * time.Minute).UnixMilli()
+	ackAt := time.Now().Add(30 * time.Second).UnixMilli()
+	doneAt := time.Now().Add(4 * time.Minute).UnixMilli()
 	secondOrderID := uuid.NewString()
 	secondClientID := "cli-" + uuid.NewString()
 	secondQuantity := "  2.5000  "
 
 	err = orderStore.WithTransaction(ctx, func(ctx context.Context, tx orderstore.Tx) error {
-		if err := tx.CreateOrder(ctx, orderstore.Order{
+		if err := tx.CreateOrder(ctx, orderstore.Order{OriginID: strategySnapshot.OriginID,
 			ID:                orderID,
 			Provider:          providerSnapshot.Name,
 			StrategyInstance:  strategySnapshot.ID,
@@ -244,7 +146,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			Price:             &price,
 			State:             "NEW",
 			ExternalReference: "ext-1234",
-			PlacedAt:          time.Now().Unix(),
+			PlacedAt:          time.Now().UnixMilli(),
 			Metadata: map[string]any{
 				"source": "integration-test",
 			},
@@ -283,7 +185,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			Asset:      "USDT",
 			Total:      "1000.00",
 			Available:  "750.50",
-			SnapshotAt: time.Now().Unix(),
+			SnapshotAt: time.Now().UnixMilli(),
 			Metadata: map[string]any{
 				"account": "primary",
 			},
@@ -297,7 +199,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 	}
 
 	if err := orderStore.WithTransaction(ctx, func(ctx context.Context, tx orderstore.Tx) error {
-		return tx.CreateOrder(ctx, orderstore.Order{
+		return tx.CreateOrder(ctx, orderstore.Order{OriginID: strategySnapshot.OriginID,
 			ID:               secondOrderID,
 			Provider:         providerSnapshot.Name,
 			StrategyInstance: strategySnapshot.ID,
@@ -307,7 +209,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 			Type:             "MARKET",
 			Quantity:         secondQuantity,
 			State:            "NEW",
-			PlacedAt:         time.Now().Add(90 * time.Second).Unix(),
+			PlacedAt:         time.Now().Add(90 * time.Second).UnixMilli(),
 			Metadata: map[string]any{
 				"source": "integration-test-secondary",
 			},
@@ -410,7 +312,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 		Asset:      "USDT",
 		Total:      "900.75",
 		Available:  "640.10",
-		SnapshotAt: time.Now().Add(5 * time.Minute).Unix(),
+		SnapshotAt: time.Now().Add(5 * time.Minute).UnixMilli(),
 		Metadata: map[string]any{
 			"account": "primary",
 			"marker":  "latest",
@@ -433,7 +335,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 		t.Fatalf("expected limited balance total %s, got %s", latestBalance.Total, limitedBalances[0].BalanceSnapshot.Total)
 	}
 
-	loadedProviders, err := providerStore.LoadProviders(ctx)
+	loadedProviders, err := resources.LoadProviders(ctx)
 	if err != nil {
 		t.Fatalf("load providers: %v", err)
 	}
@@ -444,7 +346,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 		t.Fatalf("unexpected provider name %s", loadedProviders[0].Name)
 	}
 
-	loadedRoutes, err := providerStore.LoadRoutes(ctx, providerSnapshot.Name)
+	loadedRoutes, err := resources.LoadRoutes(ctx, providerSnapshot.Name)
 	if err != nil {
 		t.Fatalf("load routes: %v", err)
 	}
@@ -462,7 +364,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
-	eventRecord, err := outboxStore.Enqueue(ctx, outboxstore.Event{
+	eventIDs, err := outboxStore.Enqueue(ctx, outboxstore.Event{
 		AggregateType: "order",
 		AggregateID:   orderID,
 		EventType:     "OrderFilled",
@@ -475,7 +377,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue event: %v", err)
 	}
-	if eventRecord.ID == 0 {
+	if len(eventIDs) != 1 || eventIDs[0] == 0 {
 		t.Fatalf("expected event id to be set")
 	}
 
@@ -484,7 +386,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 		t.Fatalf("expected 1 pending event, got %d", len(pending))
 	}
 
-	if err := outboxStore.MarkDelivered(ctx, eventRecord.ID); err != nil {
+	if err := outboxStore.MarkDelivered(ctx, eventIDs[0]); err != nil {
 		t.Fatalf("mark delivered: %v", err)
 	}
 
@@ -496,7 +398,7 @@ func TestPostgresPersistenceStores(t *testing.T) {
 		t.Fatalf("expected 0 pending events after delivery, got %d", len(pendingAfterDelivery))
 	}
 
-	if err := outboxStore.Delete(ctx, eventRecord.ID); err != nil {
+	if err := outboxStore.Delete(ctx, eventIDs[0]); err != nil {
 		t.Fatalf("delete event: %v", err)
 	}
 }

@@ -4,9 +4,19 @@ package httpserver
 import (
 	"net/http"
 	"strings"
+	"sync"
 
+	"github.com/google/uuid"
+
+	"github.com/coachpo/meltica/internal/app/spending"
+	"github.com/coachpo/meltica/internal/app/transfer"
+
+	"github.com/coachpo/meltica/internal/app/archive"
+	"github.com/coachpo/meltica/internal/app/catalog"
+	"github.com/coachpo/meltica/internal/app/lab"
 	"github.com/coachpo/meltica/internal/app/lambda/runtime"
 	"github.com/coachpo/meltica/internal/app/provider"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
 	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/infra/config"
 )
@@ -15,7 +25,7 @@ const (
 	maxJSONBodyBytes int64 = 1 << 20 // 1 MiB
 
 	strategiesPath       = "/strategies"
-	strategyDetailPrefix = strategiesPath + "/"
+	strategyDetailPrefix = strategiesPath + "/catalog/"
 	strategyModulesPath  = strategiesPath + "/modules"
 	strategyModulePrefix = strategyModulesPath + "/"
 	strategyRefreshPath  = strategiesPath + "/refresh"
@@ -48,16 +58,23 @@ const (
 type handlerFunc func(http.ResponseWriter, *http.Request)
 
 type httpServer struct {
-	manager       *runtime.Manager
-	providers     *provider.Manager
-	orderStore    orderstore.Store
-	baseProviders map[string]struct{}
+	accessToken    string
+	revision       string
+	control        sync.RWMutex
+	manager        *runtime.Manager
+	providers      *provider.Manager
+	orderStore     orderstore.Reader
+	contextStore   contextstore.Store
+	baseProviders  map[string]struct{}
+	manualGate     bool
+	transferReview *transfer.Service
 }
 
 type providerPayload struct {
-	Name    string                 `json:"name"`
-	Adapter providerAdapterPayload `json:"adapter"`
-	Enabled *bool                  `json:"enabled,omitempty"`
+	Name             string                 `json:"name"`
+	Adapter          providerAdapterPayload `json:"adapter"`
+	ClearCredentials bool                   `json:"clearCredentials,omitempty"`
+	Enabled          *bool                  `json:"enabled,omitempty"`
 }
 
 type providerAdapterPayload struct {
@@ -65,24 +82,22 @@ type providerAdapterPayload struct {
 	Config     map[string]any `json:"config"`
 }
 
-type contextBackup struct {
-	Providers []config.ProviderSpec `json:"providers,omitempty"`
-	Lambdas   []config.LambdaSpec   `json:"lambdas,omitempty"`
-	Risk      config.RiskConfig     `json:"risk"`
-}
-
 type strategyModulePayload struct {
-	Source string `json:"source"`
+	MoveLatest bool   `json:"moveLatest,omitempty"`
+	MoveTag    bool   `json:"moveTag,omitempty"`
+	Source     string `json:"source"`
 }
 
 type strategyTagPayload struct {
-	Hash    string `json:"hash"`
-	Refresh *bool  `json:"refresh,omitempty"`
+	RegistryRevision string `json:"registryRevision,omitempty"`
+	Hash             string `json:"hash"`
+	Refresh          *bool  `json:"refresh,omitempty"`
 }
 
 type strategyRefreshPayload struct {
-	Hashes     []string `json:"hashes"`
-	Strategies []string `json:"strategies"`
+	RegistryRevision string   `json:"registryRevision"`
+	Hashes           []string `json:"hashes"`
+	Strategies       []string `json:"strategies"`
 }
 
 type instanceLinks struct {
@@ -92,30 +107,53 @@ type instanceLinks struct {
 
 type instanceSummaryResponse struct {
 	runtime.InstanceSummary
-	Links instanceLinks `json:"links"`
+	Baseline bool          `json:"baseline"`
+	Links    instanceLinks `json:"links"`
 }
 
 type instanceSnapshotResponse struct {
 	runtime.InstanceSnapshot
-	Links instanceLinks `json:"links"`
+	Baseline bool          `json:"baseline"`
+	Links    instanceLinks `json:"links"`
 }
 
-// NewHandler creates an HTTP handler for lambda management operations.
-func NewHandler(appCfg config.AppConfig, manager *runtime.Manager, providers *provider.Manager, orders orderstore.Store) http.Handler {
+// Services is the composition boundary between HTTP, runtime state and
+// independent public-market workers.
+type Services struct {
+	Sources   *catalog.Service
+	Instances *runtime.Manager
+	Providers *provider.Manager
+	Orders    orderstore.Reader
+	Snapshots contextstore.Store
+	Transfers *spending.Accounts
+	Markets   *archive.Archive
+	Jobs      *archive.Jobs
+	Lab       *lab.Service
+}
+
+// NewHandler gives every maintained workspace the same origin and auth policy.
+func NewHandler(appCfg config.AppConfig, services Services) http.Handler {
 	baseProviders := make(map[string]struct{}, len(appCfg.Providers))
 	for name := range appCfg.Providers {
-		normalized := strings.ToLower(strings.TrimSpace(string(name)))
+		normalized := config.ResourceKey(string(name))
 		if normalized != "" {
 			baseProviders[normalized] = struct{}{}
 		}
 	}
 	server := &httpServer{
-		manager:       manager,
-		providers:     providers,
-		orderStore:    orders,
-		baseProviders: baseProviders,
+		accessToken:    strings.TrimSpace(appCfg.APIServer.AuthToken),
+		revision:       uuid.NewString(),
+		control:        sync.RWMutex{},
+		manager:        services.Instances,
+		providers:      services.Providers,
+		orderStore:     services.Orders,
+		contextStore:   services.Snapshots,
+		baseProviders:  baseProviders,
+		manualGate:     strings.TrimSpace(appCfg.APIServer.AuthToken) != "",
+		transferReview: nil,
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/revision", server.getRevision)
 
 	mux.Handle(strategiesPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet: server.getStrategies,
@@ -129,7 +167,7 @@ func NewHandler(appCfg config.AppConfig, manager *runtime.Manager, providers *pr
 	}))
 	mux.Handle(strategyModulePrefix, http.HandlerFunc(server.handleStrategyModule))
 	mux.Handle(strategyRefreshPath, server.methodHandlers(map[string]handlerFunc{
-		http.MethodPost: server.refreshStrategies,
+		http.MethodPost: server.protectedChange(server.refreshStrategies),
 	}))
 	mux.Handle(strategyRegistryPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet: server.exportStrategyRegistry,
@@ -139,7 +177,7 @@ func NewHandler(appCfg config.AppConfig, manager *runtime.Manager, providers *pr
 		http.MethodGet:  server.listProviders,
 		http.MethodPost: server.createProvider,
 	}))
-	mux.Handle(providerDetailPrefix, http.HandlerFunc(server.handleProvider))
+	mux.Handle(providerDetailPrefix, server.reviewed(http.HandlerFunc(server.handleProvider)))
 
 	mux.Handle(adaptersPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet: server.listAdapters,
@@ -150,19 +188,43 @@ func NewHandler(appCfg config.AppConfig, manager *runtime.Manager, providers *pr
 
 	mux.Handle(instancesPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet:  server.listInstances,
-		http.MethodPost: server.createInstance,
+		http.MethodPost: server.protectedChange(server.createInstance),
 	}))
-	mux.Handle(instanceDetailPrefix, http.HandlerFunc(server.handleInstance))
+	mux.Handle(instanceDetailPrefix, server.reviewed(http.HandlerFunc(server.handleInstance)))
 
 	mux.Handle(riskLimitsPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet: server.getRiskLimits,
-		http.MethodPut: server.updateRiskLimits,
+		http.MethodPut: server.protectedChange(server.updateRiskLimits),
 	}))
 
 	mux.Handle(contextBackupPath, server.methodHandlers(map[string]handlerFunc{
 		http.MethodGet:  server.handleContextBackupExport,
-		http.MethodPost: server.handleContextBackupRestore,
+		http.MethodPost: server.protectedChange(server.handleContextBackupRestore),
 	}))
 
-	return withCORS(withMutableRouteAuth(mux, appCfg.APIServer.AuthToken))
+	// Resuming can authorize running strategies. Check both versions
+	// under the same lock as changes to their scopes and credentials.
+	mux.HandleFunc("POST /risk/resume", server.resume)
+	root := http.NewServeMux()
+	root.Handle("/", server.serializeMutations(mux))
+	// An operator stop must not queue behind a slow provider startup or
+	// registry compilation. The shared order gate serializes its own writes.
+	root.HandleFunc("POST /risk/halt", server.halt)
+	root.HandleFunc("POST /risk/reconcile", server.reconcileOrders)
+	server.mountOrders(root, appCfg.APIServer.AuthToken)
+	if services.Sources != nil {
+		server.mountStrategySources(root, services.Sources)
+	}
+	if services.Markets != nil && services.Jobs != nil {
+		markets := marketAPI{data: services.Markets, jobs: services.Jobs, lab: services.Lab}
+		root.Handle("/markets/", markets.routes())
+	}
+	if services.Lab != nil && services.Jobs != nil {
+		experiments := simulationAPI{lab: services.Lab, jobs: services.Jobs}
+		routes := experiments.routes()
+		root.Handle("/simulations", routes)
+		root.Handle("/simulations/", routes)
+	}
+	server.mountTransfers(root, appCfg.APIServer, services.Transfers)
+	return withCORS(withMutableRouteAuth(root, appCfg.APIServer.AuthToken), appCfg.APIServer.AllowedOrigins)
 }

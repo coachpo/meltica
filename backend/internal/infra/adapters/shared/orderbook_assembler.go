@@ -1,9 +1,9 @@
 package shared
 
 import (
-	"errors"
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,270 +13,176 @@ import (
 	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
-// ErrSnapshotIDRequired indicates that a snapshot operation was attempted without a sequence identifier.
-var ErrSnapshotIDRequired = errors.New("orderbook assembler: snapshot sequence id required")
-
-// DiffLevel represents a single price level update from an order book diff stream.
-type DiffLevel struct {
-	Price    string
-	Quantity string
-}
-
-// OrderBookDiff wraps an order book diff update along with its sequencing metadata.
+// OrderBookDiff contains absolute replacement quantities. PreviousID identifies
+// linked streams, whose sequence may reset while the chain stays continuous.
 type OrderBookDiff struct {
 	SequenceID uint64
-	Bids       []DiffLevel
-	Asks       []DiffLevel
+	PreviousID *uint64
+	Bids, Asks []schema.PriceLevel
 	Timestamp  time.Time
 }
 
-// OrderBookAssembler maintains an in-memory order book by combining REST snapshots with streaming diffs.
+// A numeric price key unifies equivalent prices. Preserve the original wire
+// representation separately: it participates in venue checksums.
+type level struct {
+	price  decimal.Decimal
+	wire   schema.PriceLevel
+	remove bool
+}
+
+type bookChange struct {
+	seq        uint64
+	bids, asks []level
+	at         time.Time
+}
+
+type bookSide map[string]level
+
+// OrderBookAssembler retains full depth while limiting emitted snapshots.
 type OrderBookAssembler struct {
 	mu          sync.Mutex
 	depth       int
 	initialized bool
-	bids        map[string]decimal.Decimal
-	asks        map[string]decimal.Decimal
-	pending     []OrderBookDiff
+	bids, asks  bookSide
+	pending     []bookChange
 	lastSeq     uint64
 	lastUpdate  time.Time
 }
 
-// NewOrderBookAssembler constructs a new assembler limited to depth price levels (<=0 keeps full depth).
+// NewOrderBookAssembler limits published depth per side; zero retains all levels.
 func NewOrderBookAssembler(depth int) *OrderBookAssembler {
-	return &OrderBookAssembler{
-		mu:          sync.Mutex{},
-		depth:       depth,
-		initialized: false,
-		bids:        make(map[string]decimal.Decimal),
-		asks:        make(map[string]decimal.Decimal),
-		pending:     nil,
-		lastSeq:     0,
-		lastUpdate:  time.Time{},
-	}
+	book := new(OrderBookAssembler)
+	book.depth = depth
+	return book
 }
 
-// HasSnapshot reports whether the assembler has applied an initial REST snapshot.
+// HasSnapshot reports whether the assembler has a valid initial book.
 func (a *OrderBookAssembler) HasSnapshot() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.initialized
 }
 
-// ApplySnapshot resets the book state using a REST snapshot and applies any queued diffs.
-func (a *OrderBookAssembler) ApplySnapshot(seq uint64, snapshot schema.BookSnapshotPayload) (schema.BookSnapshotPayload, error) {
-	if seq == 0 {
-		if snapshot.FinalUpdateID != 0 {
-			seq = snapshot.FinalUpdateID
-		} else if snapshot.FirstUpdateID != 0 {
-			seq = snapshot.FirstUpdateID
+func parseLevels(input []schema.PriceLevel, diff bool) ([]level, error) {
+	out := make([]level, 0, len(input))
+	for _, v := range input {
+		v.Price, v.Quantity = strings.TrimSpace(v.Price), strings.TrimSpace(v.Quantity)
+		price, err := decimal.NewFromString(v.Price)
+		if err != nil || !price.IsPositive() {
+			return nil, fmt.Errorf("invalid book price %q", v.Price)
 		}
-	}
-	if seq == 0 {
-		var empty schema.BookSnapshotPayload
-		return empty, ErrSnapshotIDRequired
-	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	a.resetLocked()
-	if err := a.replaceSideLocked(a.bids, snapshot.Bids); err != nil {
-		var empty schema.BookSnapshotPayload
-		return empty, err
-	}
-	if err := a.replaceSideLocked(a.asks, snapshot.Asks); err != nil {
-		var empty schema.BookSnapshotPayload
-		return empty, err
-	}
-	a.initialized = true
-	a.lastSeq = seq
-	if !snapshot.LastUpdate.IsZero() {
-		a.lastUpdate = snapshot.LastUpdate
-	} else {
-		a.lastUpdate = time.Now()
-	}
-
-	result := a.buildSnapshotLocked(seq, seq)
-	if len(a.pending) == 0 {
-		return result, nil
-	}
-
-	sort.SliceStable(a.pending, func(i, j int) bool {
-		return a.pending[i].SequenceID < a.pending[j].SequenceID
-	})
-
-	for _, diff := range a.pending {
-		if diff.SequenceID <= a.lastSeq {
-			continue
+		qty := decimal.Zero
+		if v.Quantity != "" || !diff {
+			qty, err = decimal.NewFromString(v.Quantity)
+			if err != nil || qty.IsNegative() {
+				return nil, fmt.Errorf("invalid quantity %q at price %q", v.Quantity, v.Price)
+			}
 		}
-		updated, err := a.applyDiffLocked(diff)
-		if err != nil {
-			var empty schema.BookSnapshotPayload
-			return empty, err
-		}
-		result = updated
+		out = append(out, level{price: price, wire: v, remove: qty.IsZero()})
 	}
-	a.pending = a.pending[:0]
-	return result, nil
+	return out, nil
 }
 
-// ApplyDiff applies a single diff update. It returns the resulting full snapshot and whether the diff was applied.
+func (s bookSide) apply(updates []level) {
+	for _, v := range updates {
+		key := v.price.String()
+		if v.remove {
+			delete(s, key)
+		} else {
+			s[key] = v
+		}
+	}
+}
+
+// ApplySnapshot replaces both sides atomically and replays buffered updates
+// newer than the supplied venue sequence. Zero is a valid OKX sequence.
+func (a *OrderBookAssembler) ApplySnapshot(seq uint64, snapshot schema.BookSnapshotPayload) (schema.BookSnapshotPayload, error) {
+	bids, err := parseLevels(snapshot.Bids, false)
+	if err != nil {
+		return schema.BookSnapshotPayload{}, err
+	}
+	asks, err := parseLevels(snapshot.Asks, false)
+	if err != nil {
+		return schema.BookSnapshotPayload{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.bids, a.asks = make(bookSide, len(bids)), make(bookSide, len(asks))
+	a.initialized = true
+	a.applyLocked(bookChange{seq: seq, bids: bids, asks: asks, at: snapshot.LastUpdate})
+	slices.SortStableFunc(a.pending, func(x, y bookChange) int { return cmp.Compare(x.seq, y.seq) })
+	for _, change := range a.pending {
+		if change.seq > a.lastSeq {
+			a.applyLocked(change)
+		}
+	}
+	a.pending = nil
+	return a.snapshotLocked(seq), nil
+}
+
+// ApplyDiff applies a valid update to both sides, or leaves the book untouched.
 func (a *OrderBookAssembler) ApplyDiff(diff OrderBookDiff) (schema.BookSnapshotPayload, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	if !a.initialized {
-		a.pending = append(a.pending, diff)
-		var empty schema.BookSnapshotPayload
+	var empty schema.BookSnapshotPayload
+	if diff.PreviousID != nil {
+		if !a.initialized || *diff.PreviousID != a.lastSeq {
+			return empty, false, fmt.Errorf("previous sequence %d does not match %d", *diff.PreviousID, a.lastSeq)
+		}
+		if diff.SequenceID == a.lastSeq && len(diff.Bids)+len(diff.Asks) == 0 {
+			return empty, false, nil
+		}
+	} else if diff.SequenceID <= a.lastSeq {
 		return empty, false, nil
 	}
-	if diff.SequenceID == 0 || diff.SequenceID <= a.lastSeq {
-		var empty schema.BookSnapshotPayload
-		return empty, false, nil
-	}
-
-	payload, err := a.applyDiffLocked(diff)
+	bids, err := parseLevels(diff.Bids, true)
 	if err != nil {
-		var empty schema.BookSnapshotPayload
 		return empty, false, err
 	}
-	return payload, true, nil
+	asks, err := parseLevels(diff.Asks, true)
+	if err != nil {
+		return empty, false, err
+	}
+	change := bookChange{seq: diff.SequenceID, bids: bids, asks: asks, at: diff.Timestamp}
+	if !a.initialized {
+		a.pending = append(a.pending, change)
+		return empty, false, nil
+	}
+	a.applyLocked(change)
+	return a.snapshotLocked(diff.SequenceID), true, nil
 }
 
-func (a *OrderBookAssembler) applyDiffLocked(diff OrderBookDiff) (schema.BookSnapshotPayload, error) {
-	if err := a.updateSideLocked(a.bids, diff.Bids); err != nil {
-		var empty schema.BookSnapshotPayload
-		return empty, err
-	}
-	if err := a.updateSideLocked(a.asks, diff.Asks); err != nil {
-		var empty schema.BookSnapshotPayload
-		return empty, err
-	}
-	a.lastSeq = diff.SequenceID
-	if !diff.Timestamp.IsZero() {
-		a.lastUpdate = diff.Timestamp
-	} else {
-		a.lastUpdate = time.Now()
-	}
-	return a.buildSnapshotLocked(diff.SequenceID, diff.SequenceID), nil
+func (a *OrderBookAssembler) applyLocked(change bookChange) {
+	a.bids.apply(change.bids)
+	a.asks.apply(change.asks)
+	a.lastSeq = change.seq
+	a.lastUpdate = change.at
 }
 
-func (a *OrderBookAssembler) resetLocked() {
-	for price := range a.bids {
-		delete(a.bids, price)
-	}
-	for price := range a.asks {
-		delete(a.asks, price)
-	}
-	a.pending = a.pending[:0]
-	a.initialized = false
-}
-
-func (a *OrderBookAssembler) replaceSideLocked(target map[string]decimal.Decimal, levels []schema.PriceLevel) error {
-	for price := range target {
-		delete(target, price)
-	}
-	if len(levels) == 0 {
-		return nil
-	}
-	for _, level := range levels {
-		qty, err := decimal.NewFromString(strings.TrimSpace(level.Quantity))
-		if err != nil {
-			return fmt.Errorf("parse snapshot quantity %q at price %q: %w", level.Quantity, level.Price, err)
-		}
-		if qty.Sign() <= 0 {
-			continue
-		}
-		priceKey := strings.TrimSpace(level.Price)
-		target[priceKey] = qty
-	}
-	return nil
-}
-
-func (a *OrderBookAssembler) updateSideLocked(target map[string]decimal.Decimal, updates []DiffLevel) error {
-	for _, update := range updates {
-		priceKey := strings.TrimSpace(update.Price)
-		if priceKey == "" {
-			continue
-		}
-		qtyStr := strings.TrimSpace(update.Quantity)
-		if qtyStr == "" {
-			delete(target, priceKey)
-			continue
-		}
-		qty, err := decimal.NewFromString(qtyStr)
-		if err != nil {
-			return fmt.Errorf("parse diff quantity %q at price %q: %w", update.Quantity, update.Price, err)
-		}
-		if qty.Sign() <= 0 {
-			delete(target, priceKey)
-			continue
-		}
-		target[priceKey] = qty
-	}
-	return nil
-}
-
-func (a *OrderBookAssembler) buildSnapshotLocked(firstSeq, finalSeq uint64) schema.BookSnapshotPayload {
+func (a *OrderBookAssembler) snapshotLocked(first uint64) schema.BookSnapshotPayload {
 	return schema.BookSnapshotPayload{
-		Bids:          a.buildSideSnapshotLocked(a.bids, true),
-		Asks:          a.buildSideSnapshotLocked(a.asks, false),
-		Checksum:      "",
-		LastUpdate:    a.lastUpdate,
-		FirstUpdateID: firstSeq,
-		FinalUpdateID: finalSeq,
+		Bids: a.bids.snapshot(a.depth, true), Asks: a.asks.snapshot(a.depth, false),
+		Checksum: "", LastUpdate: a.lastUpdate, FirstUpdateID: first, FinalUpdateID: a.lastSeq,
 	}
 }
 
-func (a *OrderBookAssembler) buildSideSnapshotLocked(source map[string]decimal.Decimal, isBid bool) []schema.PriceLevel {
-	if len(source) == 0 {
-		return nil
+func (s bookSide) snapshot(depth int, bids bool) []schema.PriceLevel {
+	levels := make([]level, 0, len(s))
+	for _, v := range s {
+		levels = append(levels, v)
 	}
-	levels := make([]struct {
-		price decimal.Decimal
-		qty   decimal.Decimal
-		key   string
-	}, 0, len(source))
-	for key, qty := range source {
-		price, err := decimal.NewFromString(key)
-		if err != nil {
-			continue
+	slices.SortFunc(levels, func(x, y level) int {
+		if bids {
+			return y.price.Cmp(x.price)
 		}
-		if qty.Sign() <= 0 {
-			continue
-		}
-		levels = append(levels, struct {
-			price decimal.Decimal
-			qty   decimal.Decimal
-			key   string
-		}{price: price, qty: qty, key: key})
-	}
-	sort.Slice(levels, func(i, j int) bool {
-		if isBid {
-			cmp := levels[i].price.Cmp(levels[j].price)
-			if cmp == 0 {
-				return levels[i].key < levels[j].key
-			}
-			return cmp > 0
-		}
-		cmp := levels[i].price.Cmp(levels[j].price)
-		if cmp == 0 {
-			return levels[i].key < levels[j].key
-		}
-		return cmp < 0
+		return x.price.Cmp(y.price)
 	})
-
-	limit := len(levels)
-	if a.depth > 0 && limit > a.depth {
-		limit = a.depth
+	if depth > 0 && len(levels) > depth {
+		levels = levels[:depth]
 	}
-	out := make([]schema.PriceLevel, 0, limit)
-	for i := 0; i < limit; i++ {
-		out = append(out, schema.PriceLevel{
-			Price:    levels[i].price.String(),
-			Quantity: levels[i].qty.String(),
-		})
+	out := make([]schema.PriceLevel, len(levels))
+	for i, v := range levels {
+		out[i] = v.wire
 	}
 	return out
 }

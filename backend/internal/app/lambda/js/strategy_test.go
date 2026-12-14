@@ -5,6 +5,9 @@ import (
 	"io"
 	"log"
 	"testing"
+
+	"github.com/coachpo/meltica/internal/domain/market"
+	"github.com/coachpo/meltica/internal/domain/simulation"
 )
 
 const configAwareModule = `
@@ -54,9 +57,40 @@ func TestNewStrategyReceivesConfig(t *testing.T) {
 
 	logger := log.New(io.Discard, "", 0)
 	cfg := map[string]any{"logger_prefix": "[test]"}
-	strat, err := NewStrategy(module, cfg, logger)
+	strat, err := NewStrategy(t.Context(), module, cfg, logger)
 	if err != nil {
 		t.Fatalf("NewStrategy: %v", err)
 	}
 	t.Cleanup(func() { strat.Close() })
+}
+
+func TestScriptAPIIsFrozenPerRevision(t *testing.T) {
+	for _, version := range []int32{1, 2} {
+		want := "undefined"
+		if version == 2 {
+			want = "function"
+		}
+		script := `module.exports={
+    metadata:{name:"api-selector",tag:"edition",displayName:"API selector",events:["Trade"]},
+    create({runtime}){
+      if(typeof runtime.quotePrices!=="` + want + `") throw Error("wrong runtime contract");
+      return {};
+    }
+  }`
+		module, err := compileModule(t.Context(), "edition.js", []byte(script))
+		if err != nil {
+			t.Fatal(err)
+		}
+		module.Contract = version
+		strategy, err := NewStrategy(t.Context(), module, nil, nil)
+		if err != nil {
+			t.Fatal("instance", version, err)
+		}
+		strategy.Close()
+		sandbox, err := NewSandbox(t.Context(), module, nil, market.Instrument{}, new(simulation.Engine), 1, 1, nil)
+		if err != nil {
+			t.Fatal("sandbox", version, err)
+		}
+		sandbox.Close()
+	}
 }

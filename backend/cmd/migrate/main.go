@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strconv"
@@ -21,34 +22,56 @@ const (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(argv []string, out io.Writer) error {
+	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	flags.SetOutput(out)
 	var (
-		dsn     = flag.String("database", "", "PostgreSQL DSN (e.g. postgresql://user:pass@host:5432/db)")
-		dir     = flag.String("path", defaultMigrationsPath, "Override migrations directory (defaults to embedded copy)")
-		timeout = flag.Duration("timeout", defaultTimeout, "Maximum time to wait for database connectivity")
-		quiet   = flag.Bool("quiet", false, "Suppress informational logs")
+		dsn     = flags.String("database", "", "PostgreSQL DSN (prefer DATABASE_URL)")
+		dir     = flags.String("path", defaultMigrationsPath, "Override migrations directory (defaults to embedded copy)")
+		timeout = flags.Duration("timeout", defaultTimeout, "Maximum time to wait for database connectivity")
+		quiet   = flags.Bool("quiet", false, "Suppress informational logs")
 	)
-	flag.Parse()
+	if err := flags.Parse(argv); err != nil {
+		return fmt.Errorf("parse flags: %w", err)
+	}
 
-	if strings.TrimSpace(*dsn) == "" {
-		return errors.New("-database flag is required")
+	specified := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "database" {
+			specified = true
+		}
+	})
+	if specified && strings.TrimSpace(*dsn) == "" {
+		return errors.New("-database cannot be empty")
+	}
+	if !specified {
+		*dsn = strings.TrimSpace(os.Getenv("DATABASE_URL"))
+		if *dsn == "" {
+			return errors.New("DATABASE_URL or -database is required")
+		}
 	}
 	*dir = strings.TrimSpace(*dir)
 
-	args := flag.Args()
+	if *timeout <= 0 {
+		return errors.New("timeout must be positive")
+	}
+	args := flags.Args()
 	if len(args) == 0 {
 		return errors.New("command required (up|down)")
 	}
 
 	var logger *log.Logger
 	if !*quiet {
-		logger = log.New(os.Stdout, "meltica-migrate ", log.LstdFlags)
+		logger = log.New(out, "meltica-migrate ", log.LstdFlags)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -56,10 +79,16 @@ func run() error {
 
 	switch args[0] {
 	case "up":
+		if len(args) != 1 {
+			return errors.New("usage: up")
+		}
 		if err := migrations.Apply(ctx, *dsn, *dir, logger); err != nil {
 			return fmt.Errorf("apply migrations: %w", err)
 		}
 	case "down":
+		if len(args) > 2 {
+			return errors.New("usage: down [positive steps]")
+		}
 		steps := 1
 		if len(args) > 1 {
 			n, err := strconv.Atoi(args[1])

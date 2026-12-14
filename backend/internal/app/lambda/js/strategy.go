@@ -15,6 +15,8 @@ import (
 
 	"github.com/coachpo/meltica/internal/app/lambda/core"
 	"github.com/coachpo/meltica/internal/app/lambda/strategies"
+	"github.com/coachpo/meltica/internal/domain/market"
+	"github.com/coachpo/meltica/internal/domain/marketplace"
 	"github.com/coachpo/meltica/internal/domain/schema"
 )
 
@@ -37,50 +39,40 @@ type envConfig struct {
 }
 
 // NewStrategy instantiates a JavaScript strategy from the supplied module.
-func NewStrategy(module *Module, cfg map[string]any, logger *log.Logger) (*Strategy, error) {
+func NewStrategy(ctx context.Context, module *Module, cfg map[string]any, logger *log.Logger) (*Strategy, error) {
 	if module == nil {
 		return nil, fmt.Errorf("js strategy: module required")
 	}
 	baseLogger := defaultStrategyLogger(logger)
 
-	instance, err := NewInstance(module)
+	instance, err := NewInstance(ctx, module)
 	if err != nil {
 		return nil, err
 	}
 
-	bridge := newLambdaBridge()
+	bridge := newLambdaBridge(instance.ctx)
 
 	env := envConfig{
-		Config:   cloneConfig(cfg),
+		Config:   schema.CloneMap(cfg),
 		Metadata: strategies.CloneMetadata(module.Metadata),
 		Events:   append([]schema.EventType(nil), module.Metadata.Events...),
 		Helpers:  map[string]any{},
 		Runtime:  bridge.helpers(),
 	}
 
+	if module.Contract == marketplace.QuoteContract {
+		env.Runtime["quotePrices"] = bridge.quotePrices
+	}
+	if env.Config == nil {
+		env.Config = make(map[string]any)
+	}
+	env.Helpers["durationMs"] = strategies.DurationMillis
 	env.Helpers["log"] = makeLogHelper(baseLogger)
-	env.Helpers["sleep"] = makeSleepHelper()
+	env.Helpers["sleep"] = makeSleepHelper(instance.ctx)
 
-	value, err := instance.Call("create", env)
+	object, err := createHandler(instance, module.Name, env)
 	if err != nil {
-		instance.Close()
-		return nil, fmt.Errorf("js strategy %s: create failed: %w", module.Name, err)
-	}
-	rawObj, err := instance.Execute(func(rt *goja.Runtime, _ *goja.Object) (goja.Value, error) {
-		obj := value.ToObject(rt)
-		if obj == nil {
-			return nil, fmt.Errorf("create returned non-object value")
-		}
-		return obj, nil
-	})
-	if err != nil {
-		instance.Close()
-		return nil, fmt.Errorf("js strategy %s: create result invalid: %w", module.Name, err)
-	}
-	object, ok := rawObj.(*goja.Object)
-	if !ok {
-		instance.Close()
-		return nil, fmt.Errorf("js strategy %s: create result not object", module.Name)
+		return nil, err
 	}
 
 	strategy := &Strategy{
@@ -95,33 +87,19 @@ func NewStrategy(module *Module, cfg map[string]any, logger *log.Logger) (*Strat
 	return strategy, nil
 }
 
-func cloneConfig(cfg map[string]any) map[string]any {
-	if len(cfg) == 0 {
-		return map[string]any{}
-	}
-	out := make(map[string]any, len(cfg))
-	for k, v := range cfg {
-		out[k] = v
-	}
-	return out
-}
-
 func (s *Strategy) detectCrossProviderPreference() bool {
 	value, err := s.instance.Execute(func(_ *goja.Runtime, _ *goja.Object) (goja.Value, error) {
-		return s.handler.Get("wantsCrossProviderEvents"), nil
+		value := s.handler.Get("wantsCrossProviderEvents")
+		if callable, ok := goja.AssertFunction(value); ok {
+			return callable(s.handler)
+		}
+		return value, nil
 	})
-	if err != nil || value == nil || goja.IsUndefined(value) || goja.IsNull(value) {
+	if err != nil {
+		s.logError("wantsCrossProviderEvents", err)
 		return false
 	}
-	if callable, ok := goja.AssertFunction(value); ok {
-		result, err := callable(s.handler)
-		if err != nil {
-			s.logError("wantsCrossProviderEvents", err)
-			return false
-		}
-		return result.ToBoolean()
-	}
-	return value.ToBoolean()
+	return value != nil && value.ToBoolean()
 }
 
 // Close releases the underlying VM resources.
@@ -154,79 +132,92 @@ func (s *Strategy) Attach(base *core.BaseLambda) {
 
 // OnTrade dispatches trade updates to the JavaScript handler.
 func (s *Strategy) OnTrade(ctx context.Context, evt *schema.Event, payload schema.TradePayload, price float64) {
-	s.invoke("onTrade", ctx, evt, payload, price)
+	s.invoke(ctx, "onTrade", evt, payload, price)
 }
 
 // OnTicker dispatches ticker updates.
 func (s *Strategy) OnTicker(ctx context.Context, evt *schema.Event, payload schema.TickerPayload) {
-	s.invoke("onTicker", ctx, evt, payload)
+	s.invoke(ctx, "onTicker", evt, payload)
 }
 
 // OnBookSnapshot handles book snapshots.
 func (s *Strategy) OnBookSnapshot(ctx context.Context, evt *schema.Event, payload schema.BookSnapshotPayload) {
-	s.invoke("onBookSnapshot", ctx, evt, payload)
+	s.invoke(ctx, "onBookSnapshot", evt, payload)
 }
 
 // OnKlineSummary handles kline summary events.
 func (s *Strategy) OnKlineSummary(ctx context.Context, evt *schema.Event, payload schema.KlineSummaryPayload) {
-	s.invoke("onKlineSummary", ctx, evt, payload)
+	s.invoke(ctx, "onKlineSummary", evt, payload)
 }
 
 // OnInstrumentUpdate handles instrument updates.
 func (s *Strategy) OnInstrumentUpdate(ctx context.Context, evt *schema.Event, payload schema.InstrumentUpdatePayload) {
-	s.invoke("onInstrumentUpdate", ctx, evt, payload)
+	s.invoke(ctx, "onInstrumentUpdate", evt, payload)
 }
 
 // OnBalanceUpdate handles balance updates.
 func (s *Strategy) OnBalanceUpdate(ctx context.Context, evt *schema.Event, payload schema.BalanceUpdatePayload) {
-	s.invoke("onBalanceUpdate", ctx, evt, payload)
+	s.invoke(ctx, "onBalanceUpdate", evt, payload)
 }
 
 // OnOrderFilled handles filled orders.
 func (s *Strategy) OnOrderFilled(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	s.invoke("onOrderFilled", ctx, evt, payload)
+	s.invoke(ctx, "onOrderFilled", evt, payload)
 }
 
 // OnOrderRejected handles rejected orders.
 func (s *Strategy) OnOrderRejected(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload, reason string) {
-	s.invoke("onOrderRejected", ctx, evt, payload, reason)
+	s.invoke(ctx, "onOrderRejected", evt, payload, reason)
 }
 
 // OnOrderPartialFill handles partial fills.
 func (s *Strategy) OnOrderPartialFill(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	s.invoke("onOrderPartialFill", ctx, evt, payload)
+	s.invoke(ctx, "onOrderPartialFill", evt, payload)
 }
 
 // OnOrderCancelled handles cancellations.
 func (s *Strategy) OnOrderCancelled(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	s.invoke("onOrderCancelled", ctx, evt, payload)
+	s.invoke(ctx, "onOrderCancelled", evt, payload)
 }
 
 // OnOrderAcknowledged handles acknowledgements.
 func (s *Strategy) OnOrderAcknowledged(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	s.invoke("onOrderAcknowledged", ctx, evt, payload)
+	s.invoke(ctx, "onOrderAcknowledged", evt, payload)
 }
 
 // OnOrderExpired handles expirations.
 func (s *Strategy) OnOrderExpired(ctx context.Context, evt *schema.Event, payload schema.ExecReportPayload) {
-	s.invoke("onOrderExpired", ctx, evt, payload)
+	s.invoke(ctx, "onOrderExpired", evt, payload)
 }
 
 // OnRiskControl handles risk notifications.
 func (s *Strategy) OnRiskControl(ctx context.Context, evt *schema.Event, payload schema.RiskControlPayload) {
-	s.invoke("onRiskControl", ctx, evt, payload)
+	s.invoke(ctx, "onRiskControl", evt, payload)
 }
 
 // OnExtensionEvent dispatches custom extension payloads when the strategy subscribes to them.
 func (s *Strategy) OnExtensionEvent(ctx context.Context, evt *schema.Event, payload any) {
-	s.invoke("onExtensionEvent", ctx, evt, payload)
+	s.invoke(ctx, "onExtensionEvent", evt, payload)
 }
 
-func (s *Strategy) invoke(method string, args ...any) {
+func (s *Strategy) invoke(ctx context.Context, method string, evt *schema.Event, args ...any) {
 	if s == nil {
 		return
 	}
-	if _, err := s.instance.CallMethod(s.handler, method, args...); err != nil {
+	// JS may retain the envelope beyond the callback. Never give it a pointer
+	// to an event that the pool will reset and lend to another subscriber.
+	params := []any{ctx, *evt}
+	_, err := s.instance.Execute(func(rt *goja.Runtime, _ *goja.Object) (goja.Value, error) {
+		// Different event types can arrive concurrently. Bind helpers to the
+		// callback inside the same critical section used by Goja.
+		s.runtime.signal = evt.Signal()
+		s.runtime.market = schema.MarketKey{Provider: evt.Provider, Symbol: evt.Symbol}
+		if evt.Type == schema.EventTypeBalanceUpdate || evt.Type == schema.ExtensionEventType {
+			s.runtime.market.Symbol = ""
+		}
+		return invokeFunction(rt, s.handler, s.handler, method, append(params, args...))
+	})
+	if err != nil {
 		if errors.Is(err, ErrFunctionMissing) {
 			return
 		}
@@ -272,18 +263,21 @@ func stringifyLogArgs(args ...any) string {
 		if i > 0 {
 			builder.WriteByte(' ')
 		}
-		builder.WriteString(fmt.Sprint(arg))
+		_, _ = fmt.Fprint(&builder, arg)
 	}
 	return builder.String()
 }
 
-func makeSleepHelper() func(any) {
+func makeSleepHelper(ctx context.Context) func(any) {
 	return func(value any) {
 		duration := parseSleepDuration(value)
 		if duration <= 0 {
 			return
 		}
-		time.Sleep(duration)
+		select {
+		case <-ctx.Done():
+		case <-time.After(duration):
+		}
 	}
 }
 
@@ -333,13 +327,16 @@ func parseSleepDuration(value any) time.Duration {
 }
 
 type lambdaBridge struct {
-	base atomic.Pointer[core.BaseLambda]
+	ctx    context.Context
+	base   atomic.Pointer[core.BaseLambda]
+	market schema.MarketKey
+	signal schema.Signal
 }
 
-func newLambdaBridge() *lambdaBridge {
-	return &lambdaBridge{
-		base: atomic.Pointer[core.BaseLambda]{},
-	}
+func newLambdaBridge(ctx context.Context) *lambdaBridge {
+	bridge := new(lambdaBridge)
+	bridge.ctx = ctx
+	return bridge
 }
 
 func (b *lambdaBridge) attach(base *core.BaseLambda) {
@@ -358,7 +355,36 @@ func (b *lambdaBridge) helpers() map[string]any {
 		"getAskPrice":       b.askPrice,
 		"isDryRun":          b.isDryRun,
 		"getLastPrice":      b.getLastPrice,
+		"openOrderCount":    b.openOrderCount,
 	}
+}
+
+func (b *lambdaBridge) quotePrices(reference string, adjustments ...string) (market.PricePair, error) {
+	base := b.snapshot()
+	if base == nil || !b.isTradingActive() {
+		return market.PricePair{}, fmt.Errorf("lambda unavailable")
+	}
+	prices, err := base.QuotePrices(b.market, reference, adjustments...)
+	if err != nil {
+		return market.PricePair{}, fmt.Errorf("quote prices: %w", err)
+	}
+	return prices, nil
+}
+
+func (b *lambdaBridge) openOrderCount(side string) (int, error) {
+	base := b.snapshot()
+	if base == nil {
+		return 0, fmt.Errorf("lambda unavailable")
+	}
+	direction, err := parseTradeSide(side)
+	if err != nil {
+		return 0, err
+	}
+	n, err := base.OpenOrderCount(b.market, direction)
+	if err != nil {
+		return 0, fmt.Errorf("open orders: %w", err)
+	}
+	return n, nil
 }
 
 func (b *lambdaBridge) snapshot() *core.BaseLambda {
@@ -370,7 +396,7 @@ func (b *lambdaBridge) isTradingActive() bool {
 	if base == nil {
 		return false
 	}
-	return base.IsTradingActive()
+	return b.ctx.Err() == nil && base.IsTradingActive()
 }
 
 func (b *lambdaBridge) providers() []string {
@@ -394,7 +420,7 @@ func (b *lambdaBridge) getLastPrice() float64 {
 	if base == nil {
 		return 0
 	}
-	return base.GetLastPrice()
+	return base.GetMarketState(b.market).LastPrice
 }
 
 func (b *lambdaBridge) bidPrice() float64 {
@@ -402,7 +428,7 @@ func (b *lambdaBridge) bidPrice() float64 {
 	if base == nil {
 		return 0
 	}
-	return base.GetBidPrice()
+	return base.GetMarketState(b.market).BidPrice
 }
 
 func (b *lambdaBridge) askPrice() float64 {
@@ -410,7 +436,7 @@ func (b *lambdaBridge) askPrice() float64 {
 	if base == nil {
 		return 0
 	}
-	return base.GetAskPrice()
+	return base.GetMarketState(b.market).AskPrice
 }
 
 func (b *lambdaBridge) marketState() map[string]float64 {
@@ -418,7 +444,7 @@ func (b *lambdaBridge) marketState() map[string]float64 {
 	if base == nil {
 		return map[string]float64{}
 	}
-	state := base.GetMarketState()
+	state := base.GetMarketState(b.market)
 	return map[string]float64{
 		"last":      state.LastPrice,
 		"bid":       state.BidPrice,
@@ -433,61 +459,53 @@ func (b *lambdaBridge) selectProvider(seed any) (string, error) {
 	if base == nil {
 		return "", fmt.Errorf("lambda unavailable")
 	}
-	value := convertSeed(seed)
-	provider, err := base.SelectProvider(value)
-	if err == nil && strings.TrimSpace(provider) != "" {
-		return provider, nil
+	provider, err := base.SelectProvider(convertSeed(seed))
+	if err != nil {
+		return "", fmt.Errorf("select provider: %w", err)
 	}
-	providers := base.Providers()
-	if len(providers) == 0 {
-		return "", fmt.Errorf("no providers configured")
-	}
-	return providers[0], nil
+	return provider, nil
 }
 
-func (b *lambdaBridge) submitMarketOrder(provider string, side any, quantity string) error {
+func (b *lambdaBridge) submitMarketOrder(provider string, side any, quantity string, symbol ...string) error {
+	return b.submit(provider, side, quantity, nil, symbol, true)
+}
+
+func (b *lambdaBridge) submitOrder(provider string, side any, quantity string, price any, symbol ...string) error {
+	return b.submit(provider, side, quantity, price, symbol, false)
+}
+
+func (b *lambdaBridge) submit(provider string, side any, quantity string, price any, symbols []string, market bool) error {
 	base := b.snapshot()
 	if base == nil {
 		return fmt.Errorf("lambda unavailable")
 	}
-	sideValue, err := parseTradeSide(side)
+	direction, err := parseTradeSide(side)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(provider) == "" {
-		providers := base.Providers()
-		if len(providers) == 0 {
-			return fmt.Errorf("provider required")
+		provider = b.market.Provider
+	}
+	symbol := b.market.Symbol
+	if len(symbols) > 1 {
+		return fmt.Errorf("provide one instrument symbol")
+	}
+	if len(symbols) == 1 {
+		symbol = strings.TrimSpace(symbols[0])
+		if symbol == "" {
+			return fmt.Errorf("instrument symbol required")
 		}
-		provider = providers[0]
 	}
-	if err := base.SubmitMarketOrder(context.Background(), provider, sideValue, quantity); err != nil {
-		return fmt.Errorf("submit market order: %w", err)
-	}
-	return nil
-}
-
-func (b *lambdaBridge) submitOrder(provider string, side any, quantity string, price any) error {
-	base := b.snapshot()
-	if base == nil {
-		return fmt.Errorf("lambda unavailable")
-	}
-	sideValue, err := parseTradeSide(side)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(provider) == "" {
-		providers := base.Providers()
-		if len(providers) == 0 {
-			return fmt.Errorf("provider required")
+	if market {
+		err = base.SubmitMarketOrder(b.ctx, b.signal, provider, symbol, direction, quantity)
+	} else {
+		value, parseErr := parsePriceString(price)
+		if parseErr != nil {
+			return parseErr
 		}
-		provider = providers[0]
+		err = base.SubmitOrder(b.ctx, b.signal, provider, symbol, direction, quantity, value)
 	}
-	priceStr, err := parsePriceString(price)
 	if err != nil {
-		return err
-	}
-	if err := base.SubmitOrder(context.Background(), provider, sideValue, quantity, priceStr); err != nil {
 		return fmt.Errorf("submit order: %w", err)
 	}
 	return nil
@@ -646,4 +664,19 @@ func parsePriceString(value any) (*string, error) {
 	default:
 		return nil, fmt.Errorf("unsupported price type %T", value)
 	}
+}
+
+func createHandler(instance *Instance, name string, env any) (*goja.Object, error) {
+	value, err := instance.Call("create", env)
+	if err != nil {
+		instance.Close()
+		return nil, fmt.Errorf("js strategy %s: create failed: %w", name, err)
+	}
+	object, ok := value.(*goja.Object)
+	if !ok {
+		instance.Close()
+		return nil, fmt.Errorf("js strategy %s: create result not object", name)
+	}
+
+	return object, nil
 }

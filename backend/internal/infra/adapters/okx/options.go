@@ -21,9 +21,9 @@ type privateMetadata struct {
 	privateWSURL    string
 	instrumentsPath string
 	booksPath       string
-	accountPath     string
-	orderPath       string
-	depthParam      string
+
+	orderPath  string
+	depthParam string
 }
 
 var okxPublicMetadata = publicMetadata{
@@ -34,14 +34,14 @@ var okxPublicMetadata = publicMetadata{
 }
 
 var okxPrivateMetadata = privateMetadata{
-	apiBaseURL:      "https://www.okx.com",
+	apiBaseURL:      "https://openapi.okx.com",
 	publicWSURL:     "wss://ws.okx.com:8443/ws/v5/public",
 	privateWSURL:    "wss://ws.okx.com:8443/ws/v5/private",
 	instrumentsPath: "/api/v5/public/instruments",
 	booksPath:       "/api/v5/market/books",
-	accountPath:     "/api/v5/account/balance",
-	orderPath:       "/api/v5/trade/order",
-	depthParam:      "sz",
+
+	orderPath:  "/api/v5/trade/order",
+	depthParam: "sz",
 }
 
 var okxAdapterMetadata = provider.AdapterMetadata{
@@ -52,6 +52,7 @@ var okxAdapterMetadata = provider.AdapterMetadata{
 	Capabilities: []string{
 		"market-data",
 		"trading",
+		"manual-transfers",
 	},
 	SettingsSchema: []provider.AdapterSetting{
 		{Name: "api_key", Type: "string", Description: "API key for authenticated REST and user data streams", Default: "", Required: false},
@@ -144,10 +145,6 @@ func (o Options) websocketURL() string {
 
 func (o Options) privateWebsocketURL() string {
 	return strings.TrimSpace(o.privateMeta.privateWSURL)
-}
-
-func (o Options) accountEndpoint() string {
-	return o.restEndpoint(o.privateMeta.accountPath)
 }
 
 func (o Options) orderEndpoint() string {

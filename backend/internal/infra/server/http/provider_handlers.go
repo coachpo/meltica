@@ -4,34 +4,76 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"net/url"
+	"slices"
 	"strings"
 
-	json "github.com/goccy/go-json"
+	"github.com/coachpo/meltica/internal/domain/contextstore"
+	"github.com/coachpo/meltica/internal/domain/providerstore"
 
 	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/domain/orderstore"
 	"github.com/coachpo/meltica/internal/infra/config"
 )
 
+type providerSummaryResponse struct {
+	provider.RuntimeMetadata
+	Baseline bool `json:"baseline"`
+}
+type providerDetailResponse struct {
+	provider.RuntimeDetail
+	Baseline bool `json:"baseline"`
+}
+
+func (s *httpServer) configuredProvider(name string) bool {
+	_, configured := s.baseProviders[config.ResourceKey(name)]
+	return configured
+}
+
+func (s *httpServer) providerResponse(detail provider.RuntimeDetail) providerDetailResponse {
+	detail.DependentInstances = s.instancesUsingProvider(detail.Name)
+	detail.DependentInstanceCount = len(detail.DependentInstances)
+	return providerDetailResponse{RuntimeDetail: detail, Baseline: s.configuredProvider(detail.Name)}
+}
+
+func (s *httpServer) writeProviderReceipt(w http.ResponseWriter, code int, detail provider.RuntimeDetail) {
+	if code == http.StatusAccepted {
+		w.Header().Set("Location", providerDetailPrefix+url.PathEscape(detail.Name))
+	}
+	writeJSON(w, code, s.providerResponse(detail))
+}
+
 func (s *httpServer) listProviders(w http.ResponseWriter, _ *http.Request) {
 	if s.providers == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"providers": []provider.RuntimeMetadata{}})
 		return
 	}
+	s.control.RLock()
 	metadata := s.providers.ProviderMetadataSnapshot()
 	usage := s.providerUsage()
+	s.control.RUnlock()
+	responses := make([]providerSummaryResponse, len(metadata))
 	for i := range metadata {
-		nameKey := strings.ToLower(strings.TrimSpace(metadata[i].Name))
+		nameKey := metadata[i].Name
 		if dependents, ok := usage[nameKey]; ok {
-			metadata[i].DependentInstances = cloneStringSlice(dependents)
+			metadata[i].DependentInstances = slices.Clone(dependents)
 			metadata[i].DependentInstanceCount = len(dependents)
 		} else {
 			metadata[i].DependentInstances = []string{}
 			metadata[i].DependentInstanceCount = 0
 		}
+		responses[i] = providerSummaryResponse{RuntimeMetadata: metadata[i], Baseline: s.configuredProvider(nameKey)}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": metadata})
+	writeJSON(w, http.StatusOK, map[string]any{"providers": responses})
+}
+
+func (s *httpServer) beginProviderCommit() (func(), error) {
+	s.control.Lock()
+	if s.contextBlocked() {
+		s.control.Unlock()
+		return nil, contextstore.ErrUnverified
+	}
+	return s.control.Unlock, nil
 }
 
 func (s *httpServer) createProvider(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +81,6 @@ func (s *httpServer) createProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "provider manager unavailable")
 		return
 	}
-	limitRequestBody(w, r)
 	payload, err := decodeProviderPayload(r)
 	if err != nil {
 		writeDecodeError(w, err)
@@ -55,20 +96,16 @@ func (s *httpServer) createProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !s.providers.Registry().HasAdapter(spec.Adapter) {
+		writeError(w, http.StatusBadRequest, "unknown provider adapter")
+		return
+	}
 	detail, err := s.providers.Create(r.Context(), spec, false)
 	if err != nil {
 		s.writeProviderError(w, err)
 		return
 	}
-	if enabled {
-		if _, err := s.providers.StartProviderAsync(spec.Name); err != nil {
-			s.writeProviderError(w, err)
-			return
-		}
-	}
-	location := providerDetailPrefix + spec.Name
-	w.Header().Set("Location", location)
-	writeJSON(w, http.StatusAccepted, detail)
+	s.finishProviderSave(w, detail, enabled, http.StatusAccepted)
 }
 
 func (s *httpServer) writeProviderDetail(w http.ResponseWriter, name string) {
@@ -80,15 +117,16 @@ func (s *httpServer) writeProviderDetail(w http.ResponseWriter, name string) {
 		writeError(w, http.StatusNotFound, "provider not found")
 		return
 	}
+	s.control.RLock()
 	meta, ok := s.providers.ProviderMetadataFor(name)
 	if !ok {
+		s.control.RUnlock()
 		writeError(w, http.StatusNotFound, "provider not found")
 		return
 	}
-	dependents := s.instancesUsingProvider(name)
-	meta.DependentInstances = dependents
-	meta.DependentInstanceCount = len(dependents)
-	writeJSON(w, http.StatusOK, meta)
+	response := s.providerResponse(meta)
+	s.control.RUnlock()
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *httpServer) handleProvider(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +153,13 @@ func (s *httpServer) handleProvider(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method == http.MethodDelete && !noActionFields(w, r) {
+		return
+	}
+	if (r.Method == http.MethodDelete || r.Method == http.MethodPut) && s.configuredProvider(name) {
+		writeError(w, http.StatusConflict, "provider is managed by the gateway configuration; change the configuration and restart")
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.writeProviderDetail(w, name)
@@ -123,7 +168,6 @@ func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusServiceUnavailable, "provider manager unavailable")
 			return
 		}
-		limitRequestBody(w, r)
 		payload, err := decodeProviderPayload(r)
 		if err != nil {
 			writeDecodeError(w, err)
@@ -131,7 +175,7 @@ func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Reque
 		}
 		if strings.TrimSpace(payload.Name) == "" {
 			payload.Name = name
-		} else if !strings.EqualFold(strings.TrimSpace(payload.Name), name) {
+		} else if strings.TrimSpace(payload.Name) != name {
 			writeError(w, http.StatusBadRequest, "provider name mismatch")
 			return
 		}
@@ -140,12 +184,48 @@ func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		detail, err := s.providers.Update(r.Context(), spec, enabled)
+		if !s.providers.Registry().HasAdapter(spec.Adapter) {
+			writeError(w, http.StatusBadRequest, "unknown provider adapter")
+			return
+		}
+		if !s.providers.HasProvider(name) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		for _, id := range s.instancesUsingProvider(name) {
+			if current, ok := s.manager.Instance(id); ok && current.Running {
+				writeError(w, http.StatusConflict, "stop dependent instance "+id+" before editing this provider")
+				return
+			}
+		}
+		changed, err := s.providers.ChangesAccount(spec, payload.ClearCredentials)
 		if err != nil {
 			s.writeProviderError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, detail)
+		if changed {
+			if err := s.verifyTransferReview(r, []string{name}); err != nil {
+				writeTransferReviewError(w, err)
+				return
+			}
+		}
+		// A failed unsubscribe can outlive a stopped VM. Finish that cleanup
+		// before discarding the provider's subscription manager.
+		if stops := s.stopProviderDependents(name); stops.err != nil {
+			s.writeProviderProgress(w, name, "dependents", stops.attempted, stops.err)
+			return
+		}
+		var detail provider.RuntimeDetail
+		if payload.ClearCredentials {
+			detail, err = s.providers.Update(r.Context(), spec, false)
+		} else {
+			detail, err = s.providers.UpdateSettings(r.Context(), spec)
+		}
+		if err != nil {
+			s.writeProviderError(w, err)
+			return
+		}
+		s.finishProviderSave(w, detail, enabled, http.StatusOK)
 	case http.MethodDelete:
 		if s.providers == nil {
 			writeError(w, http.StatusServiceUnavailable, "provider manager unavailable")
@@ -154,6 +234,14 @@ func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Reque
 		dependents := s.instancesUsingProvider(name)
 		if len(dependents) > 0 {
 			writeError(w, http.StatusConflict, fmt.Sprintf("provider %s is in use by instances: %s", name, strings.Join(dependents, ", ")))
+			return
+		}
+		if !s.providers.HasProvider(name) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		if err := s.verifyTransferReview(r, []string{name}); err != nil {
+			writeTransferReviewError(w, err)
 			return
 		}
 		if err := s.providers.Remove(name); err != nil {
@@ -169,37 +257,46 @@ func (s *httpServer) handleProviderResource(w http.ResponseWriter, r *http.Reque
 func (s *httpServer) handleProviderAction(w http.ResponseWriter, r *http.Request, name, action string) {
 	switch action {
 	case "start":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, http.MethodPost)
+		if !lifecyclePost(w, r) {
 			return
 		}
 		if s.providers == nil {
 			writeError(w, http.StatusServiceUnavailable, "provider manager unavailable")
 			return
 		}
-		detail, err := s.providers.StartProviderAsync(name)
+		detail, err := s.providers.StartProviderAsync(name, s.beginProviderCommit)
 		if err != nil {
 			s.writeProviderError(w, err)
 			return
 		}
-		location := providerDetailPrefix + name
-		w.Header().Set("Location", location)
-		writeJSON(w, http.StatusAccepted, detail)
+		s.writeProviderReceipt(w, http.StatusAccepted, detail)
 	case "stop":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, http.MethodPost)
+		if !lifecyclePost(w, r) {
 			return
 		}
 		if s.providers == nil {
 			writeError(w, http.StatusServiceUnavailable, "provider manager unavailable")
+			return
+		}
+		if !s.providers.HasProvider(name) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		stops := s.stopProviderDependents(name)
+		if stops.blocked {
+			s.writeProviderProgress(w, name, "dependents", stops.attempted, stops.err)
 			return
 		}
 		detail, err := s.providers.StopProvider(name)
+		if stops.err != nil || errors.Is(err, provider.ErrPersistence) || errors.Is(err, contextstore.ErrUnverified) {
+			s.writeProviderProgress(w, name, "disconnect", stops.attempted, errors.Join(stops.err, err))
+			return
+		}
 		if err != nil {
 			s.writeProviderError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, detail)
+		s.writeProviderReceipt(w, http.StatusOK, detail)
 	case providerBalancesSuffix:
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -250,10 +347,18 @@ func (s *httpServer) getAdapter(w http.ResponseWriter, r *http.Request) {
 
 func (s *httpServer) writeProviderError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, contextstore.ErrUnverified):
+		s.writeContextUnavailable(w)
+	case errors.Is(err, providerstore.ErrProviderInUse):
+		writeError(w, http.StatusConflict, providerstore.ErrProviderInUse.Error())
+	case errors.Is(err, provider.ErrPersistence):
+		writeError(w, http.StatusInternalServerError, "provider persistence failed")
 	case errors.Is(err, provider.ErrProviderExists):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, provider.ErrProviderNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, provider.ErrStopPending):
+		writeError(w, http.StatusConflict, provider.ErrStopPending.Error())
 	case errors.Is(err, provider.ErrProviderRunning):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, provider.ErrProviderStarting):
@@ -294,27 +399,12 @@ func (s *httpServer) handleProviderBalances(w http.ResponseWriter, r *http.Reque
 }
 
 func decodeProviderPayload(r *http.Request) (providerPayload, error) {
-	defer func() {
-		_ = r.Body.Close()
-	}()
 	var payload providerPayload
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&payload); err != nil {
-		return payload, fmt.Errorf("decode payload: %w", err)
+	err := decodeBody(r, &payload, false)
+	if err == nil && payload.Adapter.Config == nil {
+		err = fmt.Errorf("adapter.config object required")
 	}
-	return payload, nil
-}
-
-func decodeStrategyModulePayload(r *http.Request) (strategyModulePayload, error) {
-	defer func() {
-		_ = r.Body.Close()
-	}()
-	var payload strategyModulePayload
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&payload); err != nil {
-		return payload, fmt.Errorf("decode payload: %w", err)
-	}
-	return payload, nil
+	return payload, err
 }
 
 func buildProviderSpecFromPayload(payload providerPayload) (config.ProviderSpec, bool, error) {
@@ -422,51 +512,10 @@ func (s *httpServer) providerUsage() map[string][]string {
 	if s.manager == nil {
 		return usage
 	}
-	appendProvider := func(list *[]string, seen map[string]struct{}, name string) {
-		trimmed := strings.TrimSpace(name)
-		if trimmed == "" {
-			return
+	for _, summary := range s.manager.Instances() {
+		for _, name := range summary.Providers {
+			usage[name] = append(usage[name], summary.ID)
 		}
-		normalized := strings.ToLower(trimmed)
-		if _, exists := seen[normalized]; exists {
-			return
-		}
-		seen[normalized] = struct{}{}
-		*list = append(*list, normalized)
-	}
-	summaries := s.manager.Instances()
-	for _, summary := range summaries {
-		if s.isBaselineLambda(summary.ID) {
-			continue
-		}
-		normalizedProviders := make([]string, 0, len(summary.Providers))
-		seen := make(map[string]struct{}, len(summary.Providers))
-		for _, providerName := range summary.Providers {
-			appendProvider(&normalizedProviders, seen, providerName)
-		}
-		if len(normalizedProviders) == 0 {
-			if snapshot, ok := s.manager.Instance(summary.ID); ok {
-				for _, providerName := range snapshot.Providers {
-					appendProvider(&normalizedProviders, seen, providerName)
-				}
-				if len(normalizedProviders) == 0 && len(snapshot.ProviderSymbols) > 0 {
-					providerNames := make([]string, 0, len(snapshot.ProviderSymbols))
-					for name := range snapshot.ProviderSymbols {
-						providerNames = append(providerNames, name)
-					}
-					sort.Strings(providerNames)
-					for _, providerName := range providerNames {
-						appendProvider(&normalizedProviders, seen, providerName)
-					}
-				}
-			}
-		}
-		for _, key := range normalizedProviders {
-			usage[key] = append(usage[key], summary.ID)
-		}
-	}
-	for key := range usage {
-		sort.Strings(usage[key])
 	}
 	return usage
 }
@@ -477,9 +526,9 @@ func (s *httpServer) instancesUsingProvider(name string) []string {
 		return []string{}
 	}
 	usage := s.providerUsage()
-	list := usage[strings.ToLower(trimmed)]
+	list := usage[trimmed]
 	if len(list) == 0 {
 		return []string{}
 	}
-	return cloneStringSlice(list)
+	return slices.Clone(list)
 }

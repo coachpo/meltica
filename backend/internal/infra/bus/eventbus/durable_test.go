@@ -46,6 +46,9 @@ func TestDurableBusPublishPersistsAndMarksDelivered(t *testing.T) {
 		t.Fatalf("expected enqueued record, got %d", len(store.enqueued))
 	}
 	enqueued := store.enqueued[0]
+	if !enqueued.AvailableAt.After(time.Now()) {
+		t.Fatal("replay may claim an event while its first delivery is still in progress")
+	}
 	if enqueued.EventType != string(schema.EventTypeTrade) {
 		t.Fatalf("expected enqueued trade type, got %s", enqueued.EventType)
 	}
@@ -273,8 +276,8 @@ func (s *stubBus) Publish(_ context.Context, evt *schema.Event) error {
 	return nil
 }
 
-func (*stubBus) Subscribe(context.Context, schema.EventType) (SubscriptionID, <-chan *schema.Event, error) {
-	return "stub", make(chan *schema.Event), nil
+func (*stubBus) Subscribe(context.Context, schema.EventType) (SubscriptionID, *Subscription, error) {
+	return "stub", newSubscription(context.Background(), 1), nil
 }
 
 func (*stubBus) Unsubscribe(SubscriptionID) {}
@@ -286,6 +289,7 @@ type fakeOutboxStore struct {
 	enqueued           []outboxstore.Event
 	delivered          []int64
 	failed             []int64
+	quarantined        []int64
 	failedErrors       []string
 	pending            []outboxstore.EventRecord
 	claimPendingLimits []int
@@ -293,13 +297,16 @@ type fakeOutboxStore struct {
 	deleted            []int64
 }
 
-func (s *fakeOutboxStore) Enqueue(_ context.Context, evt outboxstore.Event) (outboxstore.EventRecord, error) {
-	s.nextID++
-	s.enqueued = append(s.enqueued, evt)
-	payload := json.RawMessage(append([]byte(nil), evt.Payload...))
-	record := outboxstore.EventRecord{ID: s.nextID, Payload: payload, EventType: evt.EventType}
-	s.pending = append(s.pending, record)
-	return record, nil
+func (s *fakeOutboxStore) Enqueue(_ context.Context, events ...outboxstore.Event) ([]int64, error) {
+	ids := make([]int64, len(events))
+	for i, evt := range events {
+		s.nextID++
+		s.enqueued = append(s.enqueued, evt)
+		payload := json.RawMessage(append([]byte(nil), evt.Payload...))
+		s.pending = append(s.pending, outboxstore.EventRecord{ID: s.nextID, Payload: payload, EventType: evt.EventType})
+		ids[i] = s.nextID
+	}
+	return ids, nil
 }
 
 func (s *fakeOutboxStore) ClaimPending(_ context.Context, limit int, lease time.Duration) ([]outboxstore.EventRecord, error) {
@@ -320,8 +327,13 @@ func (s *fakeOutboxStore) ClaimPending(_ context.Context, limit int, lease time.
 	return batch, nil
 }
 
-func (s *fakeOutboxStore) MarkDelivered(_ context.Context, id int64) error {
-	s.delivered = append(s.delivered, id)
+func (s *fakeOutboxStore) MarkDelivered(_ context.Context, ids ...int64) error {
+	s.delivered = append(s.delivered, ids...)
+	return nil
+}
+
+func (s *fakeOutboxStore) Quarantine(_ context.Context, id int64, _ string) error {
+	s.quarantined = append(s.quarantined, id)
 	return nil
 }
 
@@ -470,5 +482,148 @@ func TestDurableBusPublishExtensionPayloadOverCapReturnsEventToPool(t *testing.T
 	poolMgr.ReturnEventInst(reclaimed)
 	if err := poolMgr.Shutdown(ctx); err != nil {
 		t.Fatalf("shutdown pool: %v", err)
+	}
+}
+
+func TestProjectionFailureRetainsOutboxUntilReplay(t *testing.T) {
+	inner := &stubBus{}
+	store := &fakeOutboxStore{}
+	pools := pool.NewPoolManager()
+	if err := pools.RegisterPool("Event", 1, 0, func() any { return new(schema.Event) }); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("account transaction failed")
+	calls := 0
+	bus := NewDurableBus(inner, store, WithReplayDisabled(), WithDurablePoolManager(pools),
+		WithProjection(func(_ context.Context, evt *schema.Event) error {
+			calls++
+			if calls == 1 {
+				return failure
+			}
+			evt.ConsumerID = "known-owner"
+			return nil
+		})).(*DurableBus)
+	defer bus.Close()
+	event, err := pools.BorrowEventInst(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Type, event.EventID = schema.EventTypeExecReport, "report"
+	event.Payload = schema.ExecReportPayload{ClientOrderID: "client-id"}
+	if err := bus.Publish(t.Context(), event); !errors.Is(err, failure) {
+		t.Fatalf("publish should surface projection failure: %v", err)
+	}
+	if len(inner.published) != 0 || len(store.failed) != 1 || len(store.delivered) > 0 {
+		t.Fatal("failed projection was delivered")
+	}
+	bus.replayPendingEvents()
+	if calls != 2 || len(inner.published) != 1 || inner.published[0].ConsumerID != "known-owner" || len(store.delivered) != 1 {
+		t.Fatalf("replayed state: calls=%d, published=%v, delivered=%v", calls, inner.published, store.delivered)
+	}
+	pools.ReturnEventInst(inner.published[0])
+	if err := pools.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTypedReplayPreservesExactNumbersAndRejectsBadPayloads(t *testing.T) {
+	const high = uint64(1<<58 + 3)
+	msg, err := eventToJSON(&schema.Event{Type: schema.EventTypeBookSnapshot, SeqProvider: high, Payload: schema.BookSnapshotPayload{FinalUpdateID: high}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt, err := rawToEvent(msg)
+	if err != nil || evt.SeqProvider != high || evt.Payload.(schema.BookSnapshotPayload).FinalUpdateID != high {
+		t.Fatalf("replay lost precision: %+v, %v", evt, err)
+	}
+	if _, err := rawToEvent(json.RawMessage(`{"type":"ExecReport","payload":{"filledQuantity":[]}}`)); err == nil {
+		t.Fatal("invalid report silently accepted")
+	}
+}
+
+func TestClosedDurableBusRejectsNewSideEffects(t *testing.T) {
+	store := &fakeOutboxStore{}
+	inner := &stubBus{}
+	projected := false
+	bus := NewDurableBus(inner, store, WithReplayDisabled(), WithProjection(func(context.Context, *schema.Event) error {
+		projected = true
+		return nil
+	}))
+	bus.Close()
+	if err := bus.Publish(t.Context(), &schema.Event{Type: schema.EventTypeTrade}); err == nil || projected || len(store.enqueued) != 0 {
+		t.Fatalf("publish after close: err=%v projected=%v enqueued=%d", err, projected, len(store.enqueued))
+	}
+}
+
+type failingEnqueue struct {
+	fakeOutboxStore
+	attempts  int
+	recoverAt int
+}
+
+func (s *failingEnqueue) Enqueue(ctx context.Context, events ...outboxstore.Event) ([]int64, error) {
+	s.attempts++
+	if s.recoverAt != s.attempts {
+		return nil, errors.New("connection failed before enqueue")
+	}
+	return s.fakeOutboxStore.Enqueue(ctx, events...)
+}
+func TestAccountEnqueueIsBoundedAndReplayIsNotANewSignal(t *testing.T) {
+	for _, recoverAt := range []int{2, 4} {
+		store := &failingEnqueue{recoverAt: recoverAt}
+		inner := &stubBus{}
+		wrapped := NewDurableBus(inner, store, WithReplayDisabled()).(*DurableBus)
+		err := wrapped.Publish(t.Context(), &schema.Event{Provider: "fixture", EventID: "x", Symbol: "BTC", Type: schema.EventTypeBalanceUpdate, Payload: schema.BalanceUpdatePayload{Currency: "BTC", Available: "1", Total: "1"}})
+		if recoverAt == 4 {
+			if !errors.Is(err, ErrNoHandoff) || store.attempts != 3 || len(inner.published) != 0 {
+				t.Fatal(err, store.attempts)
+			}
+		} else {
+			if err != nil || len(store.enqueued) != 1 || len(inner.published) != 1 {
+				t.Fatal(err)
+			}
+			event, err := wrapped.prepareReplayEvent(t.Context(), store.enqueued[0].Payload)
+			if err != nil || !event.Replayed {
+				t.Fatal("missing replay provenance", err)
+			}
+			event.Reset()
+			if event.Replayed {
+				t.Fatal("replay provenance leaked to next lease")
+			}
+		}
+		wrapped.Close()
+	}
+}
+
+func TestOutboxNeverFansOutContradictoryEvidence(t *testing.T) {
+	inner := &stubBus{}
+	store := &fakeOutboxStore{}
+	bus := NewDurableBus(inner, store, WithReplayDisabled(), WithProjection(func(context.Context, *schema.Event) error {
+		return outboxstore.ErrQuarantine
+	})).(*DurableBus)
+	defer bus.Close()
+	if err := bus.Publish(t.Context(), &schema.Event{EventID: "contradiction", Type: schema.EventTypeExecReport, Payload: schema.ExecReportPayload{ClientOrderID: "c"}}); !errors.Is(err, outboxstore.ErrQuarantine) {
+		t.Fatal(err)
+	}
+	requireInt64s(t, "quarantined", store.quarantined, []int64{1})
+	store.pending = []outboxstore.EventRecord{{ID: 2, Payload: store.enqueued[0].Payload}}
+	bus.replayPendingEvents()
+	requireInt64s(t, "quarantined", store.quarantined, []int64{1, 2})
+	if len(store.delivered)+len(inner.published)+len(store.failed) != 0 {
+		t.Fatal("conflicting record published or retried")
+	}
+}
+
+type lostMarker struct{ fakeOutboxStore }
+
+func (*lostMarker) MarkDelivered(context.Context, ...int64) error { return context.DeadlineExceeded }
+
+func TestDeliveryMarkerErrorDoesNotMeanTheEventWasLost(t *testing.T) {
+	inner := &stubBus{}
+	store := &lostMarker{}
+	bus := NewDurableBus(inner, store, WithReplayDisabled())
+	err := bus.Publish(t.Context(), &schema.Event{EventID: "received", Type: schema.EventTypeTrade})
+	if !errors.Is(err, ErrDeliveryMarker) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNoHandoff) || len(inner.published) != 1 || len(store.pending) != 1 {
+		t.Fatal(err, inner.published, store.pending)
 	}
 }

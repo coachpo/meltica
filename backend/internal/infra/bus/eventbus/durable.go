@@ -2,11 +2,13 @@ package eventbus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coachpo/meltica/internal/domain/outboxstore"
@@ -15,8 +17,27 @@ import (
 	json "github.com/goccy/go-json"
 )
 
+// ErrNoHandoff indicates no durable acceptance could be verified.
+var ErrNoHandoff = errors.New("outbox handoff not confirmed")
+
+// ErrProjection means the record was persisted, but the account projection failed.
+var ErrProjection = errors.New("durable bus projection")
+
+// ErrFanout means the record was persisted but subscriber delivery did not finish.
+var ErrFanout = errors.New("durable bus fan-out")
+
+// ErrDeliveryMarker means projection and fan-out succeeded. Only the
+// acknowledgement to the outbox failed, so replay is still possible.
+var ErrDeliveryMarker = errors.New("durable bus mark delivered")
+
 // DurableOption configures the durable bus wrapper.
 type DurableOption func(*DurableBus)
+
+// WithProjection applies an idempotent state transition after enqueue and
+// before fan-out, including on replay. The bus retains ownership of the event.
+func WithProjection(project func(context.Context, *schema.Event) error) DurableOption {
+	return func(b *DurableBus) { b.project = project }
+}
 
 // WithDurableLogger overrides the default logger used by the durable bus.
 func WithDurableLogger(logger *log.Logger) DurableOption {
@@ -87,8 +108,11 @@ type poolAwareBus interface {
 // the inner bus/outbox pipeline. It does not make inner-bus subscriber fan-out
 // durable; MemoryBus subscribers remain best-effort under backpressure.
 type DurableBus struct {
-	inner Bus
-	store outboxstore.Store
+	closed    atomic.Bool
+	closeOnce sync.Once
+	inner     Bus
+	store     outboxstore.Store
+	project   func(context.Context, *schema.Event) error
 
 	logger          *log.Logger
 	replayInterval  time.Duration
@@ -121,8 +145,11 @@ func NewDurableBus(inner Bus, store outboxstore.Store, opts ...DurableOption) Bu
 		return inner
 	}
 	durable := &DurableBus{
+		closed:                   atomic.Bool{},
+		closeOnce:                sync.Once{},
 		inner:                    inner,
 		store:                    store,
+		project:                  nil,
 		logger:                   log.New(os.Stdout, "eventbus/durable ", log.LstdFlags|log.Lmicroseconds),
 		replayInterval:           defaultReplayInterval,
 		replayBatchSize:          defaultReplayBatchSize,
@@ -168,6 +195,10 @@ func (b *DurableBus) Publish(ctx context.Context, evt *schema.Event) error {
 	if b == nil {
 		return nil
 	}
+	if b.closed.Load() {
+		b.recycle(evt)
+		return fmt.Errorf("%w: durable bus: closed", ErrNoHandoff)
+	}
 	if err := enforceExtensionPayloadCap(evt, b.extensionPayloadCapBytes); err != nil {
 		b.recycle(evt)
 		return err
@@ -182,24 +213,118 @@ func (b *DurableBus) Publish(ctx context.Context, evt *schema.Event) error {
 		}
 		return nil
 	}
+	id, err := b.handoff(ctx, evt)
+	if err != nil {
+		return err
+	}
+	return b.markDelivered(ctx, []int64{id})
+}
+
+func (b *DurableBus) handoff(ctx context.Context, evt *schema.Event) (int64, error) {
 	recordID, err := b.enqueueEvent(ctx, evt)
 	if err != nil {
 		b.recycle(evt)
-		return err
+		return 0, errors.Join(ErrNoHandoff, err)
 	}
-	if err := b.inner.Publish(ctx, evt); err != nil {
+	if err := b.deliver(ctx, evt); err != nil {
 		b.markFailure(ctx, recordID, err)
-		return fmt.Errorf("durable bus publish: %w", err)
+		return 0, fmt.Errorf("durable bus publish: %w", err)
 	}
-	if err := b.store.MarkDelivered(safeContext(ctx), recordID); err != nil {
+	return recordID, nil
+}
+
+// PublishTrades commits the input before updating any market reference.
+// Each subscriber still sees individual events, never a pre-applied batch.
+func (b *DurableBus) PublishTrades(ctx context.Context, events []*schema.Event) []error {
+	ctx = safeContext(ctx)
+	results := make([]error, len(events))
+	records := make([]outboxstore.Event, len(events))
+	var err error
+	for i, e := range events {
+		if b.closed.Load() || ctx.Err() != nil {
+			err = errors.Join(ErrNoHandoff, ctx.Err())
+			break
+		}
+		if e == nil || e.Type != schema.EventTypeTrade {
+			err = fmt.Errorf("%w: expected public trades", ErrNoHandoff)
+			break
+		}
+		records[i], err = b.outboxEvent(e)
+		if err != nil {
+			err = outboxstore.ErrInvalidBatch
+			break
+		}
+	}
+	var ids []int64
+	if err == nil {
+		ids, err = b.store.Enqueue(ctx, records...)
+	}
+	if err != nil {
+		// A data rejection permits isolating the bad row. Failure before
+		// sending counts as the first event's attempt; offer its untouched
+		// successors individually. Never split an indeterminate insert.
+		invalid, unsent := errors.Is(err, outboxstore.ErrInvalidBatch), errors.Is(err, outboxstore.ErrNotSent)
+		for i, e := range events {
+			if (invalid || i > 0 && unsent) && ctx.Err() == nil {
+				results[i] = b.Publish(ctx, e)
+			} else {
+				b.recycle(e)
+				results[i] = errors.Join(ErrNoHandoff, err)
+			}
+		}
+		return results
+	}
+	delivered := ids[:0]
+	for i, e := range events {
+		if err := b.deliver(ctx, e); err != nil {
+			results[i] = err
+			b.markFailure(ctx, ids[i], err)
+			continue
+		}
+		delivered = append(delivered, ids[i])
+	}
+	if err := b.markDelivered(ctx, delivered); err != nil {
+		for i := range results {
+			if results[i] == nil {
+				results[i] = err
+			}
+		}
+	}
+	return results
+}
+
+func (b *DurableBus) markDelivered(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := b.store.MarkDelivered(safeContext(ctx), ids...); err != nil {
 		b.logf("mark delivered failed: %v", err)
-		return fmt.Errorf("durable bus mark delivered: %w", err)
+		return fmt.Errorf("%w: %w", ErrDeliveryMarker, err)
+	}
+	return nil
+}
+
+func (b *DurableBus) deliver(ctx context.Context, event *schema.Event) error {
+	// A committed trade remaining after shutdown is replayable, but no
+	// longer a live price. The projection precedes the inner bus's check.
+	if event.Type == schema.EventTypeTrade && (safeContext(ctx).Err() != nil || b.closed.Load()) {
+		b.recycle(event)
+		return errors.Join(ErrProjection, safeContext(ctx).Err())
+	}
+	if b.project != nil {
+		if err := b.project(safeContext(ctx), event); err != nil {
+			b.recycle(event)
+			return fmt.Errorf("%w: %w", ErrProjection, err)
+		}
+	}
+	if err := b.inner.Publish(ctx, event); err != nil {
+		return fmt.Errorf("%w: %w", ErrFanout, err)
 	}
 	return nil
 }
 
 // Subscribe delegates to the inner bus.
-func (b *DurableBus) Subscribe(ctx context.Context, typ schema.EventType) (SubscriptionID, <-chan *schema.Event, error) {
+func (b *DurableBus) Subscribe(ctx context.Context, typ schema.EventType) (SubscriptionID, *Subscription, error) {
 	if b == nil || b.inner == nil {
 		return "", nil, fmt.Errorf("durable bus: inner bus unavailable")
 	}
@@ -223,13 +348,14 @@ func (b *DurableBus) Close() {
 	if b == nil {
 		return
 	}
-	if b.replayCancel != nil {
-		b.replayCancel()
-		b.replayWG.Wait()
-	}
-	if b.inner != nil {
+	b.closeOnce.Do(func() {
+		b.closed.Store(true)
+		if b.replayCancel != nil {
+			b.replayCancel()
+			b.replayWG.Wait()
+		}
 		b.inner.Close()
-	}
+	})
 }
 
 func (b *DurableBus) startReplayWorker() {
@@ -273,9 +399,9 @@ func (b *DurableBus) replayPendingEvents() {
 			_ = b.store.MarkFailed(ctx, record.ID, err.Error())
 			continue
 		}
-		if err := b.inner.Publish(ctx, event); err != nil {
+		if err := b.deliver(ctx, event); err != nil {
 			b.logf("outbox replay publish failed (id=%d): %v", record.ID, err)
-			_ = b.store.MarkFailed(ctx, record.ID, err.Error())
+			b.markFailure(ctx, record.ID, err)
 			continue
 		}
 		if err := b.store.MarkDelivered(ctx, record.ID); err != nil {
@@ -298,6 +424,7 @@ func (b *DurableBus) prepareReplayEvent(ctx context.Context, payload json.RawMes
 	if err != nil {
 		return nil, err
 	}
+	decoded.Replayed = true
 	if b.pools == nil {
 		return decoded, nil
 	}
@@ -309,13 +436,13 @@ func (b *DurableBus) prepareReplayEvent(ctx context.Context, payload json.RawMes
 	return evt, nil
 }
 
-func (b *DurableBus) enqueueEvent(ctx context.Context, evt *schema.Event) (int64, error) {
+func (b *DurableBus) outboxEvent(evt *schema.Event) (outboxstore.Event, error) {
 	if evt == nil {
-		return 0, fmt.Errorf("durable bus: event required")
+		return outboxstore.Event{}, fmt.Errorf("durable bus: event required")
 	}
 	payload, err := eventToJSON(evt)
 	if err != nil {
-		return 0, fmt.Errorf("durable bus: encode payload: %w", err)
+		return outboxstore.Event{}, fmt.Errorf("durable bus: encode payload: %w", err)
 	}
 	headers := map[string]any{}
 	if trimmed := strings.TrimSpace(evt.Provider); trimmed != "" {
@@ -328,18 +455,42 @@ func (b *DurableBus) enqueueEvent(ctx context.Context, evt *schema.Event) (int64
 		headers["eventId"] = trimmed
 	}
 	aggregateType, aggregateID := aggregateIdentifiers(evt)
-	record, err := b.store.Enqueue(safeContext(ctx), outboxstore.Event{
+	record := outboxstore.Event{
 		AggregateType: aggregateType,
 		AggregateID:   aggregateID,
 		EventType:     string(evt.Type),
 		Payload:       payload,
 		Headers:       headers,
-		AvailableAt:   evt.EmitTS,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("durable bus enqueue: %w", err)
+		// Do not replay a fresh row while its initial handoff is in progress.
+		AvailableAt: time.Now().Add(b.replayLease),
 	}
-	return record.ID, nil
+	return record, nil
+}
+
+func (b *DurableBus) enqueueEvent(ctx context.Context, evt *schema.Event) (int64, error) {
+	record, err := b.outboxEvent(evt)
+	if err != nil {
+		return 0, err
+	}
+	attempts := 1
+	if evt.Type == schema.EventTypeExecReport || evt.Type == schema.EventTypeBalanceUpdate {
+		attempts = 3
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-safeContext(ctx).Done():
+				return 0, fmt.Errorf("account handoff interrupted: %w", ctx.Err())
+			case <-time.After(time.Duration(attempt) * 25 * time.Millisecond):
+			}
+		}
+		var saved []int64
+		saved, err = b.store.Enqueue(safeContext(ctx), record)
+		if err == nil {
+			return saved[0], nil
+		}
+	}
+	return 0, fmt.Errorf("durable bus enqueue: %w", err)
 }
 
 func (b *DurableBus) markFailure(ctx context.Context, id int64, publishErr error) {
@@ -349,6 +500,12 @@ func (b *DurableBus) markFailure(ctx context.Context, id int64, publishErr error
 	msg := "publish failed"
 	if publishErr != nil && strings.TrimSpace(publishErr.Error()) != "" {
 		msg = publishErr.Error()
+	}
+	if errors.Is(publishErr, outboxstore.ErrQuarantine) {
+		if err := b.store.Quarantine(safeContext(ctx), id, msg); err != nil {
+			b.logf("outbox quarantine failed (id=%d): %v", id, err)
+		}
+		return
 	}
 	if err := b.store.MarkFailed(safeContext(ctx), id, msg); err != nil {
 		b.logf("outbox mark failed error: %v", err)
@@ -377,16 +534,27 @@ func rawToEvent(payload json.RawMessage) (*schema.Event, error) {
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("empty payload")
 	}
-	var evt schema.Event
-	if err := json.Unmarshal(payload, &evt); err != nil {
+	// Do not round-trip typed values through map[string]any: sequence
+	// numbers can exceed the exact integer range of float64.
+	var wire struct {
+		schema.Event
+		Raw json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(payload, &wire); err != nil {
 		return nil, fmt.Errorf("unmarshal payload: %w", err)
 	}
-	rehydrateEventPayload(&evt)
-	return &evt, nil
+	if len(wire.Raw) != 0 && string(wire.Raw) != "null" {
+		value, err := decodePayload(wire.Type, wire.Raw)
+		if err != nil {
+			return nil, fmt.Errorf("unmarshal %s payload: %w", wire.Type, err)
+		}
+		wire.Payload = value
+	}
+	return &wire.Event, nil
 }
 
 func aggregateIdentifiers(evt *schema.Event) (string, string) {
-	aggType := strings.ToLower(strings.TrimSpace(evt.Provider))
+	aggType := strings.TrimSpace(evt.Provider)
 	if aggType == "" {
 		aggType = strings.ToLower(strings.TrimSpace(string(evt.Type)))
 	}
@@ -412,62 +580,37 @@ func safeContext(ctx context.Context) context.Context {
 	return context.Background()
 }
 
-func rehydrateEventPayload(evt *schema.Event) {
-	if evt == nil {
-		return
-	}
-	rawMap, ok := evt.Payload.(map[string]any)
-	if !ok {
-		return
-	}
-	data, err := json.Marshal(rawMap)
-	if err != nil {
-		return
-	}
-	switch evt.Type {
+func decodePayload(typ schema.EventType, raw json.RawMessage) (any, error) {
+	switch typ {
 	case schema.EventTypeTrade:
-		var payload schema.TradePayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.TradePayload](raw)
 	case schema.EventTypeTicker:
-		var payload schema.TickerPayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.TickerPayload](raw)
 	case schema.EventTypeBookSnapshot:
-		var payload schema.BookSnapshotPayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.BookSnapshotPayload](raw)
 	case schema.EventTypeExecReport:
-		var payload schema.ExecReportPayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.ExecReportPayload](raw)
 	case schema.EventTypeKlineSummary:
-		var payload schema.KlineSummaryPayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.KlineSummaryPayload](raw)
 	case schema.EventTypeInstrumentUpdate:
-		var payload schema.InstrumentUpdatePayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.InstrumentUpdatePayload](raw)
 	case schema.EventTypeBalanceUpdate:
-		var payload schema.BalanceUpdatePayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.BalanceUpdatePayload](raw)
 	case schema.EventTypeRiskControl:
-		var payload schema.RiskControlPayload
-		if json.Unmarshal(data, &payload) == nil {
-			evt.Payload = payload
-		}
+		return decodeAs[schema.RiskControlPayload](raw)
 	case schema.ExtensionEventType:
-		// Extension events retain arbitrary payloads.
+		return decodeAs[any](raw)
+	default:
+		return nil, fmt.Errorf("unknown event type %q", typ)
 	}
+}
+
+func decodeAs[T any](raw json.RawMessage) (any, error) {
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("decode event: %w", err)
+	}
+	return v, nil
 }
 
 var _ Bus = (*DurableBus)(nil)

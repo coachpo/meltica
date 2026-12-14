@@ -18,6 +18,7 @@ type providerMetrics struct {
 	environment string
 	provider    string
 
+	reports          metric.Int64Counter
 	ordersReceived   metric.Int64Counter
 	ordersRejected   metric.Int64Counter
 	orderLatency     metric.Float64Histogram
@@ -25,8 +26,6 @@ type providerMetrics struct {
 	balanceUpdates   metric.Int64Counter
 	venueErrors      metric.Int64Counter
 	venueDisruptions metric.Int64Counter
-	balanceTotal     metric.Float64ObservableGauge
-	balanceAvailable metric.Float64ObservableGauge
 }
 
 func newProviderMetrics(p *Provider) *providerMetrics {
@@ -44,6 +43,7 @@ func newProviderMetrics(p *Provider) *providerMetrics {
 	pm := &providerMetrics{
 		environment:      env,
 		provider:         providerName,
+		reports:          nil,
 		ordersReceived:   nil,
 		ordersRejected:   nil,
 		orderLatency:     nil,
@@ -51,10 +51,9 @@ func newProviderMetrics(p *Provider) *providerMetrics {
 		balanceUpdates:   nil,
 		venueErrors:      nil,
 		venueDisruptions: nil,
-		balanceTotal:     nil,
-		balanceAvailable: nil,
 	}
 
+	pm.initReports(meter)
 	pm.ordersReceived, _ = meter.Int64Counter("meltica_provider_binance_orders_received",
 		metric.WithDescription("Total Binance execution reports received by Meltica"),
 		metric.WithUnit("{report}"))
@@ -83,35 +82,26 @@ func newProviderMetrics(p *Provider) *providerMetrics {
 		metric.WithDescription("Binance venue disruptions detected by the adapter"),
 		metric.WithUnit("{disruption}"))
 
-	pm.balanceTotal, _ = meter.Float64ObservableGauge("meltica_provider_binance_balance_total",
-		metric.WithDescription("Total balances tracked for Binance account"),
-		metric.WithUnit("USD"),
-		metric.WithFloat64Callback(func(_ context.Context, observer metric.Float64Observer) error {
-			p.balanceMu.Lock()
-			defer p.balanceMu.Unlock()
-			for currency, snapshot := range p.balances {
-				total, _ := snapshot.total().Float64()
-				attrs := telemetry.BalanceAttributes(pm.environment, pm.provider, currency)
-				observer.Observe(total, metric.WithAttributes(attrs...))
-			}
-			return nil
-		}))
-
-	pm.balanceAvailable, _ = meter.Float64ObservableGauge("meltica_provider_binance_balance_available",
-		metric.WithDescription("Available balances tracked for Binance account"),
-		metric.WithUnit("USD"),
-		metric.WithFloat64Callback(func(_ context.Context, observer metric.Float64Observer) error {
-			p.balanceMu.Lock()
-			defer p.balanceMu.Unlock()
-			for currency, snapshot := range p.balances {
-				available, _ := snapshot.free.Float64()
-				attrs := telemetry.BalanceAttributes(pm.environment, pm.provider, currency)
-				observer.Observe(available, metric.WithAttributes(attrs...))
-			}
-			return nil
-		}))
-
 	return pm
+}
+
+// SampleBalances emits asset amounts only for a currently subscribed
+// private stream. Session start is an observation label, not a credential,
+// account identifier or order permit.
+func (p *Provider) SampleBalances(observe func(session, currency string, total, available float64)) {
+	p.balanceMu.Lock()
+	defer p.balanceMu.Unlock()
+	if p.publisher.Streams.Private() == 0 {
+		return
+	}
+	for currency, b := range p.balances {
+		if b.invalid {
+			continue
+		}
+		amount, _ := b.total().Float64()
+		available, _ := b.free.Float64()
+		observe(p.balanceSession, currency, amount, available)
+	}
 }
 
 func (pm *providerMetrics) recordEvent(ctx context.Context, eventType, symbol string) {
@@ -121,6 +111,20 @@ func (pm *providerMetrics) recordEvent(ctx context.Context, eventType, symbol st
 	ctx = ensureContext(ctx)
 	attrs := telemetry.EventAttributes(pm.environment, eventType, pm.provider, symbol)
 	pm.eventsEmitted.Add(ctx, 1, metric.WithAttributes(attrs...))
+}
+
+// Detailed series appear only with their first report. Start all three
+// low-cardinality counters together so a new symbol or TIF cannot skew
+// the rejected fraction within an established observation window.
+func (pm *providerMetrics) initReports(meter metric.Meter) {
+	pm.reports, _ = meter.Int64Counter("provider.binance.reports", metric.WithDescription("Binance execution reports by outcome"), metric.WithUnit("{report}"))
+	for _, outcome := range []string{"rejected", "expired", "other"} {
+		pm.countReport(context.Background(), outcome, 0)
+	}
+}
+
+func (pm *providerMetrics) countReport(ctx context.Context, outcome string, delta int64) {
+	pm.reports.Add(ctx, delta, metric.WithAttributes(telemetry.AttrEnvironment.String(pm.environment), telemetry.AttrProvider.String(pm.provider), attribute.String("outcome", outcome)))
 }
 
 func (pm *providerMetrics) recordOrder(ctx context.Context, symbol string, side schema.TradeSide, orderType schema.OrderType, tif string, state schema.ExecReportState) {
@@ -136,6 +140,11 @@ func (pm *providerMetrics) recordOrder(ctx context.Context, symbol string, side 
 	if stateAttr != "" {
 		attrs = append(attrs, telemetry.AttrOrderState.String(stateAttr))
 	}
+	outcome := "other"
+	if state == schema.ExecReportStateREJECTED || state == schema.ExecReportStateEXPIRED {
+		outcome = strings.ToLower(stateAttr)
+	}
+	pm.countReport(ctx, outcome, 1)
 	pm.ordersReceived.Add(ctx, 1, metric.WithAttributes(attrs...))
 }
 
@@ -217,7 +226,8 @@ type streamMetrics struct {
 	messageBytes     metric.Int64Histogram
 	pingCount        metric.Int64Counter
 	pingLatency      metric.Float64Histogram
-	subscriptions    metric.Int64UpDownCounter
+	subscriptions    metric.Int64Gauge
+	connected        metric.Int64Gauge
 }
 
 func newStreamMetrics(provider, stream string) *streamMetrics {
@@ -239,6 +249,7 @@ func newStreamMetrics(provider, stream string) *streamMetrics {
 		pingCount:        nil,
 		pingLatency:      nil,
 		subscriptions:    nil,
+		connected:        nil,
 	}
 
 	sm.reconnects, _ = meter.Int64Counter("meltica_provider_binance_ws_reconnects",
@@ -265,8 +276,10 @@ func newStreamMetrics(provider, stream string) *streamMetrics {
 		metric.WithDescription("Latency of ping frames on Binance websocket connections"),
 		metric.WithUnit("ms"))
 
-	sm.subscriptions, _ = meter.Int64UpDownCounter("meltica_provider_binance_ws_active_subscriptions",
-		metric.WithDescription("Active Binance websocket stream subscriptions tracked by the adapter"),
+	sm.connected, _ = meter.Int64Gauge("meltica_provider_binance_ws_connected",
+		metric.WithDescription("Open Binance market stream after resubscription writes"), metric.WithUnit("{socket}"))
+	sm.subscriptions, _ = meter.Int64Gauge("meltica_provider_binance_ws_configured_subscriptions",
+		metric.WithDescription("Requested streams retained for Binance resubscription"),
 		metric.WithUnit("{stream}"))
 
 	return sm
@@ -333,13 +346,20 @@ func (sm *streamMetrics) recordPing(ctx context.Context, latency time.Duration, 
 	sm.pingLatency.Record(ctx, float64(latency.Milliseconds()), metric.WithAttributes(attrs...))
 }
 
-func (sm *streamMetrics) adjustSubscriptions(ctx context.Context, delta int) {
-	if sm == nil || sm.subscriptions == nil || delta == 0 {
+func (sm *streamMetrics) recordSubscriptions(ctx context.Context, count int) {
+	if sm != nil && sm.subscriptions != nil {
+		sm.subscriptions.Record(ctx, int64(count), metric.WithAttributes(sm.baseAttrs()...))
+	}
+}
+func (sm *streamMetrics) recordConnected(ctx context.Context, ready bool) {
+	if sm == nil || sm.connected == nil {
 		return
 	}
-	ctx = ensureContext(ctx)
-	attrs := sm.baseAttrs()
-	sm.subscriptions.Add(ctx, int64(delta), metric.WithAttributes(attrs...))
+	var value int64
+	if ready {
+		value = 1
+	}
+	sm.connected.Record(ctx, value, metric.WithAttributes(sm.baseAttrs()...))
 }
 
 func ensureContext(ctx context.Context) context.Context {
@@ -367,8 +387,6 @@ func classifyBinanceError(err error) (operation, result, disruption string) {
 		return "adapter.binance.websocket", "websocket_error", "websocket"
 	case strings.Contains(msg, "out of sync"):
 		return "adapter.binance", "orderbook_out_of_sync", "orderbook_resync"
-	case strings.Contains(msg, "listen key"):
-		return "adapter.binance.user_stream", "listen_key_error", "user_stream"
 	case strings.Contains(msg, "user stream"):
 		return "adapter.binance.user_stream", "user_stream_error", "user_stream"
 	case strings.Contains(msg, "orderbook"):

@@ -1,8 +1,11 @@
 package schema
 
 import (
+	"fmt"
+	"maps"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +23,13 @@ const (
 	optionsSegmentsMax = 5
 	maxPrecisionDigits = 18
 )
+
+// MarketKey identifies the exact price stream. A symbol alone does not
+// distinguish providers with different quotes.
+type MarketKey struct {
+	Provider string
+	Symbol   string
+}
 
 // Instrument describes a tradable instrument across supported venues.
 type Instrument struct {
@@ -488,7 +498,7 @@ func optionMarkerFromSymbol(segment string) (OptionType, bool) {
 }
 
 func instrumentError(msg string) error {
-	return errs.New("schema/instrument", errs.CodeInvalid, errs.WithMessage(msg))
+	return fmt.Errorf("validate instrument: %w", errs.New("schema/instrument", errs.CodeInvalid, errs.WithMessage(msg)))
 }
 
 func isUpperAlnum(value string) bool {
@@ -572,4 +582,16 @@ func CloneInstruments(list []Instrument) []Instrument {
 		out[i] = CloneInstrument(list[i])
 	}
 	return out
+}
+
+// ScopeCurrencies returns the unique assets covered by one provider's symbol assignments.
+func ScopeCurrencies(symbols []string) []string {
+	set := make(map[string]struct{})
+	for _, symbol := range symbols {
+		if base, quote, err := InstrumentCurrencies(symbol); err == nil {
+			set[strings.ToUpper(base)] = struct{}{}
+			set[strings.ToUpper(quote)] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
 }

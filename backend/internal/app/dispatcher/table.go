@@ -48,9 +48,11 @@ type RouteKey struct {
 	Type     schema.RouteType
 }
 
+// Providers are looked up by their exact configured names. Lowercasing
+// here merges distinct allowed names (for example i and İ).
 func (k RouteKey) normalize() RouteKey {
 	return RouteKey{
-		Provider: strings.TrimSpace(strings.ToLower(k.Provider)),
+		Provider: strings.TrimSpace(k.Provider),
 		Type:     schema.NormalizeRouteType(k.Type),
 	}
 }
@@ -79,7 +81,7 @@ func (t *Table) Upsert(route Route) error {
 	}
 	for i, filter := range route.Filters {
 		if err := filter.Validate(); err != nil {
-			return errs.New("dispatcher/route", errs.CodeInvalid, errs.WithMessage(fmt.Sprintf("filter[%d]: %v", i, err)))
+			return fmt.Errorf("route %s filter[%d]: %w", route.Type, i, errs.New("dispatcher/route", errs.CodeInvalid, errs.WithCause(err)))
 		}
 	}
 
@@ -89,6 +91,13 @@ func (t *Table) Upsert(route Route) error {
 	t.routes[key] = route
 	t.mu.Unlock()
 	return nil
+}
+
+func (t *Table) replace(routes map[RouteKey]Route) {
+	t.mu.Lock()
+	t.routes = routes
+	t.NextVersion()
+	t.mu.Unlock()
 }
 
 // Remove deletes the route if present.
@@ -178,13 +187,13 @@ func (rule FilterRule) Match(raw schema.RawInstance) bool {
 
 func validateRestFn(fn RestFn) error {
 	if strings.TrimSpace(fn.Name) == "" {
-		return errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("name required"))
+		return fmt.Errorf("REST route %q: %w", fn.Name, errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("name required")))
 	}
 	if strings.TrimSpace(fn.Endpoint) == "" {
-		return errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("endpoint required"))
+		return fmt.Errorf("REST route %q: %w", fn.Name, errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("endpoint required")))
 	}
 	if fn.Interval <= 0 {
-		return errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("interval must be >0"))
+		return fmt.Errorf("REST route %q: %w", fn.Name, errs.New("dispatcher/rest", errs.CodeInvalid, errs.WithMessage("interval must be >0")))
 	}
 	return nil
 }

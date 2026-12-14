@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,14 +27,15 @@ const (
 )
 
 type wsArgument struct {
-	Channel string `json:"channel"`
-	InstID  string `json:"instId,omitempty"`
+	Channel  string `json:"channel"`
+	InstID   string `json:"instId,omitempty"`
+	InstType string `json:"instType,omitempty"`
 }
 
 func (a wsArgument) key() string {
 	channel := strings.TrimSpace(strings.ToLower(a.Channel))
 	inst := strings.TrimSpace(strings.ToUpper(a.InstID))
-	return channel + "|" + inst
+	return channel + "|" + inst + "|" + a.InstType
 }
 
 type wsRequest struct {
@@ -66,8 +68,9 @@ type wsManager struct {
 	subsMu        sync.Mutex
 	subscriptions map[string]wsArgument
 
-	handler   wsMessageHandler
-	errorChan chan<- error
+	handler    wsMessageHandler
+	onError    func(error)
+	connection func(bool)
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -75,10 +78,11 @@ type wsManager struct {
 	controlMu       sync.Mutex
 	lastControlSend time.Time
 
-	authFunc func() *wsRequest
+	login       func() wsLoginRequest
+	onConnected func()
 }
 
-func newWSManager(ctx context.Context, baseURL string, handler wsMessageHandler, errs chan<- error) *wsManager {
+func newWSManager(ctx context.Context, baseURL string, handler wsMessageHandler, onError func(error)) *wsManager {
 	managerCtx, cancel := context.WithCancel(ctx)
 	return &wsManager{
 		baseURL:         baseURL,
@@ -90,17 +94,15 @@ func newWSManager(ctx context.Context, baseURL string, handler wsMessageHandler,
 		subsMu:          sync.Mutex{},
 		subscriptions:   make(map[string]wsArgument),
 		handler:         handler,
-		errorChan:       errs,
+		onError:         onError,
+		connection:      nil,
 		ready:           make(chan struct{}),
 		readyOnce:       sync.Once{},
 		controlMu:       sync.Mutex{},
 		lastControlSend: time.Time{},
-		authFunc:        nil,
+		login:           nil,
+		onConnected:     nil,
 	}
-}
-
-func (sm *wsManager) setAuthFunc(fn func() *wsRequest) {
-	sm.authFunc = fn
 }
 
 func (sm *wsManager) start() error {
@@ -114,6 +116,7 @@ func (sm *wsManager) start() error {
 	case <-sm.ready:
 		return nil
 	case <-time.After(10 * time.Second):
+		sm.stop()
 		return errors.New("timeout waiting for okx websocket connection")
 	case <-sm.ctx.Done():
 		return fmt.Errorf("okx websocket context done: %w", sm.ctx.Err())
@@ -123,51 +126,66 @@ func (sm *wsManager) start() error {
 func (sm *wsManager) stop() {
 	sm.cancel()
 	sm.connMu.Lock()
-	if sm.conn != nil {
-		_ = sm.conn.Close(websocket.StatusNormalClosure, "shutdown")
-		sm.conn = nil
-	}
+	conn := sm.conn
+	sm.conn = nil
 	sm.connMu.Unlock()
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
 }
 
-func (sm *wsManager) subscribe(subs []wsArgument) error {
-	if len(subs) == 0 {
-		return nil
-	}
+func (sm *wsManager) changeSubscriptions(operation string, subs []wsArgument) error {
 	sm.subsMu.Lock()
-	newSubs := make([]wsArgument, 0, len(subs))
-	for _, sub := range subs {
-		key := sub.key()
-		if _, exists := sm.subscriptions[key]; !exists {
-			sm.subscriptions[key] = sub
-			newSubs = append(newSubs, sub)
+	defer sm.subsMu.Unlock()
+	if err := sm.ctx.Err(); err != nil {
+		return fmt.Errorf("change subscription: %w", err)
+	}
+	change := make([]wsArgument, 0, len(subs))
+	add := operation == "subscribe"
+	seen := make(map[string]bool, len(subs))
+	for _, arg := range subs {
+		key := arg.key()
+		_, exists := sm.subscriptions[key]
+		if !seen[key] && exists != add {
+			change = append(change, arg)
+			seen[key] = true
 		}
 	}
-	sm.subsMu.Unlock()
-	if len(newSubs) == 0 {
-		return nil
+	if err := sm.sendBatchedControlRequests(sm.ctx, operation, change); err != nil {
+		return err
 	}
-	return sm.sendBatchedControlRequests(sm.ctx, "subscribe", newSubs)
+	for _, arg := range change {
+		if add {
+			sm.subscriptions[arg.key()] = arg
+		} else {
+			delete(sm.subscriptions, arg.key())
+		}
+	}
+	return nil
 }
 
-func (sm *wsManager) unsubscribe(subs []wsArgument) error {
-	if len(subs) == 0 {
-		return nil
+func (sm *wsManager) authenticate(conn *websocket.Conn) error {
+	ctx, cancel := context.WithTimeout(sm.ctx, okxControlWriteTimeout)
+	defer cancel()
+	data, err := json.Marshal(sm.login())
+	if err != nil {
+		return fmt.Errorf("encode login: %w", err)
 	}
-	sm.subsMu.Lock()
-	removals := make([]wsArgument, 0, len(subs))
-	for _, sub := range subs {
-		key := sub.key()
-		if _, exists := sm.subscriptions[key]; exists {
-			delete(sm.subscriptions, key)
-			removals = append(removals, sub)
-		}
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		return fmt.Errorf("write login: %w", err)
 	}
-	sm.subsMu.Unlock()
-	if len(removals) == 0 {
-		return nil
+	_, raw, err := conn.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("read login: %w", err)
 	}
-	return sm.sendBatchedControlRequests(sm.ctx, "unsubscribe", removals)
+	var reply wsEnvelope
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return fmt.Errorf("decode login: %w", err)
+	}
+	if reply.Event != "login" || reply.Code != "0" {
+		return fmt.Errorf("okx login not acknowledged (code %s)", reply.Code)
+	}
+	return nil
 }
 
 func (sm *wsManager) connectLoop() error {
@@ -196,24 +214,41 @@ func (sm *wsManager) connectLoop() error {
 			}
 		}
 
-		sm.connMu.Lock()
-		sm.conn = conn
-		sm.connMu.Unlock()
-
 		conn.SetReadLimit(okxReadLimit)
+		if sm.login != nil {
+			if err := sm.authenticate(conn); err != nil {
+				_ = conn.CloseNow()
+				sm.reportError(err)
+				select {
+				case <-sm.ctx.Done():
+					return context.Canceled
+				case <-time.After(backoffCfg.NextBackOff()):
+					continue
+				}
+			}
+		}
 
 		sm.controlMu.Lock()
 		sm.lastControlSend = time.Time{}
 		sm.controlMu.Unlock()
 
-		sm.readyOnce.Do(func() {
-			close(sm.ready)
-		})
-
-		backoffCfg.Reset()
-
-		if err := sm.subscribeAll(); err != nil {
+		if err := sm.subscribeAll(conn); err != nil {
 			sm.reportError(fmt.Errorf("resubscribe after reconnect: %w", err))
+			_ = conn.CloseNow()
+			select {
+			case <-sm.ctx.Done():
+				return context.Canceled
+			case <-time.After(backoffCfg.NextBackOff()):
+				continue
+			}
+		}
+		if sm.connection != nil {
+			sm.connection(true)
+		}
+		sm.readyOnce.Do(func() { close(sm.ready) })
+		backoffCfg.Reset()
+		if sm.onConnected != nil {
+			sm.onConnected()
 		}
 
 		connCtx, connCancel := context.WithCancel(sm.ctx)
@@ -232,6 +267,9 @@ func (sm *wsManager) connectLoop() error {
 		}()
 
 		firstErr := <-errCh
+		if sm.connection != nil {
+			sm.connection(false)
+		}
 		connCancel()
 
 		sm.connMu.Lock()
@@ -240,7 +278,7 @@ func (sm *wsManager) connectLoop() error {
 		}
 		sm.connMu.Unlock()
 
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.CloseNow()
 
 		wg.Wait()
 		close(errCh)
@@ -267,9 +305,12 @@ func (sm *wsManager) connectLoop() error {
 	}
 }
 
-func (sm *wsManager) subscribeAll() error {
+func (sm *wsManager) subscribeAll(conn *websocket.Conn) error {
 	sm.subsMu.Lock()
 	defer sm.subsMu.Unlock()
+	sm.connMu.Lock()
+	sm.conn = conn
+	sm.connMu.Unlock()
 	if len(sm.subscriptions) == 0 {
 		return nil
 	}
@@ -277,7 +318,48 @@ func (sm *wsManager) subscribeAll() error {
 	for _, arg := range sm.subscriptions {
 		args = append(args, arg)
 	}
-	return sm.sendBatchedControlRequests(sm.ctx, "subscribe", args)
+	sort.Slice(args, func(i, j int) bool { return args[i].key() < args[j].key() })
+	if err := sm.sendBatchedControlRequests(sm.ctx, "subscribe", args); err != nil {
+		return err
+	}
+	if sm.login == nil {
+		return nil
+	}
+
+	// A successful write is not a subscription acknowledgement. A rejected
+	// orders channel must not leave the private session silently half alive.
+	ctx, cancel := context.WithTimeout(sm.ctx, okxControlWriteTimeout)
+	defer cancel()
+	pending := make(map[string]bool, len(args))
+	for _, arg := range args {
+		pending[arg.key()] = true
+	}
+	for len(pending) > 0 {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("private subscription acknowledgement: %w", err)
+		}
+		var reply wsEnvelope
+		if err := json.Unmarshal(data, &reply); err != nil {
+			return fmt.Errorf("decode private subscription acknowledgement: %w", err)
+		}
+		switch reply.Event {
+		case "subscribe":
+			if reply.Code != "" && reply.Code != "0" {
+				return fmt.Errorf("private subscription refused (code %s)", reply.Code)
+			}
+			delete(pending, reply.Arg.key())
+		case "error":
+			return fmt.Errorf("private subscription refused (code %s)", reply.Code)
+		default:
+			if len(reply.Data) > 0 && sm.handler != nil {
+				if err := sm.handler(reply); err != nil {
+					return fmt.Errorf("early private event: %w", err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (sm *wsManager) sendBatchedControlRequests(ctx context.Context, operation string, args []wsArgument) error {
@@ -286,40 +368,6 @@ func (sm *wsManager) sendBatchedControlRequests(ctx context.Context, operation s
 	}
 	if ctx == nil {
 		ctx = sm.ctx
-	}
-
-	if len(args) == 1 && strings.ToLower(args[0].Channel) == "login" && sm.authFunc != nil {
-		authReq := sm.authFunc()
-		if authReq == nil {
-			return errors.New("okx: auth function returned nil")
-		}
-
-		data := []byte(authReq.Args[0].Channel)
-
-		sm.controlMu.Lock()
-		if err := sm.waitForControlWindowLocked(ctx); err != nil {
-			sm.controlMu.Unlock()
-			return err
-		}
-
-		sm.connMu.RLock()
-		conn := sm.conn
-		sm.connMu.RUnlock()
-		if conn == nil {
-			sm.controlMu.Unlock()
-			return nil
-		}
-
-		writeCtx, cancel := context.WithTimeout(ctx, okxControlWriteTimeout)
-		err := conn.Write(writeCtx, websocket.MessageText, data)
-		cancel()
-		sm.controlMu.Unlock()
-		if err != nil {
-			return fmt.Errorf("write login request: %w", err)
-		}
-
-		log.Printf("okx ws manager: login request sent")
-		return nil
 	}
 
 	chunks := chunkArguments(args, okxMaxSubscriptionsPerRequest)
@@ -406,7 +454,9 @@ func (sm *wsManager) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			return context.Canceled
 		default:
 		}
-		_, data, err := conn.Read(ctx)
+		readCtx, cancel := context.WithTimeout(ctx, okxPingInterval+okxPingTimeout)
+		_, data, err := conn.Read(readCtx)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("read websocket: %w", err)
 		}
@@ -417,25 +467,23 @@ func (sm *wsManager) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		if trimmed == "pong" {
 			continue
 		}
-		if strings.Contains(trimmed, "\"event\":\"ping\"") {
+		if trimmed == "ping" || strings.Contains(trimmed, "\"event\":\"ping\"") {
 			_ = sm.writePong(ctx, conn)
 			continue
 		}
 		var envelope wsEnvelope
 		if err := json.Unmarshal(data, &envelope); err != nil {
-			sm.reportError(fmt.Errorf("decode websocket message: %w", err))
-			continue
+			return fmt.Errorf("decode websocket message: %w", err)
 		}
 		if envelope.Event == "error" {
-			sm.reportError(fmt.Errorf("okx websocket error %s: %s", strings.TrimSpace(envelope.Code), strings.TrimSpace(envelope.Msg)))
-			continue
+			return fmt.Errorf("okx websocket error %s: %s", strings.TrimSpace(envelope.Code), strings.TrimSpace(envelope.Msg))
 		}
 		if len(envelope.Data) == 0 {
 			continue
 		}
 		if sm.handler != nil {
 			if err := sm.handler(envelope); err != nil {
-				sm.reportError(fmt.Errorf("handle websocket message: %w", err))
+				return fmt.Errorf("handle websocket message: %w", err)
 			}
 		}
 	}
@@ -480,9 +528,7 @@ func (sm *wsManager) reportError(err error) {
 	if err == nil {
 		return
 	}
-	select {
-	case <-sm.ctx.Done():
-	case sm.errorChan <- err:
-	default:
+	if sm.ctx.Err() == nil && sm.onError != nil {
+		sm.onError(err)
 	}
 }

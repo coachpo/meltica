@@ -18,23 +18,13 @@ import (
 	json "github.com/goccy/go-json"
 
 	"github.com/coachpo/meltica/internal/domain/schema"
+	"github.com/coachpo/meltica/internal/infra/marketwire"
 )
 
 type instrumentsResponse struct {
-	Code string             `json:"code"`
-	Msg  string             `json:"msg"`
-	Data []instrumentRecord `json:"data"`
-}
-
-type instrumentRecord struct {
-	InstID   string `json:"instId"`
-	InstType string `json:"instType"`
-	BaseCcy  string `json:"baseCcy"`
-	QuoteCcy string `json:"quoteCcy"`
-	TickSz   string `json:"tickSz"`
-	LotSz    string `json:"lotSz"`
-	MinSz    string `json:"minSz"`
-	State    string `json:"state"`
+	Code string                     `json:"code"`
+	Msg  string                     `json:"msg"`
+	Data []marketwire.OKXInstrument `json:"data"`
 }
 
 type booksResponse struct {
@@ -70,7 +60,7 @@ func (p *Provider) fetchInstruments(ctx context.Context) ([]schema.Instrument, m
 	if err != nil {
 		return nil, nil, fmt.Errorf("create instruments request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request instruments: %w", err)
 	}
@@ -95,7 +85,7 @@ func (p *Provider) fetchInstruments(ctx context.Context) ([]schema.Instrument, m
 	instruments := make([]schema.Instrument, 0, len(payload.Data))
 	metas := make(map[string]symbolMeta, len(payload.Data))
 	for _, record := range payload.Data {
-		if !strings.EqualFold(strings.TrimSpace(record.InstType), "SPOT") {
+		if !strings.EqualFold(strings.TrimSpace(record.Type), "SPOT") {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(record.State), "live") {
@@ -114,13 +104,13 @@ func (p *Provider) fetchInstruments(ctx context.Context) ([]schema.Instrument, m
 	return instruments, metas, nil
 }
 
-func buildInstrument(record instrumentRecord, venue string) (schema.Instrument, symbolMeta, error) {
-	instID := strings.TrimSpace(record.InstID)
+func buildInstrument(record marketwire.OKXInstrument, venue string) (schema.Instrument, symbolMeta, error) {
+	instID := strings.TrimSpace(record.ID)
 	if instID == "" {
 		return schema.Instrument{}, symbolMeta{}, errors.New("okx: instrument id empty")
 	}
-	base := strings.ToUpper(strings.TrimSpace(record.BaseCcy))
-	quote := strings.ToUpper(strings.TrimSpace(record.QuoteCcy))
+	base := strings.ToUpper(strings.TrimSpace(record.Base))
+	quote := strings.ToUpper(strings.TrimSpace(record.Quote))
 	if base == "" || quote == "" {
 		return schema.Instrument{}, symbolMeta{}, errors.New("okx: base or quote currency missing")
 	}
@@ -137,20 +127,20 @@ func buildInstrument(record instrumentRecord, venue string) (schema.Instrument, 
 		ContractCurrency:  "",
 		Strike:            nil,
 		OptionType:        "",
-		PriceIncrement:    strings.TrimSpace(record.TickSz),
-		QuantityIncrement: strings.TrimSpace(record.LotSz),
+		PriceIncrement:    strings.TrimSpace(record.Tick),
+		QuantityIncrement: strings.TrimSpace(record.Step),
 		PricePrecision:    nil,
 		QuantityPrecision: nil,
 		NotionalPrecision: nil,
 		MinNotional:       "",
-		MinQuantity:       strings.TrimSpace(record.MinSz),
-		MaxQuantity:       "",
+		MinQuantity:       strings.TrimSpace(record.Minimum),
+		MaxQuantity:       record.MaxLimit,
 	}
 
-	if pricePrec, ok := precisionFromStep(record.TickSz); ok {
+	if pricePrec, ok := precisionFromStep(record.Tick); ok {
 		inst.PricePrecision = &pricePrec
 	}
-	if qtyPrec, ok := precisionFromStep(record.LotSz); ok {
+	if qtyPrec, ok := precisionFromStep(record.Step); ok {
 		inst.QuantityPrecision = &qtyPrec
 	}
 
@@ -177,7 +167,7 @@ func precisionFromStep(step string) (int, bool) {
 	return len(decimals), true
 }
 
-func (p *Provider) fetchOrderBookSnapshot(ctx context.Context, instID string) (schema.BookSnapshotPayload, uint64, error) {
+func (p *Provider) fetchOrderBookSnapshot(ctx context.Context, instID string) (schema.BookSnapshotPayload, int32, error) {
 	endpoint := p.opts.booksEndpoint()
 	if strings.TrimSpace(endpoint) == "" {
 		return schema.BookSnapshotPayload{}, 0, errors.New("okx: books endpoint not configured")
@@ -199,7 +189,7 @@ func (p *Provider) fetchOrderBookSnapshot(ctx context.Context, instID string) (s
 	if err != nil {
 		return schema.BookSnapshotPayload{}, 0, fmt.Errorf("create books request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return schema.BookSnapshotPayload{}, 0, fmt.Errorf("request books: %w", err)
 	}
@@ -223,29 +213,11 @@ func (p *Provider) fetchOrderBookSnapshot(ctx context.Context, instID string) (s
 	}
 	entry := payload.Data[0]
 
-	// OKX may not return seqId for full orderbook snapshots, use timestamp as fallback
-	seqStr := entry.SeqID.String()
-	var seq uint64
-	if seqStr != "" {
-		var err error
-		seq, err = strconv.ParseUint(seqStr, 10, 64)
-		if err != nil {
-			return schema.BookSnapshotPayload{}, 0, fmt.Errorf("parse books sequence: %w", err)
-		}
-	} else {
-		// Use timestamp as sequence ID if seqId is missing
-		timestamp := parseMilliTimestamp(entry.TS)
-		if !timestamp.IsZero() {
-			millis := timestamp.UnixMilli()
-			if millis > 0 {
-				seq = uint64(millis) // #nosec G115 -- UnixMilli is always positive for valid timestamps
-			}
-		} else {
-			millis := time.Now().UnixMilli()
-			if millis > 0 {
-				seq = uint64(millis) // #nosec G115 -- UnixMilli is always positive for current time
-			}
-		}
+	// Milliseconds and exchange sequence IDs are unrelated. A snapshot
+	// without a sequence cannot establish continuity with incremental data.
+	seq, err := strconv.ParseUint(entry.SeqID.String(), 10, 64)
+	if err != nil {
+		return schema.BookSnapshotPayload{}, 0, fmt.Errorf("parse books sequence: %w", err)
 	}
 	timestamp := parseMilliTimestamp(entry.TS)
 	snapshot := schema.BookSnapshotPayload{
@@ -256,7 +228,7 @@ func (p *Provider) fetchOrderBookSnapshot(ctx context.Context, instID string) (s
 		FirstUpdateID: seq,
 		FinalUpdateID: seq,
 	}
-	return snapshot, seq, nil
+	return snapshot, entry.Checksum, nil
 }
 
 func convertPriceLevels(levels [][]string) []schema.PriceLevel {
@@ -291,13 +263,16 @@ func parseMilliTimestamp(ts string) time.Time {
 }
 
 type orderRequest struct {
-	InstID  string `json:"instId"`
-	TdMode  string `json:"tdMode"`
-	Side    string `json:"side"`
-	OrdType string `json:"ordType"`
-	Sz      string `json:"sz"`
-	Px      string `json:"px,omitempty"`
-	ClOrdID string `json:"clOrdId,omitempty"`
+	TradeQuote string `json:"tradeQuoteCcy"`
+	InstID     string `json:"instId"`
+	TdMode     string `json:"tdMode"`
+	Side       string `json:"side"`
+	OrdType    string `json:"ordType"`
+	Sz         string `json:"sz"`
+	Px         string `json:"px,omitempty"`
+	ClOrdID    string `json:"clOrdId,omitempty"`
+	TgtCcy     string `json:"tgtCcy,omitempty"`
+	BanAmend   bool   `json:"banAmend,omitempty"`
 }
 
 type orderResponse struct {
@@ -313,25 +288,19 @@ type orderResultRow struct {
 	SMsg    string `json:"sMsg"`
 }
 
-type accountResponse struct {
-	Code string          `json:"code"`
-	Msg  string          `json:"msg"`
-	Data []accountDetail `json:"data"`
-}
-
 type accountDetail struct {
-	TotalEq string        `json:"totalEq"`
+	UTime   string        `json:"uTime"`
 	Details []balanceItem `json:"details"`
 }
 
 type balanceItem struct {
-	Ccy       string `json:"ccy"`
-	AvailBal  string `json:"availBal"`
-	CashBal   string `json:"cashBal"`
-	FrozenBal string `json:"frozenBal"`
+	Ccy      string `json:"ccy"`
+	AvailBal string `json:"availBal"`
+	CashBal  string `json:"cashBal"`
+	UTime    string `json:"uTime"`
 }
 
-func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.OrderRequest) error {
+func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.OrderRequest, confirm func() error, bind func(string) error) error {
 	if !p.hasTradingCredentials() {
 		return errors.New("okx: missing api credentials for trading")
 	}
@@ -356,19 +325,25 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 		price = strings.TrimSpace(*req.Price)
 	}
 
-	clientOrderID := ""
-	if req.ClientOrderID != "" {
-		clientOrderID = req.ClientOrderID
+	_, quote, valid := strings.Cut(meta.instID, "-")
+	if !valid || quote == "" {
+		return fmt.Errorf("okx: missing spot quote currency")
 	}
-
 	orderReq := orderRequest{
-		InstID:  meta.instID,
-		TdMode:  "cash",
-		Side:    side,
-		OrdType: ordType,
-		Sz:      quantity,
-		Px:      price,
-		ClOrdID: clientOrderID,
+		TradeQuote: quote,
+		InstID:     meta.instID,
+		TdMode:     "cash",
+		Side:       side,
+		OrdType:    ordType,
+		Sz:         quantity,
+		Px:         price,
+		ClOrdID:    req.ClientOrderID,
+		TgtCcy:     "",
+		BanAmend:   req.OrderType == schema.OrderTypeMarket,
+	}
+	if req.OrderType == schema.OrderTypeMarket {
+		// OKX defaults market buys to quote currency, unlike the gateway.
+		orderReq.TgtCcy = "base_ccy"
 	}
 
 	body, err := json.Marshal(orderReq)
@@ -386,13 +361,14 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 		return fmt.Errorf("create order request: %w", err)
 	}
 
-	timestamp := p.clock().UTC().Format("2006-01-02T15:04:05.999Z07:00")
+	if err := confirm(); err != nil {
+		return fmt.Errorf("send not authorized: %w", err)
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	p.signRequest(httpReq, timestamp, string(body))
-
-	resp, err := p.httpClient().Do(httpReq)
+	signRequest(p.opts.Config, httpReq, p.clock().UTC().Format(accountTimeLayout), string(body))
+	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("submit order: %w", err)
+		return fmt.Errorf("%w: submit order: %w", schema.ErrOrderOutcomeUnknown, err)
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -400,79 +376,39 @@ func (p *Provider) submitOrder(ctx context.Context, meta symbolMeta, req schema.
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("read order response: %w", err)
+		return fmt.Errorf("%w: read order response: %w", schema.ErrOrderOutcomeUnknown, err)
 	}
 
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: OKX HTTP %d", schema.ErrOrderOutcomeUnknown, resp.StatusCode)
+	}
 	var orderResp orderResponse
 	if err := json.Unmarshal(respBody, &orderResp); err != nil {
-		return fmt.Errorf("decode order response: %w", err)
+		return fmt.Errorf("%w: decode order response: %w", schema.ErrOrderOutcomeUnknown, err)
 	}
 
-	if strings.TrimSpace(orderResp.Code) != "0" {
-		return fmt.Errorf("okx order error code %s: %s", strings.TrimSpace(orderResp.Code), strings.TrimSpace(orderResp.Msg))
+	if len(orderResp.Data) != 1 {
+		return fmt.Errorf("%w: OKX order result count", schema.ErrOrderOutcomeUnknown)
 	}
-
-	if len(orderResp.Data) == 0 {
-		return errors.New("okx: empty order response data")
+	row := orderResp.Data[0]
+	if row.ClOrdID != "" && row.ClOrdID != req.ClientOrderID {
+		return fmt.Errorf("%w: OKX order identity mismatch", schema.ErrOrderOutcomeUnknown)
 	}
-
-	result := orderResp.Data[0]
-	if strings.TrimSpace(result.SCode) != "0" {
-		return fmt.Errorf("okx order failed %s: %s", strings.TrimSpace(result.SCode), strings.TrimSpace(result.SMsg))
+	if orderResp.Code == "0" && row.SCode == "0" && okIdentifier.MatchString(row.OrdID) && resp.StatusCode == http.StatusOK {
+		return bind(row.OrdID)
 	}
-
-	return nil
+	if orderResp.Code == "1" && row.OrdID == "" {
+		switch row.SCode {
+		case "50000", "50002", "50006", "50011", "50014", "50016", "50030", "50120", "51000", "51001", "51002", "51003", "51008", "51015", "51020", "51021", "51022":
+			return fmt.Errorf("okx order rejected: %s", row.SCode)
+		}
+	}
+	return fmt.Errorf("%w: OKX inconsistent or inconclusive result", schema.ErrOrderOutcomeUnknown)
 }
 
-func (p *Provider) fetchAccountBalances(ctx context.Context) ([]balanceItem, error) {
-	if !p.hasTradingCredentials() {
-		return nil, errors.New("okx: missing api credentials for account balances")
-	}
+const accountTimeLayout = "2006-01-02T15:04:05.000Z"
 
-	endpoint := p.opts.accountEndpoint()
-	if strings.TrimSpace(endpoint) == "" {
-		return nil, errors.New("okx: account endpoint not configured")
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create account request: %w", err)
-	}
-
-	timestamp := p.clock().UTC().Format("2006-01-02T15:04:05.999Z07:00")
-	p.signRequest(httpReq, timestamp, "")
-
-	resp, err := p.httpClient().Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("request account: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, fmt.Errorf("account status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var payload accountResponse
-	decoder := json.NewDecoder(resp.Body)
-	if err := decoder.Decode(&payload); err != nil {
-		return nil, fmt.Errorf("decode account: %w", err)
-	}
-
-	if strings.TrimSpace(payload.Code) != "0" {
-		return nil, fmt.Errorf("account error code %s: %s", strings.TrimSpace(payload.Code), strings.TrimSpace(payload.Msg))
-	}
-
-	if len(payload.Data) == 0 {
-		return nil, errors.New("okx: empty account response")
-	}
-
-	return payload.Data[0].Details, nil
-}
-
-func (p *Provider) signRequest(req *http.Request, timestamp, body string) {
+func signRequest(cfg Config, req *http.Request, timestamp, body string) {
 	method := strings.ToUpper(req.Method)
 	path := req.URL.Path
 	if req.URL.RawQuery != "" {
@@ -480,14 +416,14 @@ func (p *Provider) signRequest(req *http.Request, timestamp, body string) {
 	}
 
 	message := timestamp + method + path + body
-	mac := hmac.New(sha256.New, []byte(p.opts.Config.APISecret))
+	mac := hmac.New(sha256.New, []byte(cfg.APISecret))
 	mac.Write([]byte(message))
 	signature := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 
-	req.Header.Set("OK-ACCESS-KEY", p.opts.Config.APIKey)
+	req.Header.Set("OK-ACCESS-KEY", cfg.APIKey)
 	req.Header.Set("OK-ACCESS-SIGN", signature)
 	req.Header.Set("OK-ACCESS-TIMESTAMP", timestamp)
-	req.Header.Set("OK-ACCESS-PASSPHRASE", p.opts.Config.Passphrase)
+	req.Header.Set("OK-ACCESS-PASSPHRASE", cfg.Passphrase)
 }
 
 func okxSide(side schema.TradeSide) (string, error) {

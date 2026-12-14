@@ -8,7 +8,7 @@ import (
 )
 
 func TestProviderStoreNilPool(t *testing.T) {
-	store := NewProviderStore(nil)
+	store := NewContextStore(nil, context.Context.Err)
 	ctx := context.Background()
 	snapshot := providerstore.Snapshot{Name: "binance", Adapter: "binance"}
 	if err := store.SaveProvider(ctx, snapshot); err == nil {

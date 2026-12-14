@@ -10,7 +10,6 @@ import (
 	"hash/crc32"
 	"log"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,9 +19,12 @@ import (
 	json "github.com/goccy/go-json"
 
 	"github.com/coachpo/meltica/internal/app/dispatcher"
+	"github.com/coachpo/meltica/internal/app/provider"
 	"github.com/coachpo/meltica/internal/domain/schema"
+	"github.com/coachpo/meltica/internal/domain/spot"
 	"github.com/coachpo/meltica/internal/infra/adapters/shared"
 	"github.com/coachpo/meltica/internal/infra/pool"
+	"github.com/shopspring/decimal"
 )
 
 const extensionHeartbeatInterval = 30 * time.Second
@@ -46,79 +48,58 @@ type Provider struct {
 	publisher *shared.Publisher
 
 	instrumentsMu sync.RWMutex
-	instruments   map[string]schema.Instrument
+	instruments   provider.InstrumentCatalog
 	metas         map[string]symbolMeta
 	instIDToSym   map[string]string
 
 	wsMu sync.Mutex
 	ws   *wsManager
 
-	tradeMu   sync.Mutex
-	tradeSubs map[string]struct{}
-
-	tickerMu   sync.Mutex
-	tickerSubs map[string]struct{}
-
 	bookMu      sync.Mutex
-	bookSubs    map[string]struct{}
 	bookHandles map[string]*bookHandle
-
-	privateWsMu     sync.Mutex
-	privateWs       *wsManager
-	userStreamReady bool
-
-	balanceMu sync.Mutex
-	balances  map[string]balanceItem
 }
 
 type bookHandle struct {
-	assembler *shared.OrderBookAssembler
-	mu        sync.Mutex
-	seeded    bool
-	lastSeq   uint64
-	lastCRC   int32
-	resyncing bool
+	assembler  *shared.OrderBookAssembler
+	mu         sync.Mutex
+	seeded     bool
+	lastSeq    uint64
+	lastCRC    int32
+	resyncing  bool
+	generation uint64
+	detached   bool
+	cancel     context.CancelFunc
 }
 
 // NewProvider constructs an OKX provider instance.
 func NewProvider(opts Options) *Provider {
 	opts = withDefaults(opts)
 	p := &Provider{
-		name:            opts.Config.Name,
-		opts:            opts,
-		pools:           opts.Pools,
-		clock:           time.Now,
-		client:          nil,
-		events:          make(chan *schema.Event, 2048),
-		errs:            make(chan error, 32),
-		ctx:             nil,
-		cancel:          nil,
-		started:         atomic.Bool{},
-		publisher:       nil,
-		instrumentsMu:   sync.RWMutex{},
-		instruments:     make(map[string]schema.Instrument),
-		metas:           make(map[string]symbolMeta),
-		instIDToSym:     make(map[string]string),
-		wsMu:            sync.Mutex{},
-		ws:              nil,
-		tradeMu:         sync.Mutex{},
-		tradeSubs:       make(map[string]struct{}),
-		tickerMu:        sync.Mutex{},
-		tickerSubs:      make(map[string]struct{}),
-		bookMu:          sync.Mutex{},
-		bookSubs:        make(map[string]struct{}),
-		bookHandles:     make(map[string]*bookHandle),
-		privateWsMu:     sync.Mutex{},
-		privateWs:       nil,
-		userStreamReady: false,
-		balanceMu:       sync.Mutex{},
-		balances:        make(map[string]balanceItem),
+		name:          opts.Config.Name,
+		opts:          opts,
+		pools:         opts.Pools,
+		clock:         time.Now,
+		client:        shared.AccountHTTP(opts.httpTimeoutDuration()),
+		events:        make(chan *schema.Event, 2048),
+		errs:          make(chan error, 32),
+		ctx:           nil,
+		cancel:        nil,
+		started:       atomic.Bool{},
+		publisher:     nil,
+		instrumentsMu: sync.RWMutex{},
+		instruments:   provider.InstrumentCatalog{},
+		metas:         make(map[string]symbolMeta),
+		instIDToSym:   make(map[string]string),
+		wsMu:          sync.Mutex{},
+		ws:            nil,
+		bookMu:        sync.Mutex{},
+		bookHandles:   make(map[string]*bookHandle),
 	}
 	if p.pools == nil {
 		log.Printf("okx/provider: Pools not injected; provider cannot start without shared PoolManager")
 		panic("okx/provider: nil PoolManager in options")
 	}
-	p.publisher = shared.NewPublisher(p.name, p.events, p.pools, p.clock)
+	p.publisher = shared.NewPublisher(p.name, p.events, p.errs, p.pools, p.clock)
 	return p
 }
 
@@ -165,46 +146,42 @@ func (p *Provider) Start(ctx context.Context) error {
 
 	go func() {
 		<-runCtx.Done()
+		p.publisher.Close()
 		p.wsMu.Lock()
 		if p.ws != nil {
 			p.ws.stop()
 			p.ws = nil
 		}
 		p.wsMu.Unlock()
-		p.privateWsMu.Lock()
-		if p.privateWs != nil {
-			p.privateWs.stop()
-			p.privateWs = nil
-		}
-		p.privateWsMu.Unlock()
-		close(p.events)
-		close(p.errs)
 	}()
 
 	return nil
 }
 
-// SubmitOrder proxies order submissions.
-func (p *Provider) SubmitOrder(ctx context.Context, req schema.OrderRequest) error {
-	if err := p.ensureRunning(); err != nil {
-		return err
+// ExecutionSession returns a token only after the orders subscription is confirmed.
+func (p *Provider) ExecutionSession() uint64 {
+	if p.ensureRunning() != nil || !p.hasTradingCredentials() {
+		return 0
+	}
+	return p.publisher.Streams.Private()
+}
+
+// Current verifies a stamp without relying on the provider alias alone.
+func (p *Provider) Current(signal schema.Signal) bool {
+	return p.ensureRunning() == nil && signal.Provider == p.name && p.publisher.Streams.Current(signal)
+}
+
+// Dispatch sends one previously assessed order. It must not refresh metadata
+// or wait for rate tokens after obtaining the final authorization.
+func (p *Provider) Dispatch(ctx context.Context, req schema.OrderRequest, confirm func() error, bind func(string) error) error {
+	if p.ExecutionSession() == 0 || confirm == nil || bind == nil {
+		return spot.ErrPrivate
 	}
 	meta, ok := p.metaForInstrument(req.Symbol)
-	if !ok {
-		if err := p.refreshInstruments(p.ctx); err == nil {
-			meta, ok = p.metaForInstrument(req.Symbol)
-		}
+	if !ok || req.Provider != p.name {
+		return spot.ErrRules
 	}
-	if !ok {
-		return fmt.Errorf("okx: instrument %s not found", strings.TrimSpace(req.Symbol))
-	}
-	if !p.hasTradingCredentials() {
-		return errors.New("okx: trading disabled (api credentials missing)")
-	}
-	if ctx == nil {
-		ctx = p.ctx
-	}
-	return p.submitOrder(ctx, meta, req)
+	return p.submitOrder(ctx, meta, req, confirm, bind)
 }
 
 // SubscribeRoute activates streaming for the specified route.
@@ -212,14 +189,14 @@ func (p *Provider) SubscribeRoute(route dispatcher.Route) error {
 	if err := p.ensureRunning(); err != nil {
 		return err
 	}
-	instruments := extractInstruments(route.Filters, p.name)
+	instruments := route.Instruments()
 	switch route.Type {
 	case schema.RouteTypeTrade:
-		return p.configureTradeStreams(instruments)
+		return p.changeStreams("subscribe", "trades", instruments)
 	case schema.RouteTypeTicker:
-		return p.configureTickerStreams(instruments)
+		return p.changeStreams("subscribe", "tickers", instruments)
 	case schema.RouteTypeOrderbookSnapshot:
-		return p.configureOrderBookStreams(instruments)
+		return p.changeStreams("subscribe", "books", instruments)
 	case schema.RouteTypeAccountBalance,
 		schema.RouteTypeExecutionReport:
 		if schema.RouteRequiresAuthentication(route.Type) && !p.hasTradingCredentials() {
@@ -250,14 +227,14 @@ func (p *Provider) UnsubscribeRoute(route dispatcher.Route) error {
 	if err := p.ensureRunning(); err != nil {
 		return err
 	}
-	instruments := extractInstruments(route.Filters, p.name)
+	instruments := route.Instruments()
 	switch route.Type {
 	case schema.RouteTypeTrade:
-		return p.unsubscribeTradeStreams(instruments)
+		return p.changeStreams("unsubscribe", "trades", instruments)
 	case schema.RouteTypeTicker:
-		return p.unsubscribeTickerStreams(instruments)
+		return p.changeStreams("unsubscribe", "tickers", instruments)
 	case schema.RouteTypeOrderbookSnapshot:
-		return p.unsubscribeOrderBookStreams(instruments)
+		return p.changeStreams("unsubscribe", "books", instruments)
 	case schema.RouteTypeAccountBalance,
 		schema.RouteTypeExecutionReport,
 		schema.RouteTypeKlineSummary,
@@ -270,22 +247,21 @@ func (p *Provider) UnsubscribeRoute(route dispatcher.Route) error {
 	}
 }
 
-// Instruments returns the cached instrument catalogue.
-func (p *Provider) Instruments() []schema.Instrument {
+// PriceIncrement reads the current canonical instrument under the same
+// lock as a catalog refresh. Unknown or delisted symbols have no grid.
+func (p *Provider) PriceIncrement(symbol string) string {
+	return p.Catalog().PriceIncrement(symbol)
+}
+
+// Catalog captures the same instrument generation as the venue mappings.
+func (p *Provider) Catalog() provider.InstrumentCatalog {
 	p.instrumentsMu.RLock()
 	defer p.instrumentsMu.RUnlock()
-	out := make([]schema.Instrument, 0, len(p.instruments))
-	for _, inst := range p.instruments {
-		out = append(out, schema.CloneInstrument(inst))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Symbol < out[j].Symbol
-	})
-	return out
+	return p.instruments
 }
 
 func (p *Provider) ensureRunning() error {
-	if !p.started.Load() || p.ctx == nil {
+	if !p.started.Load() || p.ctx == nil || p.ctx.Err() != nil {
 		return errors.New("okx provider not started")
 	}
 	return nil
@@ -298,23 +274,22 @@ func (p *Provider) refreshInstruments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	catalog := provider.NewInstrumentCatalog(list)
 	p.instrumentsMu.Lock()
-	p.instruments = make(map[string]schema.Instrument, len(list))
+	p.instruments = catalog
 	p.metas = metas
 	p.instIDToSym = make(map[string]string, len(metas))
-	for _, inst := range list {
-		cloned := schema.CloneInstrument(inst)
-		p.instruments[inst.Symbol] = cloned
-	}
 	for symbol, meta := range metas {
 		p.instIDToSym[strings.ToUpper(meta.instID)] = symbol
 	}
 	p.instrumentsMu.Unlock()
-	p.publishInstrumentUpdates()
 	return nil
 }
 
 func (p *Provider) instrumentRefreshLoop() {
+	// The dispatcher starts after the factory returns, so initial catalog
+	// publication cannot block the synchronous startup path.
+	p.publishInstrumentUpdates()
 	ticker := time.NewTicker(p.opts.instrumentRefreshDuration())
 	defer ticker.Stop()
 	for {
@@ -324,31 +299,21 @@ func (p *Provider) instrumentRefreshLoop() {
 		case <-ticker.C:
 			if err := p.refreshInstruments(p.ctx); err != nil {
 				p.reportError(fmt.Errorf("refresh instruments: %w", err))
+				continue
 			}
+			p.publishInstrumentUpdates()
 		}
 	}
 }
 
 func (p *Provider) publishInstrumentUpdates() {
-	p.instrumentsMu.RLock()
-	defer p.instrumentsMu.RUnlock()
-	for _, inst := range p.instruments {
-		payload := schema.InstrumentUpdatePayload{Instrument: schema.CloneInstrument(inst)}
+	for _, inst := range p.Catalog().List() {
+		if p.ctx.Err() != nil {
+			return
+		}
+		payload := schema.InstrumentUpdatePayload{Instrument: inst}
 		p.publisher.PublishInstrumentUpdate(p.ctx, inst.Symbol, payload)
 	}
-}
-
-func (p *Provider) httpClient() *http.Client {
-	if p.client == nil {
-		client := &http.Client{
-			Transport:     nil,
-			CheckRedirect: nil,
-			Jar:           nil,
-			Timeout:       p.opts.httpTimeoutDuration(),
-		}
-		p.client = client
-	}
-	return p.client
 }
 
 func (p *Provider) startExtensionEmitter() {
@@ -383,184 +348,79 @@ func (p *Provider) reportError(err error) {
 	if err == nil {
 		return
 	}
-	select {
-	case <-p.ctx.Done():
-	case p.errs <- err:
-	default:
-	}
+	p.publisher.ReportError(err)
 }
 
-func (p *Provider) configureTradeStreams(instruments []string) error {
+func (p *Provider) changeStreams(op, channel string, instruments []string) error {
 	if len(instruments) == 0 {
 		return nil
 	}
-	if err := p.ensureWS(); err != nil {
+	p.wsMu.Lock()
+	defer p.wsMu.Unlock()
+	if p.ws == nil && op == "unsubscribe" {
+		return nil
+	}
+	if err := p.ensureWSLocked(); err != nil {
 		return err
 	}
-	args := make([]wsArgument, 0)
+	args := make([]wsArgument, 0, len(instruments))
 	for _, symbol := range instruments {
 		meta, ok := p.metaForInstrument(symbol)
 		if !ok {
-			continue
+			return fmt.Errorf("okx: instrument %s not found", symbol)
 		}
-		p.tradeMu.Lock()
-		if _, exists := p.tradeSubs[meta.instID]; !exists {
-			p.tradeSubs[meta.instID] = struct{}{}
-			args = append(args, wsArgument{Channel: "trades", InstID: meta.instID})
-		}
-		p.tradeMu.Unlock()
+		args = append(args, wsArgument{Channel: channel, InstID: meta.instID, InstType: ""})
 	}
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.subscribe(args)
-}
-
-func (p *Provider) unsubscribeTradeStreams(instruments []string) error {
-	if len(instruments) == 0 {
-		return nil
-	}
-	p.tradeMu.Lock()
-	args := make([]wsArgument, 0)
-	for _, symbol := range instruments {
-		meta, ok := p.metaForInstrument(symbol)
-		if !ok {
-			continue
-		}
-		if _, exists := p.tradeSubs[meta.instID]; exists {
-			delete(p.tradeSubs, meta.instID)
-			args = append(args, wsArgument{Channel: "trades", InstID: meta.instID})
+	if channel == "books" && op == "subscribe" {
+		for _, symbol := range instruments {
+			p.ensureOrderBookHandle(symbol)
 		}
 	}
-	p.tradeMu.Unlock()
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.unsubscribe(args)
-}
-
-func (p *Provider) configureTickerStreams(instruments []string) error {
-	if len(instruments) == 0 {
-		return nil
-	}
-	if err := p.ensureWS(); err != nil {
+	if err := p.ws.changeSubscriptions(op, args); err != nil {
 		return err
 	}
-	args := make([]wsArgument, 0)
-	for _, symbol := range instruments {
-		meta, ok := p.metaForInstrument(symbol)
-		if !ok {
-			continue
-		}
-		p.tickerMu.Lock()
-		if _, exists := p.tickerSubs[meta.instID]; !exists {
-			p.tickerSubs[meta.instID] = struct{}{}
-			args = append(args, wsArgument{Channel: "tickers", InstID: meta.instID})
-		}
-		p.tickerMu.Unlock()
-	}
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.subscribe(args)
-}
-
-func (p *Provider) unsubscribeTickerStreams(instruments []string) error {
-	if len(instruments) == 0 {
-		return nil
-	}
-	p.tickerMu.Lock()
-	args := make([]wsArgument, 0)
-	for _, symbol := range instruments {
-		meta, ok := p.metaForInstrument(symbol)
-		if !ok {
-			continue
-		}
-		if _, exists := p.tickerSubs[meta.instID]; exists {
-			delete(p.tickerSubs, meta.instID)
-			args = append(args, wsArgument{Channel: "tickers", InstID: meta.instID})
-		}
-	}
-	p.tickerMu.Unlock()
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.unsubscribe(args)
-}
-
-func (p *Provider) configureOrderBookStreams(instruments []string) error {
-	if len(instruments) == 0 {
-		return nil
-	}
-	if err := p.ensureWS(); err != nil {
-		return err
-	}
-	args := make([]wsArgument, 0)
-	for _, symbol := range instruments {
-		meta, ok := p.metaForInstrument(symbol)
-		if !ok {
-			continue
-		}
-		if err := p.ensureOrderBookHandle(symbol); err != nil {
-			return err
-		}
+	feed := map[string]schema.EventType{"books": schema.EventTypeBookSnapshot, "trades": schema.EventTypeTrade, "tickers": schema.EventTypeTicker}
+	p.publisher.Streams.Select(feed[channel], instruments, op == "subscribe")
+	if channel == "books" && op == "unsubscribe" {
 		p.bookMu.Lock()
-		if _, exists := p.bookSubs[meta.instID]; !exists {
-			p.bookSubs[meta.instID] = struct{}{}
-			args = append(args, wsArgument{Channel: "books", InstID: meta.instID})
+		for _, symbol := range instruments {
+			if h := p.bookHandles[symbol]; h != nil {
+				h.mu.Lock()
+				h.generation++
+				h.detached = true
+				if h.cancel != nil {
+					h.cancel()
+				}
+				h.mu.Unlock()
+				delete(p.bookHandles, symbol)
+			}
 		}
 		p.bookMu.Unlock()
 	}
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.subscribe(args)
+	return nil
 }
 
-func (p *Provider) unsubscribeOrderBookStreams(instruments []string) error {
-	if len(instruments) == 0 {
-		return nil
-	}
-	p.bookMu.Lock()
-	args := make([]wsArgument, 0)
-	for _, symbol := range instruments {
-		meta, ok := p.metaForInstrument(symbol)
-		if !ok {
-			continue
-		}
-		if _, exists := p.bookSubs[meta.instID]; exists {
-			delete(p.bookSubs, meta.instID)
-			args = append(args, wsArgument{Channel: "books", InstID: meta.instID})
-		}
-	}
-	p.bookMu.Unlock()
-	if len(args) == 0 {
-		return nil
-	}
-	return p.ws.unsubscribe(args)
-}
-
-func (p *Provider) ensureOrderBookHandle(symbol string) error {
+func (p *Provider) ensureOrderBookHandle(symbol string) {
 	p.bookMu.Lock()
 	_, ok := p.bookHandles[symbol]
 	if !ok {
 		handle := &bookHandle{
-			assembler: shared.NewOrderBookAssembler(0), // No depth limit, assembler handles diffs
-			mu:        sync.Mutex{},
-			seeded:    false,
-			lastSeq:   0,
-			lastCRC:   0,
-			resyncing: false,
+			assembler:  shared.NewOrderBookAssembler(0), // No depth limit, assembler handles diffs
+			mu:         sync.Mutex{},
+			seeded:     false,
+			lastSeq:    0,
+			lastCRC:    0,
+			resyncing:  false,
+			generation: 0,
+			detached:   false,
+			cancel:     nil,
 		}
 		p.bookHandles[symbol] = handle
 	}
 	p.bookMu.Unlock()
-	return nil
 }
 
-func (p *Provider) ensureWS() error {
-	p.wsMu.Lock()
-	defer p.wsMu.Unlock()
+func (p *Provider) ensureWSLocked() error {
 	if p.ws != nil {
 		return nil
 	}
@@ -568,7 +428,25 @@ func (p *Provider) ensureWS() error {
 	if strings.TrimSpace(baseURL) == "" {
 		return errors.New("okx: websocket url not configured")
 	}
-	manager := newWSManager(p.ctx, baseURL, p.handleWSMessage, p.errs)
+	manager := newWSManager(p.ctx, baseURL, p.handleWSMessage, p.reportError)
+	manager.connection = func(up bool) {
+		p.publisher.Streams.Connect(up, schema.EventTypeTrade, schema.EventTypeTicker, schema.EventTypeBookSnapshot)
+		if up {
+			return
+		}
+		p.bookMu.Lock()
+		defer p.bookMu.Unlock()
+		for _, h := range p.bookHandles {
+			h.mu.Lock()
+			h.generation++
+			h.resyncing, h.seeded = false, false
+			if h.cancel != nil {
+				h.cancel()
+				h.cancel = nil
+			}
+			h.mu.Unlock()
+		}
+	}
 	if err := manager.start(); err != nil {
 		return fmt.Errorf("start ws manager: %w", err)
 	}
@@ -686,178 +564,123 @@ func (p *Provider) handleBooks(envelope wsEnvelope) error {
 			continue
 		}
 
-		seq := evt.SequenceID()
-		prev := evt.PrevSequenceID()
+		seq, err := strconv.ParseUint(evt.SeqID.String(), 10, 64)
+		if err != nil {
+			return fmt.Errorf("okx book %s sequence: %w", symbol, err)
+		}
+		prev, err := strconv.ParseInt(evt.PrevSeqID.String(), 10, 64)
+		if err != nil {
+			return fmt.Errorf("okx book %s previous sequence: %w", symbol, err)
+		}
 		ts := parseMilliTimestamp(evt.Timestamp)
-		isSnapshot := action == "snapshot" || prev < 0
-
-		// For WebSocket snapshots: directly emit without assembler
-		if isSnapshot {
-			payload := schema.BookSnapshotPayload{
-				Bids:          convertPriceLevels(evt.Bids),
-				Asks:          convertPriceLevels(evt.Asks),
-				Checksum:      "",
-				LastUpdate:    ts,
-				FirstUpdateID: seq,
-				FinalUpdateID: seq,
+		if action == "snapshot" || prev == -1 {
+			snapshot := schema.BookSnapshotPayload{
+				Bids: convertPriceLevels(evt.Bids), Asks: convertPriceLevels(evt.Asks),
+				Checksum: "", LastUpdate: ts, FirstUpdateID: seq, FinalUpdateID: seq,
 			}
-
-			// Compute and validate checksum
-			checksum := computeOKXChecksum(payload)
-			payload.Checksum = strconv.FormatInt(int64(checksum), 10)
-
 			handle.mu.Lock()
-			handle.seeded = true
-			handle.lastSeq = seq
-			handle.lastCRC = checksum
+			if handle.detached {
+				handle.mu.Unlock()
+				continue
+			}
+			handle.generation++
+			if handle.cancel != nil {
+				handle.cancel()
+				handle.cancel = nil
+			}
 			handle.resyncing = false
+			err := p.installBookLocked(symbol, handle, snapshot, evt.Checksum)
 			handle.mu.Unlock()
-
-			// Validate checksum if provided
-			if evt.Checksum != 0 && checksum != evt.Checksum {
-				p.reportError(fmt.Errorf("okx orderbook snapshot checksum mismatch for %s: got %d want %d", symbol, checksum, evt.Checksum))
-			}
-
-			// Emit the snapshot directly
-			p.publisher.PublishBookSnapshot(p.ctx, symbol, payload)
-
-			// Initialize assembler with this snapshot for future diffs
-			handle.mu.Lock()
-			if _, err := handle.assembler.ApplySnapshot(seq, payload); err != nil {
-				p.reportError(fmt.Errorf("initialize assembler for %s: %w", symbol, err))
-			}
-			handle.mu.Unlock()
-			continue
-		}
-
-		// For diffs: use assembler to maintain state
-		handle.mu.Lock()
-		seeded := handle.seeded
-		lastSeq := handle.lastSeq
-		resyncing := handle.resyncing
-		handle.mu.Unlock()
-
-		if !seeded {
-			if !resyncing {
-				p.triggerOrderBookResync(symbol, meta, handle, "orderbook not seeded")
+			if err != nil {
+				return err
 			}
 			continue
 		}
-		if seq == 0 {
-			p.triggerOrderBookResync(symbol, meta, handle, "zero sequence id")
-			continue
+		if prev < 0 {
+			return fmt.Errorf("okx book %s invalid previous sequence %d", symbol, prev)
 		}
-		if prev >= 0 && uint64(prev) != lastSeq {
-			reason := fmt.Sprintf("prevSeq %d does not match lastSeq %d", prev, lastSeq)
-			p.triggerOrderBookResync(symbol, meta, handle, reason)
-			continue
-		}
-
+		previous := uint64(prev)
 		diff := shared.OrderBookDiff{
-			SequenceID: seq,
-			Bids:       convertDiffLevels(evt.Bids),
-			Asks:       convertDiffLevels(evt.Asks),
-			Timestamp:  ts,
+			PreviousID: &previous, SequenceID: seq, Bids: convertDiffLevels(evt.Bids),
+			Asks: convertDiffLevels(evt.Asks), Timestamp: ts,
 		}
-
 		handle.mu.Lock()
+		if handle.resyncing || handle.detached {
+			handle.mu.Unlock()
+			continue
+		}
+		if !handle.seeded || handle.lastSeq != previous {
+			p.resyncLocked(symbol, meta, handle, fmt.Sprintf("expected previous sequence %d, received %d", handle.lastSeq, previous))
+			handle.mu.Unlock()
+			continue
+		}
 		payload, applied, err := handle.assembler.ApplyDiff(diff)
 		if err != nil {
-			handle.seeded = false
-			handle.lastSeq = 0
-			handle.lastCRC = 0
-			handle.resyncing = false
-			handle.mu.Unlock()
-			reason := fmt.Sprintf("apply diff failed: %v", err)
-			p.triggerOrderBookResync(symbol, meta, handle, reason)
-			continue
-		}
-		if !applied {
-			handle.mu.Unlock()
-			continue
-		}
-
-		// Compute and validate checksum
-		checksum := computeOKXChecksum(payload)
-		payload.Checksum = strconv.FormatInt(int64(checksum), 10)
-
-		// Update sequence tracking
-		if prev >= 0 {
-			first := uint64(prev) + 1
-			if first > payload.FinalUpdateID {
-				first = payload.FinalUpdateID
+			p.resyncLocked(symbol, meta, handle, err.Error())
+		} else if applied {
+			checksum := computeOKXChecksum(payload)
+			if evt.Checksum != 0 && checksum != evt.Checksum {
+				p.resyncLocked(symbol, meta, handle, "diff checksum mismatch")
+			} else {
+				payload.Checksum = strconv.FormatInt(int64(checksum), 10)
+				if previous < seq {
+					payload.FirstUpdateID = previous + 1
+				}
+				handle.lastSeq = seq
+				handle.lastCRC = checksum
+				p.publisher.PublishBookSnapshot(p.ctx, symbol, payload)
 			}
-			payload.FirstUpdateID = first
 		}
-
-		handle.lastSeq = payload.FinalUpdateID
-		handle.lastCRC = checksum
-		handle.resyncing = false
 		handle.mu.Unlock()
-
-		// Validate checksum if provided
-		if evt.Checksum != 0 && checksum != evt.Checksum {
-			reason := fmt.Sprintf("checksum mismatch: got %d want %d", checksum, evt.Checksum)
-			p.triggerOrderBookResync(symbol, meta, handle, reason)
-			continue
-		}
-
-		// Emit the updated snapshot
-		p.publisher.PublishBookSnapshot(p.ctx, symbol, payload)
 	}
 	return nil
 }
 
-func (p *Provider) triggerOrderBookResync(symbol string, meta symbolMeta, handle *bookHandle, reason string) {
-	handle.mu.Lock()
-	if handle.resyncing {
-		handle.mu.Unlock()
-		return
-	}
+// Validate and seed before publishing: the recipient owns the level slices.
+func (p *Provider) installBookLocked(symbol string, handle *bookHandle, snapshot schema.BookSnapshotPayload, expected int32) error {
+	p.publisher.Streams.Gap(schema.EventTypeBookSnapshot, symbol)
 	handle.seeded = false
-	handle.lastSeq = 0
-	handle.lastCRC = 0
-	handle.resyncing = true
-	handle.mu.Unlock()
-
-	go p.resyncOrderBook(symbol, meta, handle, reason)
+	checksum := computeOKXChecksum(snapshot)
+	if expected != 0 && expected != checksum {
+		return fmt.Errorf("okx orderbook snapshot checksum mismatch for %s: got %d want %d", symbol, checksum, expected)
+	}
+	payload, err := handle.assembler.ApplySnapshot(snapshot.FinalUpdateID, snapshot)
+	if err != nil {
+		return fmt.Errorf("initialize orderbook %s: %w", symbol, err)
+	}
+	payload.Checksum = strconv.FormatInt(int64(checksum), 10)
+	handle.lastSeq = payload.FinalUpdateID
+	handle.lastCRC = checksum
+	handle.seeded = true
+	p.publisher.PublishBookSnapshot(p.ctx, symbol, payload)
+	return nil
 }
 
-func (p *Provider) resyncOrderBook(symbol string, meta symbolMeta, handle *bookHandle, reason string) {
-	snapshot, seq, err := p.fetchOrderBookSnapshot(p.ctx, meta.instID)
-	if err != nil {
+func (p *Provider) resyncLocked(symbol string, meta symbolMeta, handle *bookHandle, reason string) {
+	p.publisher.Streams.Gap(schema.EventTypeBookSnapshot, symbol)
+	handle.seeded = false
+	handle.resyncing = true
+	handle.generation++
+	generation := handle.generation
+	ctx, cancel := context.WithCancel(p.ctx)
+	handle.cancel = cancel
+	go func() {
+		defer cancel()
+		snapshot, expected, err := p.fetchOrderBookSnapshot(ctx, meta.instID)
 		handle.mu.Lock()
-		handle.resyncing = false
-		handle.mu.Unlock()
-		p.reportError(fmt.Errorf("resync okx orderbook %s (%s): %w", symbol, reason, err))
-		return
-	}
-
-	// Compute checksum for validation
-	checksum := computeOKXChecksum(snapshot)
-	snapshot.Checksum = strconv.FormatInt(int64(checksum), 10)
-
-	// Validate REST snapshot checksum if provided
-	if strings.TrimSpace(snapshot.Checksum) != "" {
-		if expected, err := strconv.ParseInt(strings.TrimSpace(snapshot.Checksum), 10, 32); err == nil && checksum != int32(expected) {
-			p.reportError(fmt.Errorf("okx orderbook resync checksum mismatch for %s: rest=%d calc=%d", symbol, expected, checksum))
+		defer handle.mu.Unlock()
+		// A fresh WebSocket snapshot supersedes this in-flight request.
+		if handle.generation != generation {
+			return
 		}
-	}
-
-	handle.mu.Lock()
-	handle.seeded = true
-	handle.lastSeq = seq
-	handle.lastCRC = checksum
-	handle.resyncing = false
-
-	// Initialize assembler with REST snapshot for future diffs
-	if _, err := handle.assembler.ApplySnapshot(seq, snapshot); err != nil {
-		p.reportError(fmt.Errorf("initialize assembler during resync for %s: %w", symbol, err))
-	}
-	handle.mu.Unlock()
-
-	// Emit the snapshot
-	p.publisher.PublishBookSnapshot(p.ctx, symbol, snapshot)
+		handle.resyncing = false
+		if err == nil {
+			err = p.installBookLocked(symbol, handle, snapshot, expected)
+		}
+		if err != nil {
+			p.reportError(fmt.Errorf("resync okx orderbook %s (%s): %w", symbol, reason, err))
+		}
+	}()
 }
 
 func computeOKXChecksum(snapshot schema.BookSnapshotPayload) int32 {
@@ -906,11 +729,11 @@ func (p *Provider) symbolForInstID(instID string) (string, bool) {
 	return symbol, ok
 }
 
-func convertDiffLevels(levels [][]string) []shared.DiffLevel {
+func convertDiffLevels(levels [][]string) []schema.PriceLevel {
 	if len(levels) == 0 {
 		return nil
 	}
-	out := make([]shared.DiffLevel, 0, len(levels))
+	out := make([]schema.PriceLevel, 0, len(levels))
 	for _, level := range levels {
 		if len(level) < 2 {
 			continue
@@ -920,7 +743,7 @@ func convertDiffLevels(levels [][]string) []shared.DiffLevel {
 		if price == "" {
 			continue
 		}
-		out = append(out, shared.DiffLevel{Price: price, Quantity: qty})
+		out = append(out, schema.PriceLevel{Price: price, Quantity: qty})
 	}
 	return out
 }
@@ -953,103 +776,6 @@ type bookEvent struct {
 	Timestamp string      `json:"ts"`
 }
 
-func (b bookEvent) SequenceID() uint64 {
-	seqStr := b.SeqID.String()
-	if seqStr == "" {
-		return 0
-	}
-	seq, err := strconv.ParseUint(seqStr, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return seq
-}
-
-func (b bookEvent) PrevSequenceID() int64 {
-	seqStr := strings.TrimSpace(b.PrevSeqID.String())
-	if seqStr == "" {
-		return 0
-	}
-	seq, err := strconv.ParseInt(seqStr, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return seq
-}
-
-func extractInstruments(filters []dispatcher.FilterRule, provider string) []string {
-	global := make(map[string]struct{})
-	specific := make(map[string]struct{})
-	providerField := providerInstrumentField(provider)
-	addValues := func(target map[string]struct{}, value any) {
-		switch v := value.(type) {
-		case nil:
-			return
-		case string:
-			trimmed := strings.TrimSpace(strings.ToUpper(v))
-			if trimmed != "" {
-				target[trimmed] = struct{}{}
-			}
-		case []string:
-			for _, entry := range v {
-				trimmed := strings.TrimSpace(strings.ToUpper(entry))
-				if trimmed != "" {
-					target[trimmed] = struct{}{}
-				}
-			}
-		case []any:
-			for _, entry := range v {
-				trimmed := strings.TrimSpace(strings.ToUpper(fmt.Sprint(entry)))
-				if trimmed != "" {
-					target[trimmed] = struct{}{}
-				}
-			}
-		default:
-			trimmed := strings.TrimSpace(strings.ToUpper(fmt.Sprint(v)))
-			if trimmed != "" {
-				target[trimmed] = struct{}{}
-			}
-		}
-	}
-
-	for _, filter := range filters {
-		field := strings.TrimSpace(strings.ToLower(filter.Field))
-		if field == "instrument" {
-			addValues(global, filter.Value)
-		}
-		if field == strings.ToLower(providerField) {
-			addValues(specific, filter.Value)
-		}
-	}
-	if len(specific) > 0 {
-		return setToSortedSlice(specific)
-	}
-	if len(global) > 0 {
-		return setToSortedSlice(global)
-	}
-	return nil
-}
-
-func providerInstrumentField(provider string) string {
-	trimmed := strings.TrimSpace(provider)
-	if trimmed == "" {
-		return "instrument"
-	}
-	return "instrument@" + strings.ToLower(trimmed)
-}
-
-func setToSortedSlice(set map[string]struct{}) []string {
-	if len(set) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(set))
-	for value := range set {
-		out = append(out, value)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func (p *Provider) hasTradingCredentials() bool {
 	return strings.TrimSpace(p.opts.Config.APIKey) != "" &&
 		strings.TrimSpace(p.opts.Config.APISecret) != "" &&
@@ -1057,58 +783,32 @@ func (p *Provider) hasTradingCredentials() bool {
 }
 
 func (p *Provider) startUserDataStream() {
-	if err := p.ensurePrivateWS(); err != nil {
-		p.reportError(fmt.Errorf("okx: failed to start private ws: %w", err))
-		return
+	manager := newWSManager(p.ctx, p.opts.privateWebsocketURL(), p.handlePrivateWSMessage, p.reportError)
+	defer manager.stop()
+	manager.login = p.generateLoginRequest
+	manager.connection = func(up bool) {
+		if !up {
+			p.publisher.Streams.Account(false)
+		}
 	}
-
-	if err := p.publishBalanceSnapshot(p.ctx); err != nil {
-		p.reportError(fmt.Errorf("okx: balance snapshot: %w", err))
+	manager.onConnected = func() {
+		if err := p.publishBalanceSnapshot(p.ctx); err != nil {
+			p.reportError(fmt.Errorf("okx balance snapshot: %w", err))
+		}
+		p.publisher.Streams.Account(true)
 	}
-
-	loginArgs := []wsArgument{{Channel: "login", InstID: ""}}
-	if err := p.privateWs.subscribe(loginArgs); err != nil {
-		p.reportError(fmt.Errorf("okx: login failed: %w", err))
-		return
+	for _, arg := range []wsArgument{
+		{Channel: "orders", InstType: "SPOT", InstID: ""},
+		{Channel: "account", InstType: "", InstID: ""},
+	} {
+		manager.subscriptions[arg.key()] = arg
 	}
-
-	time.Sleep(500 * time.Millisecond)
-
-	subscriptions := []wsArgument{
-		{Channel: "orders", InstID: ""},
-		{Channel: "account", InstID: ""},
-	}
-
-	if err := p.privateWs.subscribe(subscriptions); err != nil {
-		p.reportError(fmt.Errorf("okx: subscribe to user streams: %w", err))
+	if err := manager.connectLoop(); err != nil && !errors.Is(err, context.Canceled) {
+		p.reportError(fmt.Errorf("okx private stream: %w", err))
 	}
 }
 
-func (p *Provider) ensurePrivateWS() error {
-	p.privateWsMu.Lock()
-	defer p.privateWsMu.Unlock()
-
-	if p.privateWs != nil {
-		return nil
-	}
-
-	baseURL := p.opts.privateWebsocketURL()
-	if strings.TrimSpace(baseURL) == "" {
-		return errors.New("okx: private websocket url not configured")
-	}
-
-	manager := newWSManager(p.ctx, baseURL, p.handlePrivateWSMessage, p.errs)
-	manager.setAuthFunc(p.generateLoginRequest)
-
-	if err := manager.start(); err != nil {
-		return fmt.Errorf("start private ws manager: %w", err)
-	}
-
-	p.privateWs = manager
-	return nil
-}
-
-func (p *Provider) generateLoginRequest() *wsRequest {
+func (p *Provider) generateLoginRequest() wsLoginRequest {
 	timestamp := strconv.FormatInt(p.clock().UTC().Unix(), 10)
 	message := timestamp + "GET" + "/users/self/verify"
 
@@ -1116,7 +816,7 @@ func (p *Provider) generateLoginRequest() *wsRequest {
 	mac.Write([]byte(message))
 	signature := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 
-	loginReq := wsLoginRequest{
+	return wsLoginRequest{
 		Op: "login",
 		Args: []wsLoginArg{
 			{
@@ -1128,12 +828,6 @@ func (p *Provider) generateLoginRequest() *wsRequest {
 		},
 	}
 
-	data, _ := json.Marshal(loginReq)
-	return &wsRequest{
-		ID:   "",
-		Op:   "login",
-		Args: []wsArgument{{Channel: string(data), InstID: ""}},
-	}
 }
 
 type wsLoginRequest struct {
@@ -1155,11 +849,10 @@ func (p *Provider) handlePrivateWSMessage(envelope wsEnvelope) error {
 	case "orders":
 		return p.handleOrders(envelope)
 	case "account":
-		return p.handleAccount(envelope)
-	case "login":
-		p.privateWsMu.Lock()
-		p.userStreamReady = true
-		p.privateWsMu.Unlock()
+		if err := p.handleAccount(envelope); !errors.Is(err, errIncompleteBalance) {
+			return err
+		}
+		p.reportError(errIncompleteBalance)
 		return nil
 	default:
 		return nil
@@ -1178,114 +871,85 @@ func (p *Provider) handleOrders(envelope wsEnvelope) error {
 			continue
 		}
 
-		side := schema.TradeSideBuy
-		if strings.EqualFold(strings.TrimSpace(order.Side), "sell") {
-			side = schema.TradeSideSell
+		payload, ok := order.report()
+		if !ok {
+			continue
 		}
-
-		state := mapOrderState(order.State)
-
-		payload := schema.ExecReportPayload{
-			ExchangeOrderID:  strings.TrimSpace(order.OrdID),
-			ClientOrderID:    strings.TrimSpace(order.ClOrdID),
-			State:            state,
-			Side:             side,
-			OrderType:        mapOrderType(order.OrdType),
-			Price:            strings.TrimSpace(order.Px),
-			Quantity:         strings.TrimSpace(order.Sz),
-			FilledQuantity:   strings.TrimSpace(order.AccFillSz),
-			RemainingQty:     "",
-			AvgFillPrice:     strings.TrimSpace(order.AvgPx),
-			CommissionAmount: "",
-			CommissionAsset:  "",
-			Timestamp:        parseMilliTimestamp(order.UTime),
-			RejectReason:     nil,
-		}
-
 		p.publisher.PublishExecReport(p.ctx, symbol, payload)
 	}
 	return nil
 }
 
+var errIncompleteBalance = errors.New("okx: incomplete account balance")
+
 func (p *Provider) handleAccount(envelope wsEnvelope) error {
+	var incomplete error
 	for _, raw := range envelope.Data {
-		var acct accountUpdateEvent
-		if err := json.Unmarshal(raw, &acct); err != nil {
+		var account accountDetail
+		if err := json.Unmarshal(raw, &account); err != nil {
 			return fmt.Errorf("decode account event: %w", err)
 		}
-
-		for _, detail := range acct.Details {
-			p.balanceMu.Lock()
-			p.balances[strings.ToUpper(strings.TrimSpace(detail.Ccy))] = balanceItem{
-				Ccy:       strings.ToUpper(strings.TrimSpace(detail.Ccy)),
-				AvailBal:  strings.TrimSpace(detail.AvailBal),
-				CashBal:   strings.TrimSpace(detail.CashBal),
-				FrozenBal: strings.TrimSpace(detail.FrozenBal),
-			}
-			p.balanceMu.Unlock()
-
-			payload := schema.BalanceUpdatePayload{
-				Currency:  strings.ToUpper(strings.TrimSpace(detail.Ccy)),
-				Available: strings.TrimSpace(detail.AvailBal),
-				Total:     strings.TrimSpace(detail.CashBal),
-				Timestamp: p.clock(),
-			}
-
-			p.publisher.PublishBalanceUpdate(p.ctx, payload.Currency, payload)
+		if err := p.publishBalances(account); err != nil {
+			incomplete = err
 		}
 	}
-	return nil
+	return incomplete
+}
+
+// The currency update can predate the aggregate account message. Both
+// REST and the account channel use the same source-time and amount rules.
+func (p *Provider) publishBalances(account accountDetail) error {
+	var failure error
+	for _, row := range account.Details {
+		asset := strings.ToUpper(strings.TrimSpace(row.Ccy))
+		amount, available := strings.TrimSpace(row.CashBal), strings.TrimSpace(row.AvailBal)
+		_, cashErr := decimal.NewFromString(amount)
+		_, availableErr := decimal.NewFromString(available)
+		ts := row.UTime
+		if ts == "" {
+			ts = account.UTime
+		}
+		at := parseMilliTimestamp(ts)
+		if asset == "" || cashErr != nil || availableErr != nil || at.UnixMilli() <= 0 {
+			failure = errIncompleteBalance
+			continue
+		}
+		p.publisher.PublishBalanceUpdate(p.ctx, asset, schema.BalanceUpdatePayload{
+			Currency: asset, Available: available, Total: amount, Timestamp: at,
+		})
+	}
+	return failure
 }
 
 func (p *Provider) publishBalanceSnapshot(ctx context.Context) error {
-	balances, err := p.fetchAccountBalances(ctx)
-	if err != nil {
-		return err
+	if !p.hasTradingCredentials() {
+		return nil
 	}
-
-	p.balanceMu.Lock()
-	for _, bal := range balances {
-		currency := strings.ToUpper(strings.TrimSpace(bal.Ccy))
-		p.balances[currency] = bal
-
-		payload := schema.BalanceUpdatePayload{
-			Currency:  currency,
-			Available: strings.TrimSpace(bal.AvailBal),
-			Total:     strings.TrimSpace(bal.CashBal),
-			Timestamp: p.clock(),
-		}
-
-		p.publisher.PublishBalanceUpdate(p.ctx, currency, payload)
+	var balances []accountDetail
+	if _, err := p.accountClient().call(ctx, http.MethodGet, "/account/balance", nil, nil, &balances); err != nil || len(balances) != 1 || balances[0].Details == nil {
+		return errors.New("okx: account snapshot unavailable")
 	}
-	p.balanceMu.Unlock()
-
-	return nil
+	return p.publishBalances(balances[0])
 }
 
 type orderUpdateEvent struct {
-	InstID    string `json:"instId"`
-	OrdID     string `json:"ordId"`
-	ClOrdID   string `json:"clOrdId"`
-	Px        string `json:"px"`
-	Sz        string `json:"sz"`
-	OrdType   string `json:"ordType"`
-	Side      string `json:"side"`
-	State     string `json:"state"`
-	AccFillSz string `json:"accFillSz"`
-	AvgPx     string `json:"avgPx"`
-	UTime     string `json:"uTime"`
-}
-
-type accountUpdateEvent struct {
-	UTime   string                `json:"uTime"`
-	Details []accountDetailUpdate `json:"details"`
-}
-
-type accountDetailUpdate struct {
-	Ccy       string `json:"ccy"`
-	AvailBal  string `json:"availBal"`
-	CashBal   string `json:"cashBal"`
-	FrozenBal string `json:"frozenBal"`
+	LastSize    string `json:"fillSz"`
+	Mode        string `json:"tdMode"`
+	Target      string `json:"tgtCcy"`
+	Quote       string `json:"tradeQuoteCcy"`
+	LastFee     string `json:"fillFee"`
+	FeeCurrency string `json:"fillFeeCcy"`
+	InstID      string `json:"instId"`
+	OrdID       string `json:"ordId"`
+	ClOrdID     string `json:"clOrdId"`
+	Px          string `json:"px"`
+	Sz          string `json:"sz"`
+	OrdType     string `json:"ordType"`
+	Side        string `json:"side"`
+	State       string `json:"state"`
+	AccFillSz   string `json:"accFillSz"`
+	AvgPx       string `json:"avgPx"`
+	UTime       string `json:"uTime"`
 }
 
 func mapOrderState(state string) schema.ExecReportState {
@@ -1299,7 +963,7 @@ func mapOrderState(state string) schema.ExecReportState {
 	case "canceled":
 		return schema.ExecReportStateCANCELLED
 	default:
-		return schema.ExecReportStateACK
+		return ""
 	}
 }
 
@@ -1310,6 +974,6 @@ func mapOrderType(ordType string) schema.OrderType {
 	case "limit":
 		return schema.OrderTypeLimit
 	default:
-		return schema.OrderTypeLimit
+		return ""
 	}
 }

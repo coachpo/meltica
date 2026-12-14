@@ -35,7 +35,7 @@ func TestManager_CheckOrder_Throttle(t *testing.T) {
 
 	for i := 0; i < 10; i++ {
 		req.ClientOrderID = fmt.Sprintf("ord-%d", i)
-		if err := manager.CheckOrder(context.Background(), req); err != nil {
+		if _, err := manager.ReserveOrder(context.Background(), req); err != nil {
 			t.Fatalf("order %d should have passed, but got error: %v", i+1, err)
 		}
 	}
@@ -43,7 +43,7 @@ func TestManager_CheckOrder_Throttle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	req.ClientOrderID = "ord-11"
-	if err := manager.CheckOrder(ctx, req); err == nil {
+	if _, err := manager.ReserveOrder(ctx, req); err == nil {
 		t.Fatal("11th order should have been throttled, but it was not")
 	} else {
 		var breach *BreachError
@@ -77,11 +77,11 @@ func TestManager_CheckOrder_PositionAndNotionalLimits(t *testing.T) {
 		ClientOrderID: "ord-long",
 	}
 
-	if err := manager.CheckOrder(context.Background(), firstOrder); err != nil {
+	if _, err := manager.ReserveOrder(context.Background(), firstOrder); err != nil {
 		t.Fatalf("expected initial order to pass: %v", err)
 	}
 
-	manager.HandleExecution(firstOrder.Symbol, schema.ExecReportPayload{
+	manager.HandleExecution(firstOrder.ConsumerID, firstOrder.Provider, firstOrder.Symbol, schema.ExecReportPayload{
 		ClientOrderID:  firstOrder.ClientOrderID,
 		Side:           schema.TradeSideBuy,
 		FilledQuantity: firstOrder.Quantity,
@@ -98,7 +98,7 @@ func TestManager_CheckOrder_PositionAndNotionalLimits(t *testing.T) {
 		Quantity:      "6",
 		ClientOrderID: "ord-limit",
 	}
-	if err := manager.CheckOrder(context.Background(), overPosition); err == nil {
+	if _, err := manager.ReserveOrder(context.Background(), overPosition); err == nil {
 		t.Fatal("expected position limit breach")
 	} else {
 		var breach *BreachError
@@ -120,7 +120,7 @@ func TestManager_CheckOrder_PositionAndNotionalLimits(t *testing.T) {
 		Quantity:      "1",
 		ClientOrderID: "ord-notional",
 	}
-	if err := manager.CheckOrder(context.Background(), overNotional); err == nil {
+	if _, err := manager.ReserveOrder(context.Background(), overNotional); err == nil {
 		t.Fatal("expected notional limit breach")
 	} else {
 		var breach *BreachError
@@ -157,7 +157,7 @@ func TestManager_KillSwitchEngagesAfterBreaches(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		req.ClientOrderID = fmt.Sprintf("ord-risk-%d", i)
-		if err := manager.CheckOrder(context.Background(), req); err == nil {
+		if _, err := manager.ReserveOrder(context.Background(), req); err == nil {
 			t.Fatalf("expected risk breach on attempt %d", i+1)
 		} else {
 			var breach *BreachError
@@ -168,7 +168,7 @@ func TestManager_KillSwitchEngagesAfterBreaches(t *testing.T) {
 	}
 
 	req.ClientOrderID = "ord-after-breach"
-	if err := manager.CheckOrder(context.Background(), req); !errors.Is(err, ErrKillSwitchEngaged) && !errors.Is(err, ErrCircuitBreakerOpen) {
+	if _, err := manager.ReserveOrder(context.Background(), req); !errors.Is(err, ErrKillSwitchEngaged) && !errors.Is(err, ErrCircuitBreakerOpen) {
 		t.Fatalf("expected kill switch error, got %v", err)
 	}
 }
@@ -205,7 +205,7 @@ func TestManager_AllowedOrderTypesCaseInsensitive(t *testing.T) {
 			Price:         &price,
 			Quantity:      "1",
 		}
-		if err := manager.CheckOrder(context.Background(), req); err != nil {
+		if _, err := manager.ReserveOrder(context.Background(), req); err != nil {
 			t.Fatalf("expected order type %s to pass validation: %v", orderType, err)
 		}
 	}
@@ -219,7 +219,7 @@ func TestManager_AllowedOrderTypesCaseInsensitive(t *testing.T) {
 		Price:         &price,
 		Quantity:      "1",
 	}
-	err := manager.CheckOrder(context.Background(), req)
+	_, err := manager.ReserveOrder(context.Background(), req)
 	if err == nil {
 		t.Fatal("expected iceberg order type to be rejected")
 	}
@@ -233,7 +233,7 @@ func TestManager_AllowedOrderTypesCaseInsensitive(t *testing.T) {
 }
 
 func TestParseRiskLimitsValid(t *testing.T) {
-	limits, err := ParseLimits(LimitsConfig{
+	limits, err := ParseLimits(schema.RiskConfig{
 		MaxPositionSize:     " 10.5 ",
 		MaxNotionalValue:    "1000.25",
 		NotionalCurrency:    " USDT ",
@@ -244,7 +244,7 @@ func TestParseRiskLimitsValid(t *testing.T) {
 		AllowedOrderTypes:   []string{" limit", "LIMIT", "Market "},
 		KillSwitchEnabled:   true,
 		MaxRiskBreaches:     4,
-		CircuitBreaker: CircuitBreakerConfig{
+		CircuitBreaker: schema.CircuitBreakerConfig{
 			Enabled:   true,
 			Threshold: 2,
 			Cooldown:  "90s",
@@ -272,13 +272,13 @@ func TestParseRiskLimitsValid(t *testing.T) {
 }
 
 func TestParseRiskLimitsRejectsInvalid(t *testing.T) {
-	base := LimitsConfig{
+	base := schema.RiskConfig{
 		MaxPositionSize:  "10",
 		MaxNotionalValue: "1000",
 		NotionalCurrency: "USDT",
 		OrderThrottle:    5,
 		OrderBurst:       2,
-		CircuitBreaker: CircuitBreakerConfig{
+		CircuitBreaker: schema.CircuitBreakerConfig{
 			Enabled:   true,
 			Threshold: 1,
 			Cooldown:  "30s",
@@ -287,19 +287,19 @@ func TestParseRiskLimitsRejectsInvalid(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		mutate  func(*LimitsConfig)
+		mutate  func(*schema.RiskConfig)
 		wantErr string
 	}{
 		{
 			name: "invalid max position decimal",
-			mutate: func(cfg *LimitsConfig) {
+			mutate: func(cfg *schema.RiskConfig) {
 				cfg.MaxPositionSize = "ten"
 			},
 			wantErr: "maxPositionSize",
 		},
 		{
 			name: "invalid cooldown duration",
-			mutate: func(cfg *LimitsConfig) {
+			mutate: func(cfg *schema.RiskConfig) {
 				cfg.CircuitBreaker.Cooldown = "soon"
 			},
 			wantErr: "circuitBreaker.cooldown",
