@@ -10,6 +10,8 @@
 
 每个 worker 只复用本地编译的测试程序。[进程管理](../frontend/scripts/testing/console-gateway.ts)等候环回就绪信号，再检查网关能力；退出时关闭标准输入，核对进程退出码和管道关闭。迟迟不就绪、进程提前退出、清理超时都算失败。异常中止后须单独确认临时数据库已被回收，不可仅凭子进程退出推断清理完成。
 
+整例超时但没有调用栈时，查看 `pnpm test:e2e` 在常规报告旁输出的[最近操作位置](../frontend/scripts/testing/timeout-reporter.ts)。`unfinished` 表示报告生成时还未结束；关闭页面也可能让等待中的操作结束，因此同时核对耗时和源码行。位置只说明最后运行到哪里，不证明故障原因。
+
 仅在明确要求自动探索时使用可丢弃的隔离夹具。另需确认环境有 Playwright MCP、Memory MCP、MCP-Shrimp Task Manager 和 Sequential Thinking，项目不提供这些工具。用 Playwright MCP 识别入口与操作，Memory MCP 按 URL、可见结构、访问与数据状态判重；同一 URL 下的弹窗和表单状态须分开。将动作及完整路径压入 MCP-Shrimp 任务栈，深度优先重放至页面稳定，遇到重复状态或终点用 Sequential Thinking 选取回溯点，直至栈空。每条完整路径按[命名规则](../frontend/tests/AGENTS.md)独立成例，记录前提、操作、路由或界面变化和最终数据断言，交付测试报告。
 
 策略来源用[程序生成的独立 Git 仓库](../backend/tests/contract/console/registry_test.go)，只开放本用例给出的 file 地址，不读取其他检出或私有仓库。不能把封闭用例当作线上 SSH 联调。

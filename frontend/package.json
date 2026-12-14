@@ -24,7 +24,7 @@
     "test": "pnpm test:unit",
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
-    "test:e2e": "playwright test",
+    "test:e2e": "playwright test --add-reporter=./scripts/testing/timeout-reporter.ts",
     "generate:api-types": "openapi-typescript frontend-api.yaml --output src/lib/api-types.ts --default-non-nullable false",
     "check:api-types": "pnpm generate:api-types --check"
   },
