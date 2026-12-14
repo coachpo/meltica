@@ -1,7 +1,7 @@
 'use client';
 import { resourceLabel } from '@/lib/display';
 
-import { useId } from 'react';
+import { useCallback, useId, useRef, type RefCallback } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { useLocale } from '@/components/providers/locale-provider';
 import { Button } from '@/components/ui/button';
@@ -61,7 +61,12 @@ function Row({
   errors,
   index,
   names,
-}: { index: number; names: ProviderInventory } & EditProps) {
+  providerRef,
+}: EditProps & {
+  index: number;
+  names: ProviderInventory;
+  providerRef: RefCallback<HTMLInputElement>;
+}) {
   const { t } = useLocale();
   const providerList = useId(),
     symbols = useId();
@@ -76,7 +81,7 @@ function Row({
     change(rows.map((value, i) => (index === i ? { ...value, ...patch } : value)));
   const problem = (field: keyof OrderLimit) => errors?.[`orders.${index}.${field}`];
   return (
-    <fieldset className="stack-sm min-w-0">
+    <fieldset className="relative stack-sm min-w-0">
       <legend className="sr-only">{t('Cap {index}', { index: index + 1 })}</legend>
       <div className="between">
         <strong>{t('Cap {index}', { index: index + 1 })}</strong>
@@ -92,6 +97,7 @@ function Row({
       </div>
       <div className="form-grid">
         <Field
+          ref={providerRef}
           label={t('Provider')}
           required
           list={providerList}
@@ -163,6 +169,15 @@ export function EditCaps(props: EditProps) {
   const { t } = useLocale();
   const { rows, change } = props;
   const names = useProvidersQuery(rows.length > 0);
+  const focusNew = useRef(false);
+  // Focus the appended input at mount. By the next animation frame the
+  // operator may already be typing in the symbol field.
+  const providerRef = useCallback((input: HTMLInputElement | null) => {
+    if (!input || !focusNew.current) return;
+    focusNew.current = false;
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: 'center' });
+  }, []);
   return (
     <fieldset className="fields">
       <legend>{t('Per-order caps')}</legend>
@@ -172,22 +187,14 @@ export function EditCaps(props: EditProps) {
         )}
       </p>
       {rows.map((_, index) => (
-        <Row key={index} names={names} index={index} {...props} />
+        <Row key={index} names={names} index={index} providerRef={providerRef} {...props} />
       ))}
       <Button
         className="justify-self-start"
         variant="outline"
-        onClick={(event) => {
-          const section = event.currentTarget.closest('fieldset');
+        onClick={() => {
+          focusNew.current = true;
           change([...rows, { provider: '', symbol: '', maxQuantity: '', maxNotional: '' }]);
-          requestAnimationFrame(() => {
-            const first = section
-              ?.querySelectorAll('fieldset')
-              .item(rows.length)
-              ?.querySelector('input');
-            first?.focus();
-            first?.scrollIntoView({ block: 'center' });
-          });
         }}
       >
         <Plus aria-hidden />

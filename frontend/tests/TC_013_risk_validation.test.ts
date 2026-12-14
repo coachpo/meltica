@@ -186,3 +186,53 @@ test('TC_013 - inserting a validation error cannot move a checkbox out from unde
   await expect(field).toHaveAttribute('aria-invalid', 'true');
   expect(writes).toEqual([]);
 });
+
+test('TC_013 - adding a cap cannot redirect symbol input to the provider on the next frame', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(BASE_URL + '/risk');
+  await page.getByRole('button', { name: 'Edit limits' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit risk limits' });
+  const add = dialog.getByRole('button', { name: 'Add a cap' });
+  await expect(add).toBeEnabled();
+  const writes: string[] = [];
+  page.on('request', (req) => {
+    if (req.method() === 'PUT') writes.push(req.url());
+  });
+
+  // Let the operator move on before the browser delivers the next frame.
+  const now = Date.now();
+  await page.clock.install({ time: new Date(now - 60_000) });
+  await page.clock.pauseAt(new Date(now));
+  await add.press('Enter');
+  const first = dialog.getByRole('group', { name: 'Cap 1', exact: true });
+  const provider = first.getByRole('combobox', { name: 'Provider' });
+  const symbol = first.getByRole('combobox', { name: 'Symbol' });
+  await provider.fill('fixture-books');
+  await symbol.focus();
+  await expect(symbol).toBeFocused();
+  await page.clock.runFor(32);
+  await page.keyboard.insertText('BTC-USDT');
+  await expect(provider).toHaveValue('fixture-books');
+  await expect(symbol).toHaveValue('BTC-USDT');
+  await expect(symbol).toBeFocused();
+
+  await add.press('Enter');
+  const next = dialog.getByRole('group', { name: 'Cap 2', exact: true });
+  const newProvider = next.getByRole('combobox', { name: 'Provider' });
+  await expect(newProvider).toBeFocused();
+  await expect(newProvider).toBeInViewport({ ratio: 1 });
+  await expect(symbol).toHaveValue('BTC-USDT');
+
+  // Scrolling to a new row must not scroll the dialog's header off screen.
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await add.press('Enter');
+  const third = dialog.getByRole('group', { name: 'Cap 3', exact: true });
+  await expect(third.getByRole('combobox', { name: 'Provider' })).toBeFocused();
+  const title = dialog.getByRole('heading', { name: 'Edit risk limits' });
+  const review = dialog.getByRole('button', { name: 'Review changes' });
+  await expect(title).toBeInViewport({ ratio: 1 });
+  await expect(review).toBeInViewport({ ratio: 1 });
+  expect(writes).toEqual([]);
+});
