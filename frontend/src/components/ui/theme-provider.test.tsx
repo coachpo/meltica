@@ -23,11 +23,7 @@ function ThemeHarness() {
         set-system
       </button>
       {themePalettes.map((config) => (
-        <button
-          key={config.id}
-          type="button"
-          onClick={() => setPalette(config.id)}
-        >
+        <button key={config.id} type="button" onClick={() => setPalette(config.id)}>
           {`set-${config.id}`}
         </button>
       ))}
@@ -46,26 +42,29 @@ beforeEach(() => {
   mediaListeners.clear();
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
-    value: vi.fn().mockImplementation(() => ({
-      media: MEDIA_QUERY,
-      get matches() {
-        return prefersDark;
-      },
-      onchange: null,
-      addEventListener: (_event, listener) => {
-        mediaListeners.add(listener);
-      },
-      removeEventListener: (_event, listener) => {
-        mediaListeners.delete(listener);
-      },
-      addListener: (listener) => {
-        mediaListeners.add(listener);
-      },
-      removeListener: (listener) => {
-        mediaListeners.delete(listener);
-      },
-      dispatchEvent: () => true,
-    }) as MediaQueryList),
+    value: vi.fn().mockImplementation(
+      () =>
+        ({
+          media: MEDIA_QUERY,
+          get matches() {
+            return prefersDark;
+          },
+          onchange: null,
+          addEventListener: (_event: string, listener: (event: MediaQueryListEvent) => void) => {
+            if (listener) mediaListeners.add(listener);
+          },
+          removeEventListener: (_event: string, listener: (event: MediaQueryListEvent) => void) => {
+            if (listener) mediaListeners.delete(listener);
+          },
+          addListener: (listener) => {
+            if (listener) mediaListeners.add(listener);
+          },
+          removeListener: (listener) => {
+            if (listener) mediaListeners.delete(listener);
+          },
+          dispatchEvent: () => true,
+        }) as MediaQueryList,
+    ),
   });
   window.localStorage.clear();
   document.documentElement.classList.remove('dark');
@@ -152,7 +151,9 @@ describe('ThemeProvider', () => {
       expect(screen.getByTestId('palette').textContent).toBe(DEFAULT_THEME_PALETTE);
     });
 
-    const selectablePalettes = themePalettes.filter((palette) => palette.id !== DEFAULT_THEME_PALETTE);
+    const selectablePalettes = themePalettes.filter(
+      (palette) => palette.id !== DEFAULT_THEME_PALETTE,
+    );
     for (const paletteMeta of selectablePalettes) {
       fireEvent.click(screen.getByText(`set-${paletteMeta.id}`));
 

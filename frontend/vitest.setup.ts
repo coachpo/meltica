@@ -1,16 +1,19 @@
 import '@testing-library/jest-dom/vitest';
-import fetch, { Headers, Request, Response } from 'cross-fetch';
 import { afterAll, afterEach, beforeAll } from 'vitest';
 import { server } from './src/mocks/server';
 
-globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
-globalThis.Headers = Headers as typeof globalThis.Headers;
-globalThis.Request = Request as typeof globalThis.Request;
-globalThis.Response = Response as typeof globalThis.Response;
+// jsdom has no layout engine. Keep observer lifetime calls available to
+// component tests; actual scroll and resize behavior is tested in Playwright.
+if (!globalThis.ResizeObserver) {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
 
 beforeAll(() => {
-  process.env.NEXT_PUBLIC_API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8880';
-  server.listen();
+  server.listen({ onUnhandledRequest: 'error' });
 });
 
 afterEach(() => {

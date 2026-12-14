@@ -1,4 +1,12 @@
 import { z } from 'zod';
+import { confirmedOperation, transferReviewProblem } from './errors';
+import {
+  confirmedProvider,
+  providerReceipt,
+  unconfirmedProvider,
+  type ProviderTarget,
+} from './provider-receipt';
+import { controlHeaders, connectionUnavailableSchema } from './control';
 import type {
   AdapterMetadata,
   BalanceHistoryResponse,
@@ -15,76 +23,118 @@ import {
 } from './schemas';
 import { requestJson } from './http';
 
-const providerMutationResponseSchema = providerDetailSchema;
-
-type ProviderDetailResponse = z.infer<typeof providerDetailSchema>;
-
-function normalizeProviderDetailResponse(detail: ProviderDetailResponse): ProviderDetail {
-  return {
-    ...detail,
-    instruments: detail.instruments ?? [],
-  } as ProviderDetail;
-}
-
 export async function fetchProviders(): Promise<Provider[]> {
   const data = await requestJson({
     path: '/providers',
+    expectedStatus: 200,
+    controlDocument: true,
     schema: providersResponseSchema,
   });
   return data.providers;
 }
 
 export async function fetchProvider(name: string): Promise<ProviderDetail> {
-  const detail = await requestJson({
-    path: `/providers/${encodeURIComponent(name)}`,
-    schema: providerDetailSchema,
-  });
-  return normalizeProviderDetailResponse(detail);
-}
-
-export async function createProvider(payload: ProviderRequest): Promise<ProviderDetail> {
-  const detail = await requestJson({
-    path: '/providers',
-    method: 'POST',
-    body: payload,
-    schema: providerMutationResponseSchema,
-  });
-  return normalizeProviderDetailResponse(detail);
-}
-
-export async function updateProvider(name: string, payload: ProviderRequest): Promise<ProviderDetail> {
-  const detail = await requestJson({
-    path: `/providers/${encodeURIComponent(name)}`,
-    method: 'PUT',
-    body: payload,
-    schema: providerMutationResponseSchema,
-  });
-  return normalizeProviderDetailResponse(detail);
-}
-
-export async function deleteProvider(name: string): Promise<void> {
-  await requestJson({
-    path: `/providers/${encodeURIComponent(name)}`,
-    method: 'DELETE',
+  return requestJson({
+    path: '/providers/' + encodeURIComponent(name),
+    expectedStatus: 200,
+    controlDocument: true,
+    schema: providerDetailSchema.refine((row) => row.name === name),
   });
 }
 
-export async function startProvider(name: string): Promise<ProviderDetail> {
-  const detail = await requestJson({
-    path: `/providers/${encodeURIComponent(name)}/start`,
-    method: 'POST',
-    schema: providerMutationResponseSchema,
-  });
-  return normalizeProviderDetailResponse(detail);
+export function createProvider(
+  settings: ProviderRequest,
+  beforeSend?: () => void,
+): Promise<ProviderDetail> {
+  const review = { settings };
+  return confirmedProvider(review, () =>
+    requestJson({
+      beforeSend,
+      path: '/providers',
+      method: 'POST',
+      body: settings,
+      expectedStatus: 202,
+      controlDocument: true,
+      schema: providerReceipt(review),
+    }),
+  );
 }
 
-export async function stopProvider(name: string): Promise<ProviderDetail> {
-  const detail = await requestJson({
-    path: `/providers/${encodeURIComponent(name)}/stop`,
-    method: 'POST',
-    schema: providerMutationResponseSchema,
-  });
-  return normalizeProviderDetailResponse(detail);
+export function updateProvider(
+  target: ProviderTarget,
+  settings: ProviderRequest,
+  revision: string,
+  transferReview?: string,
+  beforeSend?: () => void,
+): Promise<ProviderDetail> {
+  const headers = controlHeaders(revision, transferReview);
+  if (target.provider.name !== settings.name) throw Error('The provider name cannot change.');
+  const review = { settings, target };
+  return confirmedProvider(review, () =>
+    requestJson({
+      beforeSend,
+      headers,
+      path: '/providers/' + encodeURIComponent(settings.name),
+      method: 'PUT',
+      errorSchemas: { 503: connectionUnavailableSchema },
+      body: settings,
+      expectedStatus: 200,
+      controlDocument: true,
+      schema: providerReceipt(review),
+    }),
+  );
+}
+
+export async function deleteProvider(
+  name: string,
+  revision: string,
+  transferReview?: string,
+  beforeSend?: () => void,
+): Promise<void> {
+  const headers = controlHeaders(revision, transferReview);
+  await confirmedOperation(
+    unconfirmedProvider,
+    () =>
+      requestJson({
+        beforeSend,
+        headers,
+        path: '/providers/' + encodeURIComponent(name),
+        method: 'DELETE',
+        errorSchemas: { 503: connectionUnavailableSchema },
+        expectedStatus: 200,
+        controlDocument: true,
+        schema: z.strictObject({ status: z.literal('removed'), name: z.literal(name) }),
+      }),
+    (error) => !!transferReviewProblem(error),
+  );
+}
+
+function providerAction(
+  action: 'start' | 'stop',
+  target: ProviderTarget,
+  revision: string,
+  beforeSend?: () => void,
+): Promise<ProviderDetail> {
+  const headers = controlHeaders(revision);
+  const review = { action, target };
+  return confirmedProvider(review, () =>
+    requestJson({
+      beforeSend,
+      headers,
+      path: '/providers/' + encodeURIComponent(target.provider.name) + '/' + action,
+      method: 'POST',
+      expectedStatus: action === 'start' ? 202 : 200,
+      controlDocument: true,
+      schema: providerReceipt(review),
+    }),
+  );
+}
+
+export function startProvider(target: ProviderTarget, revision: string, beforeSend?: () => void) {
+  return providerAction('start', target, revision, beforeSend);
+}
+export function stopProvider(target: ProviderTarget, revision: string, beforeSend?: () => void) {
+  return providerAction('stop', target, revision, beforeSend);
 }
 
 export async function fetchAdapters(): Promise<AdapterMetadata[]> {
@@ -120,6 +170,13 @@ export async function fetchProviderBalances(
   return requestJson({
     path: `/providers/${encodeURIComponent(name)}/balances`,
     searchParams,
-    schema: balanceHistoryResponseSchema,
+    schema: balanceHistoryResponseSchema.refine(
+      (p) =>
+        p.count === p.balances.length &&
+        (filters?.limit == null || p.count <= filters.limit) &&
+        p.balances.every(
+          (row) => row.provider === name && (!filters?.asset || row.asset === filters.asset),
+        ),
+    ),
   });
 }

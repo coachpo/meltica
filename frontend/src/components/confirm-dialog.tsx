@@ -1,84 +1,163 @@
 'use client';
+import { useReviewScope } from '@/lib/hooks/use-review-scope';
+import { useContextHold } from '@/components/context-status';
+import { useAccess } from './access';
+import { useLocale } from '@/components/providers/locale-provider';
 
-import { ReactNode } from 'react';
-
+import { useState, useRef, useLayoutEffect, type ReactElement, type ReactNode } from 'react';
 import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Button } from '@/components/ui/button';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+  ApiError,
+  isUnverifiedContext,
+  MissingOperationReceipt,
+  PartialOperationReceipt,
+  MissingTaskReceipt,
+  MissingRestoreReceipt,
+} from '@/lib/api/errors';
+import { LaunchRecovery } from './market/launch-recovery';
+import { Modal } from './modal';
+import { Failure } from './feedback';
+import { Button } from './ui/button';
 
-export interface ConfirmDialogProps {
-  open: boolean;
-  onOpenChange?: (open: boolean) => void;
+interface ConfirmProps<Result> {
+  size?: 'compact' | 'default' | 'wide';
   title: string;
-  description?: ReactNode;
-  body?: ReactNode;
-  confirmLabel?: string;
-  cancelLabel?: string;
-  confirmVariant?: 'default' | 'destructive' | 'outline' | 'secondary';
-  confirmDisabled?: boolean;
-  loading?: boolean;
-  errorMessage?: string | null;
-  onConfirm: () => void;
+  action: string;
+  summary: ReactNode;
+  children?: ReactNode;
+  blocked?: string | ReactElement;
+  configWrite?: boolean;
+  destructive?: boolean;
+  expireOnConflict?: boolean;
+  expireOnFailure?: boolean;
+  renderFailure?: (error: unknown) => ReactNode;
+  onClose: () => void;
+  onConfirm: (beforeSend: () => void) => Promise<Result>;
+  // Route changes, draft deletion and follow-up dialogs belong to the still-mounted review.
+  onSuccess?: (result: Result) => void;
+  // Retain a verified result without navigating from a different screen.
+  onLateSuccess?: (result: Result) => void;
 }
 
-export function ConfirmDialog({
-  open,
-  onOpenChange,
+export function ConfirmDialog<Result>({
+  size = 'compact',
   title,
-  description,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
-  confirmVariant = 'destructive',
-  confirmDisabled = false,
-  loading = false,
-  errorMessage = null,
-  body = null,
+  action,
+  summary,
+  children,
+  blocked: reason,
+  configWrite = false,
+  destructive = true,
+  expireOnConflict = false,
+  expireOnFailure = false,
+  renderFailure,
+  onClose,
   onConfirm,
-}: ConfirmDialogProps) {
+  onSuccess,
+  onLateSuccess,
+}: ConfirmProps<Result>) {
+  const { t } = useLocale();
+
+  const hold = useContextHold();
+  const blocked =
+    configWrite && hold
+      ? t('Configuration changes are paused until the gateway state is verified.')
+      : reason;
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<unknown>();
+  const scope = useReviewScope();
+  const receipt = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!failure) return;
+    const target = receipt.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [failure]);
+  const access = useAccess();
+  const [opened] = useState(access.revision);
+  const changed = opened !== access.revision;
+  const expired =
+    scope.left ||
+    changed ||
+    (expireOnFailure && !!failure) ||
+    (failure instanceof ApiError &&
+      (failure.status === 412 || (expireOnConflict && failure.status === 409))) ||
+    failure instanceof PartialOperationReceipt ||
+    failure instanceof MissingOperationReceipt ||
+    isUnverifiedContext(failure) ||
+    failure instanceof MissingRestoreReceipt;
+  async function submit() {
+    if (busy || blocked || expired) return;
+    const { active, beforeSend } = scope.capture();
+    setBusy(true);
+    setFailure(undefined);
+    let result: Result;
+    try {
+      result = await onConfirm(beforeSend);
+    } catch (error) {
+      setFailure(error);
+      return;
+    } finally {
+      setBusy(false);
+    }
+    if (!active()) return onLateSuccess?.(result);
+    if (onSuccess) onSuccess(result);
+    else onClose();
+  }
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col gap-4">
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          {description ? <DialogDescription>{description}</DialogDescription> : null}
-        </DialogHeader>
-        {body || errorMessage ? (
-          <ScrollArea className="flex-1" allowYScroll allowXScroll={false}>
-            <div className="space-y-3 pr-1 text-sm">
-              {body}
-              {errorMessage ? (
-                <Alert variant="destructive">
-                  <AlertDescription>{errorMessage}</AlertDescription>
-                </Alert>
-              ) : null}
-            </div>
-          </ScrollArea>
-        ) : null}
-        <DialogFooter className="gap-2">
-          <DialogClose asChild>
-            <Button type="button" variant="outline" disabled={loading}>
-              {cancelLabel}
-            </Button>
-          </DialogClose>
-          <Button
-            type="button"
-            variant={confirmVariant}
-            onClick={onConfirm}
-            disabled={confirmDisabled || loading}
-          >
-            {loading ? 'Please wait…' : confirmLabel}
+    <Modal
+      title={title}
+      description={summary}
+      size={size}
+      busy={busy}
+      onClose={onClose}
+      footer={
+        <>
+          <Button data-autofocus variant="outline" disabled={busy} onClick={onClose}>
+            {t('Cancel')}
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          <Button
+            variant={destructive ? 'destructive' : 'default'}
+            disabled={!!blocked || busy || expired}
+            onClick={submit}
+          >
+            {busy ? t('Submitting…') : action}
+          </Button>
+        </>
+      }
+    >
+      <fieldset className="stack min-w-0" disabled={busy}>
+        {children}
+        {blocked &&
+          !isUnverifiedContext(failure) &&
+          (typeof blocked === 'string' ? (
+            <p className="warning">{blocked}</p>
+          ) : (
+            !expired && blocked
+          ))}
+      </fieldset>
+      {busy && <p role="status">{t('Waiting for the gateway…')}</p>}
+      {scope.left && !changed && !failure && (
+        <p role="alert" className="warning">
+          {t('This review has closed. Review the action again.')}
+        </p>
+      )}
+      {(!!failure || changed) && (
+        <div ref={receipt} tabIndex={-1}>
+          {failure instanceof MissingTaskReceipt ? (
+            <LaunchRecovery launch={failure.launch} close={onClose} />
+          ) : changed &&
+            !(failure instanceof PartialOperationReceipt) &&
+            !(failure instanceof MissingOperationReceipt) &&
+            !(failure instanceof MissingRestoreReceipt) &&
+            !isUnverifiedContext(failure) ? (
+            <p role="alert" className="warning">
+              {t('Access changed. Review the action again.')}
+            </p>
+          ) : (
+            (renderFailure?.(failure) ?? <Failure error={failure} write />)
+          )}
+        </div>
+      )}
+    </Modal>
   );
 }

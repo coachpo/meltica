@@ -1,22 +1,1451 @@
 openapi: 3.1.0
 info:
   title: Meltica Control Plane API
-  version: "2025-11-13"
+  version: "unreleased"
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    REST endpoints exposed by the Meltica gateway for managing JavaScript strategies,
+    runtime instances, providers, adapters, risk controls, and operational tools.
+    Transfer history, the cross-instance order journal, Git strategy subscriptions, snapshots and Git-distributed source code require bearer authentication. Public catalog and registry metadata omit repository addresses.
+    Request numbers, including nested settings, must retain their decimal value through a binary64 round trip and be within ±9007199254740991. Use strings for exact amounts, quantities or identifiers where the field accepts text.
+    A configured API token protects every mutation;
+    staging, prod and CI require one. Browser origins are checked independently.
+    A read without bearer authentication can still return sensitive information, including account balances and saved reports. Restrict access to the gateway.
+    Resource path segments must be valid UTF-8 without encoded slashes or surrounding whitespace. Write query parameters must be declared for the action, well formed and supplied only once. Request bodies are limited to 1 MiB and contain a single UTF-8 JSON object. If a write declares no requestBody, omit the body. An empty object also denotes no arguments; any fields, including confirm or preview, are rejected with HTTP 400 before dispatch. Typed keys must match the declared spelling and case; null is not omission. Free-form configuration values can contain null. Duplicate keys and the reserved map key __proto__ are invalid, including inside opaque settings. Provider names, strategy names, version tags, aliases and configuration field names must not be __proto__.
 servers:
-  - url: http://localhost:8880
+  - url: http://127.0.0.1:8880
+    description: Default local control-plane endpoint
 tags:
   - name: Strategies
+    description: Inspect loaded strategies, compare the registry with runtime usage and review a refresh.
   - name: Strategy Modules
-  - name: Modules
+    description: Preview and stage exact source revisions, inspect usage and manage aliases.
   - name: Instances
+    description: Operate pinned strategy definitions and inspect orders and fills for the active definition.
   - name: Providers
+    description: Configure trading connections and inspect session status and local balance history.
   - name: Adapters
+    description: Discover supported connections and their configuration fields.
   - name: Risk
+    description: Review order admission, update limits, halt or resume new orders and reconcile prior orders.
   - name: Context
+    description: Export a sanitized snapshot or replace dynamic configuration after review.
+  - name: Markets
+    description: Discover exchange instruments, capture public observations and replay the local archive.
+  - name: Simulations
+    description: Run historical or real-time scenarios against an isolated local book.
+  - name: Transfers
+    description: Inspect supported internal account routes and review or reconcile manual transfers.
+  - name: Orders
+    description: Trace the order journal across active and retired definitions by immutable origin.
+  - name: Strategy Sources
+    description: Manage Git subscriptions, synchronize a snapshot and register reviewed revisions.
 paths:
+  /strategies/sources:
+    get:
+      tags: [Strategy Sources]
+      security:
+        - BearerAuth: []
+      operationId: listStrategySources
+      summary: List strategy subscriptions without fetching Git
+      responses:
+        "200":
+          description: List strategy subscriptions without fetching Git
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StrategySources"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Strategy Sources]
+      operationId: addStrategySource
+      summary: Add a source without synchronizing it
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceSubscription"
+      responses:
+        "201":
+          description: Add a source without synchronizing it
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StrategySource"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "412":
+          $ref: "#/components/responses/Error"
+        "428":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying.
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}:
+    delete:
+      tags: [Strategy Sources]
+      operationId: removeStrategySource
+      summary: Remove the reviewed subscription and its snapshot
+      description: >-
+        Registered files, publisher claims, aliases, instances and prior orders are retained.
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: syncRevision
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+      security:
+        - BearerAuth: []
+      responses:
+        "204":
+          description: Remove the reviewed subscription and its snapshot
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "412":
+          $ref: "#/components/responses/Error"
+        "428":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying.
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}/sync:
+    post:
+      tags: [Strategy Sources]
+      operationId: syncStrategySource
+      summary: Fetch and validate one Git commit
+      description: >-
+        Only this action connects to Git. Concurrent requests for this source conflict. A fetch or validation failure preserves the previous snapshot and advances syncRevision. No registration or runtime changes.
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceSync"
+      responses:
+        "200":
+          description: Fetch and validate one Git commit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StrategySource"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "412":
+          $ref: "#/components/responses/Error"
+        "428":
+          $ref: "#/components/responses/Error"
+        "422":
+          description: The failed attempt was recorded with its updated source.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SourceSyncFailure" }
+        "503":
+          description: A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying.
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}/snapshot:
+    get:
+      tags: [Strategy Sources]
+      security:
+        - BearerAuth: []
+      operationId: strategySourceSnapshot
+      summary: Compare a source snapshot with the gateway registry
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Compare a source snapshot with the gateway registry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceSnapshot"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}/script:
+    get:
+      tags: [Strategy Sources]
+      security:
+        - BearerAuth: []
+      operationId: strategySourceScript
+      summary: Read the original bytes of a snapshot revision
+      parameters:
+        - $ref: "#/components/parameters/ScriptRange"
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: name
+          required: true
+          schema: { type: string }
+        - in: query
+          name: hash
+          required: true
+          schema: { type: string }
+        - in: query
+          name: commit
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          $ref: "#/components/responses/ScriptDownload"
+        "206":
+          $ref: "#/components/responses/ScriptRanges"
+        "416":
+          $ref: "#/components/responses/ScriptRangeError"
+        "409":
+          $ref: "#/components/responses/Error"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}/review:
+    post:
+      tags: [Strategy Sources]
+      operationId: reviewSourceRegistration
+      summary: Review registration and the resulting alias and instance changes
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceRegistration"
+      responses:
+        "200":
+          description: Review registration and the resulting alias and instance changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceReview"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "412":
+          $ref: "#/components/responses/Error"
+        "428":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying.
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /strategies/sources/{id}/register:
+    post:
+      tags: [Strategy Sources]
+      operationId: registerSourceRevisions
+      summary: Register selected immutable revisions without refreshing or starting instances
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceConfirmation"
+      responses:
+        "200":
+          description: Register selected immutable revisions without refreshing or starting instances
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceReview"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "412":
+          $ref: "#/components/responses/Error"
+        "428":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying.
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /orders:
+    get:
+      tags: [Orders]
+      security:
+        - BearerAuth: []
+      operationId: orderJournal
+      summary: Read the order journal across active and retired origins
+      description: >-
+        Authenticated; includes unresolved orders after an instance is removed or replaced. Filter by originId rather than a reusable name. Repeating state matches any supplied state. archived=true selects retired definitions only.
+      parameters:
+        - in: query
+          name: originId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: orderId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: q
+          schema: { type: string }
+        - in: query
+          name: provider
+          schema: { type: string }
+        - in: query
+          name: state
+          schema: { type: array, items: { type: string, enum: [PENDING, ACK, PARTIAL, FILLED, CANCELLED, REJECTED, EXPIRED] } }
+        - in: query
+          name: archived
+          schema: { type: boolean }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: Read the order journal across active and retired origins
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderJournal"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /orders/{order}/executions:
+    get:
+      tags: [Orders]
+      security:
+        - BearerAuth: []
+      operationId: journalExecutions
+      summary: Read fills by exact order ID independently of strategy lifetime
+      parameters:
+        - in: path
+          name: order
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: Read fills by exact order ID independently of strategy lifetime
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecutionJournal"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /control/revision:
+    get:
+      security: []
+      operationId: getControlRevision
+      tags: [Context]
+      summary: Begin a consistent review of a control change
+      description: Not a credential. Never cache or automatically retry with a new revision. When contextState is not ready, do not infer the durable definition or restart intent from runtime reads.
+      responses:
+        "200":
+          description: Opaque local control generation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlRevision"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/status:
+    get:
+      security: []
+      tags: [Transfers]
+      operationId: transferStatus
+      description: >-
+        Enabled is false during recovery and when manual transfer writes are disabled.
+        History is independent: true identifies an authenticated journal even when
+        writes are disabled. Failed status or impact reads are not evidence of an
+        unconfigured service or of an empty journal.
+      summary: Read gateway transfer availability without querying any account
+      responses:
+        "200":
+          description: Read gateway transfer availability without querying any account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferStatus"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/impact:
+    get:
+      operationId: getTransferImpact
+      tags: [Transfers]
+      summary: Review unresolved debits before removing connections or replacing account access
+      description: >-
+        Protected, local read of the complete set of pending and unknown requests held
+        under the named connection aliases. Includes unsent claims. Does not read an
+        exchange account or send an instruction. Available with history even when
+        manual transfer writes are disabled. Read after GET /control/revision.
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          style: form
+          explode: true
+          description: Repeat for distinct exact aliases. No wildcard, partial name or account grouping.
+          schema:
+            type: array
+            minItems: 1
+            uniqueItems: true
+            items: { type: string, minLength: 1 }
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Full local impact; keep the review keys only for this confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferImpact"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: transfer_review_unavailable. No verified reading; do not assume there are no holds.
+          $ref: "#/components/responses/Error"
+  /transfers:
+    get:
+      tags: [Transfers]
+      operationId: listTransfers
+      summary: List internal transfer attempts, newest first
+      description: Search the complete local journal including removed providers. Filter before pagination. No venue request.
+      parameters:
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 25 }
+        - in: query
+          name: state
+          description: Unresolved includes both pending and unknown.
+          schema: { type: string, enum: [unresolved, pending, unknown, succeeded, failed] }
+        - in: query
+          name: q
+          description: Substring of provider, masked account, asset, request ID or exchange ID.
+          schema: { type: string }
+        - in: query
+          name: provider
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: List internal transfer attempts, newest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferIndex"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Transfers]
+      operationId: submitTransfer
+      summary: Submit an operator-confirmed internal transfer once
+      description: >-
+        Rechecks account mode, permission, allowance, dependency origins and ownership of the gateway writer lease. Only this endpoint can issue a transfer. HTTP success can carry a failed, unknown or pending outcome.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferConfirmation"
+      responses:
+        "200":
+          description: Submit an operator-confirmed internal transfer once
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferRecord"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/inspect:
+    post:
+      tags: [Transfers]
+      operationId: inspectAccount
+      summary: Verify the provider account mode and permissions
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferProvider"
+      responses:
+        "200":
+          description: Verify the provider account mode and permissions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferProfile"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/review:
+    post:
+      tags: [Transfers]
+      operationId: reviewTransfer
+      summary: Review a one-hop internal transfer without moving funds
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferIntent"
+      responses:
+        "200":
+          description: Review a one-hop internal transfer without moving funds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferReview"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/{id}:
+    get:
+      tags: [Transfers]
+      operationId: getTransfer
+      summary: Read a local transfer record without contacting an exchange
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Read a local transfer record without contacting an exchange
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferRecord"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /transfers/{id}/check:
+    post:
+      tags: [Transfers]
+      operationId: checkTransfer
+      summary: Check the existing transfer without resubmitting
+      description: Scope local seals a verified unsent claim as not_sent, or only rereads its current local result. Scope exchange permits a signed read by exact identifiers. Neither scope can submit funds. Absence of a match is not rejection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferCheck"
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Check the existing transfer without resubmitting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferRecord"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations:
+    get:
+      security: []
+      tags: [Simulations]
+      operationId: listSimulations
+      summary: Search active and saved local simulations
+      description: >-
+        Match all local runs before ordering and paging. The default order is most recent start first;
+        ties use started descending, then ID ascending. Recheck totals if the set changes between pages.
+      parameters:
+        - in: query
+          name: q
+          description: Case-insensitive literal substring of instrument key, strategy, version tag, hash or run ID.
+          schema: { type: string }
+        - in: query
+          name: mode
+          schema: { type: string, enum: [paper, backtest] }
+        - in: query
+          name: state
+          description: active includes all unfinished runs, including those waiting to save.
+          schema: { type: string, enum: [active, starting, waiting, running, pricing, suspended, stale, settling, saving, complete, stopped, halted, partial, failed] }
+        - in: query
+          name: sort
+          schema: { type: string, enum: [started, market, strategy, fills], default: started }
+        - in: query
+          name: direction
+          schema: { type: string, enum: [asc, desc], default: desc }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+      responses:
+        "200":
+          description: One page of summaries. No simulation report bodies are loaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulationIndex"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations/{id}:
+    get:
+      security: []
+      tags: [Simulations]
+      operationId: getSimulation
+      summary: Inspect a virtual book and its full trace
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: >-
+            A live snapshot or a saved report. Clients that can read both formats may
+            explicitly offer application/gzip without parameters alongside application/json.
+            Only persisted reports can use the gzip document. It contains the same UTF-8
+            SimulationReport JSON, without an additional Content-Encoding. The default
+            JSON response can independently use HTTP gzip content coding.
+          headers:
+            Vary:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulationReport"
+            application/gzip:
+              schema: { type: string, format: binary }
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations/backtest:
+    post:
+      tags: [Simulations]
+      operationId: launchBacktest
+      parameters:
+        - $ref: "#/components/parameters/LaunchID"
+      summary: Queue a deterministic run over a closed local archive range
+      description: >-
+        Uses stored public events only. A gap or missing valuation reference fails the run rather than fabricating a price. Cancel via DELETE /markets/jobs/{id}.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SimulationSubmission"
+      responses:
+        "202":
+          description: Queue a deterministic run over a closed local archive range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketJob"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations/paper:
+    post:
+      tags: [Simulations]
+      operationId: launchPaper
+      parameters:
+        - $ref: "#/components/parameters/LaunchID"
+      summary: Start a paper session on the public trade stream
+      description: >-
+        Never submits an exchange order. Stop via DELETE /markets/jobs/{id}.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SimulationSubmission"
+      responses:
+        "202":
+          description: Start a paper session on the public trade stream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketJob"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations/{id}/orders:
+    post:
+      tags: [Simulations]
+      operationId: placePaperOrder
+      summary: Queue an instruction in a running local paper book
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SimulationIntent"
+      responses:
+        "202":
+          description: Queue an instruction in a running local paper book
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulationQueued"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /simulations/{id}/orders/{order}/cancel:
+    post:
+      tags: [Simulations]
+      operationId: cancelPaperOrder
+      summary: Request cancellation in a running local paper book
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: order
+          required: true
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      responses:
+        "202":
+          description: Request cancellation in a running local paper book
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulationQueued"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/families:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: marketFamilies
+      summary: List public option families or event series
+      parameters:
+        - in: query
+          name: venue
+          required: true
+          schema: { type: string }
+        - in: query
+          name: segment
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: List public option families or event series
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketFamilies"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/discover:
+    post:
+      tags: [Markets]
+      operationId: discoverMarkets
+      summary: Refresh one public listing scope
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarketScope"
+      responses:
+        "200":
+          description: Refresh one public listing scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveryResult"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/instruments:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: marketInstruments
+      summary: Search the local market catalog
+      parameters:
+        - in: query
+          name: venue
+          schema: { type: string }
+        - in: query
+          name: segment
+          schema: { type: string }
+        - in: query
+          name: family
+          schema: { type: string }
+        - in: query
+          name: category
+          schema: { type: string }
+        - in: query
+          name: q
+          schema: { type: string }
+        - in: query
+          name: retired
+          schema: { type: boolean }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+      responses:
+        "200":
+          description: Search the local market catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketListing"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/instrument:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: getMarket
+      summary: Get one instrument including retired metadata
+      parameters:
+        - in: query
+          name: key
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Get one instrument including retired metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketInstrument"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/quote:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: marketQuote
+      summary: Fetch public best bid and ask
+      parameters:
+        - in: query
+          name: key
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Fetch public best bid and ask
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketQuote"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/inventory:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: marketInventory
+      summary: Read series counts and archive footprint
+      parameters:
+        - in: query
+          name: key
+          schema: { type: string }
+      responses:
+        "200":
+          description: Read series counts and archive footprint
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketInventory"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/history:
+    post:
+      tags: [Markets]
+      operationId: archiveHistory
+      parameters:
+        - $ref: "#/components/parameters/LaunchID"
+      summary: Schedule public backfill for uncovered intervals
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarketWindow"
+      responses:
+        "202":
+          description: Schedule public backfill for uncovered intervals
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketJob"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/record:
+    post:
+      tags: [Markets]
+      operationId: recordMarket
+      parameters:
+        - $ref: "#/components/parameters/LaunchID"
+      summary: Record live trades until stopped
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarketSeries"
+      responses:
+        "202":
+          description: Record live trades until stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketJob"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/events:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: marketEvents
+      summary: Query a local half-open interval
+      parameters:
+        - in: query
+          name: key
+          required: true
+          schema: { type: string }
+        - in: query
+          name: feed
+          required: true
+          schema: { type: string }
+        - in: query
+          name: from
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: to
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50000, default: 1000 }
+        - in: query
+          name: cursorTime
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: cursorId
+          schema: { type: string }
+      responses:
+        "200":
+          description: Query a local half-open interval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketSlice"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/replay:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: replayMarket
+      summary: Replay the local archive in event order
+      description: >-
+        NDJSON. Header with instrument, window and gaps, then gap or point and availableAt records, then complete=true. Zero speed is unpaced. At most 250000 records.
+      parameters:
+        - in: query
+          name: key
+          required: true
+          schema: { type: string }
+        - in: query
+          name: feed
+          required: true
+          schema: { type: string }
+        - in: query
+          name: from
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: to
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: speed
+          schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+      responses:
+        "200":
+          description: >-
+            Replay the local archive in event order. For an unpaced export, clients
+            may explicitly offer application/gzip without parameters alongside
+            application/x-ndjson. The gzip document contains the original NDJSON
+            including the completion record. Paced replay always streams NDJSON.
+          headers:
+            Vary:
+              schema: { type: string }
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+            application/gzip:
+              schema: { type: string, format: binary }
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/jobs:
+    get:
+      security: []
+      tags: [Markets]
+      operationId: listMarketJobs
+      description: All registered active tasks and the latest 64 completed in this gateway process. A simulation becomes visible after its initial snapshot is registered. Absence does not prove that a request was rejected. Launch IDs are not credentials or durable idempotency keys.
+      summary: List market workers and recent outcomes
+      responses:
+        "200":
+          description: List market workers and recent outcomes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketJobs"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /markets/jobs/{id}:
+    delete:
+      tags: [Markets]
+      operationId: stopMarketJob
+      summary: Request cancellation of an active market task
+      description: Returns 409 once the simulation has started saving. A 202 acknowledges a stop request, not the final result. If stopped while awaiting the settlement value, inspect the unsettled position and message in the report.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      responses:
+        "202":
+          description: Request cancellation of an active market task
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskStop"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /strategies:
     get:
+      security: []
       tags: [Strategies]
+      summary: List available strategies
       operationId: listStrategies
       responses:
         "200":
@@ -25,11 +1454,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StrategyListResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
-  /strategies/{name}:
+  /strategies/catalog/{name}:
     get:
+      security: []
       tags: [Strategies]
+      summary: Retrieve a single strategy by identifier
       operationId: getStrategy
       parameters:
         - in: path
@@ -47,18 +1480,28 @@ paths:
                 $ref: "#/components/schemas/Strategy"
         "404":
           $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /strategies/modules:
     get:
+      security:
+        - {}
+        - BearerAuth: []
       tags: [Strategy Modules]
-      description: Exposes registry metadata only (no embedded runtime usage data).
+      summary: List JavaScript strategy modules available to the runtime
+      description: |
+        Exposes registry metadata only (no embedded runtime usage data). Repository
+        addresses require a valid bearer. The deprecated
+        `runningOnly` query parameter now triggers HTTP 400 when supplied.
       operationId: listStrategyModules
       parameters:
         - in: query
           name: strategy
           schema:
             type: string
+          description: Filter by strategy identifier
         - in: query
           name: hash
           schema:
@@ -84,13 +1527,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyModulesResponse"
         "400":
+          description: Invalid query parameter supplied (for example, `runningOnly`)
           $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     post:
       tags: [Strategy Modules]
       summary: Upload or register a new strategy module revision
       operationId: createStrategyModule
+      parameters:
+        - $ref: "#/components/parameters/Preview"
+        - $ref: "#/components/parameters/ReviewKey"
       security:
         - BearerAuth: []
       requestBody:
@@ -100,6 +1549,12 @@ paths:
             schema:
               $ref: "#/components/schemas/StrategyModulePayload"
       responses:
+        "200":
+          description: Validated source without staging it (preview=true).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StrategyModuleOperationResponse"
         "201":
           description: Module staged and awaiting refresh
           content:
@@ -110,6 +1565,19 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The source or alias targets changed after preview. Review again.
+          $ref: "#/components/responses/Error"
+        "422":
+          description: JavaScript validation failed. See diagnostics for stage and location.
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategies/modules/{selector}:
@@ -121,8 +1589,13 @@ paths:
           type: string
         description: Strategy name, name:tag, or name@hash identifying the module
     get:
+      security:
+        - {}
+        - BearerAuth: []
       tags: [Strategy Modules]
+      summary: Fetch metadata for a specific module selector
       operationId: getStrategyModule
+      description: Repository addresses are omitted without a valid bearer.
       responses:
         "200":
           description: Module summary
@@ -130,11 +1603,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StrategyModuleSummary"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     put:
       tags: [Strategy Modules]
+      summary: Stage a new revision of the selected strategy
       operationId: updateStrategyModule
+      parameters:
+        - $ref: "#/components/parameters/Preview"
+        - $ref: "#/components/parameters/ReviewKey"
       security:
         - BearerAuth: []
       requestBody:
@@ -145,7 +1628,7 @@ paths:
               $ref: "#/components/schemas/StrategyModulePayload"
       responses:
         "200":
-          description: Module updated
+          description: Module staged and awaiting refresh, or validated without changes (preview=true).
           content:
             application/json:
               schema:
@@ -154,26 +1637,70 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The source or alias targets changed after preview. Review again.
+          $ref: "#/components/responses/Error"
+        "422":
+          description: JavaScript validation failed. See diagnostics for stage and location.
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Strategy Modules]
-      description: Query `/strategies/modules/{selector}/usage` first for runtime pin details.
+      summary: Remove a module revision
+      description: |
+        A name removes the entire strategy. A qualified selector removes one revision
+        and its aliases. Running and stopped instance pins block removal with HTTP 409.
+        A pin conflict identifies the selector and all dependent instance IDs.
+        Removal commits before file cleanup. A cleanup conflict does not undo removal.
       operationId: deleteStrategyModule
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       responses:
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "204":
           description: Module removed
         "404":
+          description: Selector not registered in manifest
           $ref: "#/components/responses/Error"
         "400":
-          description: Strategy-module operation rejected (for example, revision still in use)
+          description: Invalid selector or registry change
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: >-
+            Either a conflict prevents removal or revision_cleanup_incomplete confirms
+            removal but not cleanup. Do not retry the latter.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/IncompleteCleanup"
+                  - $ref: "#/components/schemas/ApiErrorPayload"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategies/modules/{selector}/source:
@@ -181,7 +1708,12 @@ paths:
       tags: [Strategy Modules]
       summary: Download the raw JavaScript source for a module
       operationId: getStrategyModuleSource
+      description: Source under a Git-owned strategy name requires a configured gateway bearer, including local edits of that name. Check sourceRestricted on the module. Other local uploads remain publicly readable.
+      security:
+        - BearerAuth: []
+        - {}
       parameters:
+        - $ref: "#/components/parameters/ScriptRange"
         - in: path
           name: selector
           required: true
@@ -189,15 +1721,24 @@ paths:
             type: string
       responses:
         "200":
-          description: Module source contents
-          content:
-            application/javascript:
-              schema:
-                type: string
+          $ref: "#/components/responses/ScriptDownload"
+        "206":
+          $ref: "#/components/responses/ScriptRanges"
+        "416":
+          $ref: "#/components/responses/ScriptRangeError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /strategies/modules/{selector}/usage:
     get:
+      security: []
       tags: [Strategy Modules]
       summary: Inspect runtime usage for a module revision
       operationId: getStrategyModuleUsage
@@ -229,6 +1770,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StrategyModuleUsageResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /strategies/modules/{name}/tags/{tag}:
@@ -238,16 +1785,23 @@ paths:
         required: true
         schema:
           type: string
+        description: Strategy name
       - in: path
         name: tag
         required: true
         schema:
           type: string
+        description: Case-sensitive UTF-8 alias without leading or trailing whitespace (including U+0085 and U+FEFF). The full name and tag must not form a bare SHA-256 digest.
     put:
       tags: [Strategy Modules]
       summary: Reassign a tag alias to a different hash
-      description: Inspect `/strategies/modules/{selector}/usage` before mutating tags for runtime pin details.
+      description: |
+        Updates `registry.json` to point the tag at a new hash. By default a changed pin can restart a running instance immediately. Disabling refresh does not postpone the alias change. Clients that need runtime pin
+        details should inspect `/strategies/modules/{selector}/usage` before mutating tags.
+        Assignment can commit before a reload fails; inspect the 409 response.
       operationId: assignStrategyModuleTag
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       requestBody:
@@ -257,6 +1811,14 @@ paths:
             schema:
               $ref: "#/components/schemas/StrategyTagAssignmentRequest"
       responses:
+        "409":
+          $ref: "#/components/responses/RefreshConflict"
+        "412":
+          description: The control or registry revision changed before assignment. Review the catalog again.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision, or missing registryRevision for a reload.
+          $ref: "#/components/responses/Error"
         "200":
           description: Tag reassigned
           content:
@@ -264,29 +1826,48 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyTagMutationResponse"
         "404":
+          description: Tag target or selector not registered
           $ref: "#/components/responses/Error"
         "400":
+          description: Strategy-module operation rejected
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Strategy Modules]
       summary: Remove a tag alias from the registry
-      description: Inspect `/strategies/modules/{selector}/usage` before deleting tags for runtime pin details.
+      description: |
+        Deletes the alias, not the revision it points to. Check
+        `/strategies/modules/{selector}/usage` before changing a tag in use.
       operationId: deleteStrategyModuleTag
       security:
         - BearerAuth: []
       parameters:
+        - $ref: "#/components/parameters/ControlRevision"
         - in: query
           name: allowOrphan
           schema:
             type: boolean
-          description: Force removal even if this is the last alias referencing the hash
+          description: Allow the last non-latest alias to be removed. The latest tag is always required.
       responses:
+        "409":
+          description: A runtime dependency or state conflict prevents this operation.
+          $ref: "#/components/responses/Error"
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
           description: Tag removed
           content:
@@ -294,13 +1875,20 @@ paths:
               schema:
                 $ref: "#/components/schemas/StrategyTagMutationResponse"
         "404":
+          description: Tag alias not registered
           $ref: "#/components/responses/Error"
         "400":
+          description: Strategy-module operation rejected
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategies/refresh:
@@ -308,15 +1896,25 @@ paths:
       tags: [Strategies]
       summary: Reload strategies from disk, optionally targeting specific hashes
       operationId: refreshStrategies
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/StrategyRefreshRequest"
       responses:
+        "409":
+          $ref: "#/components/responses/RefreshConflict"
+        "412":
+          description: The reviewed gateway state or registry manifest changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision or registryRevision.
+          $ref: "#/components/responses/Error"
         "200":
           description: Refresh status
           content:
@@ -327,13 +1925,27 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "422":
+          description: JavaScript validation failed. See diagnostics for stage and location.
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategies/registry:
     get:
+      security:
+        - {}
+        - BearerAuth: []
       tags: [Strategies]
-      summary: Export registry.json merged with live usage
+      summary: Compare the committed registry with live usage (not a backup)
       operationId: exportStrategyRegistry
+      description: The opaque revision includes retained publisher reservations for deleted names, which are not listed as active entries. Without authentication, repository addresses are withheld.
       responses:
         "200":
           description: Registry export
@@ -341,11 +1953,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StrategyRegistryExport"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /providers:
     get:
+      security: []
       tags: [Providers]
+      summary: List provider runtimes
       operationId: listProviders
       responses:
         "200":
@@ -354,10 +1970,13 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProvidersResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     post:
       tags: [Providers]
+      summary: Create a provider
       operationId: createProvider
       security:
         - BearerAuth: []
@@ -369,7 +1988,11 @@ paths:
               $ref: "#/components/schemas/ProviderRequest"
       responses:
         "202":
-          description: Provider accepted for creation
+          description: Settings saved at a new revision. Pending when enabled is false; otherwise starting, not running.
+          headers:
+            Location:
+              description: Provider status resource.
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -378,6 +2001,17 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/ProviderConflict"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ProviderUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /providers/{name}:
@@ -388,7 +2022,9 @@ paths:
         schema:
           type: string
     get:
+      security: []
       tags: [Providers]
+      summary: Fetch a provider
       operationId: getProvider
       responses:
         "200":
@@ -397,11 +2033,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProviderDetail"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     put:
       tags: [Providers]
+      summary: Replace provider settings and optionally request asynchronous startup
+      description: Gateway-configured providers are read-only apart from start and stop. Stop dependent instances first. Omitted credentials are kept for the same adapter unless clearCredentials is true. An adapter with order history cannot be changed.
       operationId: updateProvider
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - $ref: "#/components/parameters/AffectedTransfers"
       security:
         - BearerAuth: []
       requestBody:
@@ -411,8 +2056,14 @@ paths:
             schema:
               $ref: "#/components/schemas/ProviderRequest"
       responses:
+        "412":
+          description: The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys.
+          $ref: "#/components/responses/Error"
         "200":
-          description: Provider updated
+          description: New settings revision. Stopped when enabled is false; otherwise starting, not running.
           content:
             application/json:
               schema:
@@ -421,29 +2072,67 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/ProviderConflict"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/TransferSensitiveUnavailable"
         default:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Providers]
+      summary: Remove a provider
+      description: Deletes connection settings and balance history. Order history may block removal. Transfer records and unresolved debit holds survive; exchange checks need the original alias and account.
       operationId: deleteProvider
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - $ref: "#/components/parameters/AffectedTransfers"
       security:
         - BearerAuth: []
       responses:
+        "412":
+          description: The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys.
+          $ref: "#/components/responses/Error"
         "200":
           description: Provider removed
           content:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 properties:
-                  status:
-                    type: string
-                  name:
-                    type: string
+                  status: { type: string, enum: [removed] }
+                  name: { type: string, minLength: 1 }
+                required: [status, name]
+        "400":
+          $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Resource state, dependent instances or order history prevent this change.
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/TransferSensitiveUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /providers/{name}/start:
@@ -454,47 +2143,94 @@ paths:
       security:
         - BearerAuth: []
       parameters:
+        - $ref: "#/components/parameters/ControlRevision"
         - in: path
           name: name
           required: true
           schema:
             type: string
       responses:
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "202":
-          description: Provider start requested
+          description: Starting at the same settings revision. Read current status before relying on the connection.
+          headers:
+            Location:
+              description: Provider status resource.
+              schema: { type: string }
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProviderDetail"
+        "400":
+          $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The provider is starting, is already running, or has an unfinished stop. Retry a pending stop before starting.
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /providers/{name}/stop:
     post:
       tags: [Providers]
+      summary: Stop dependent instances, then stop the provider
       operationId: stopProvider
       security:
         - BearerAuth: []
       parameters:
+        - $ref: "#/components/parameters/ControlRevision"
         - $ref: "#/components/parameters/ProviderName"
       responses:
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
-          description: Provider stopped
+          description: Provider and dependent instances stopped. The provider configuration revision is unchanged.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProviderDetail"
+        "400":
+          $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/ProviderConflict"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ProviderUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /providers/{name}/balances:
     get:
+      security: []
       tags: [Providers]
       summary: Retrieve provider balance snapshots
       operationId: listProviderBalances
@@ -502,13 +2238,13 @@ paths:
         - $ref: "#/components/parameters/ProviderName"
         - in: query
           name: limit
-          schema:
-            type: integer
-            minimum: 1
+          description: Return at most this many recent records. Values above 500 are capped at 500.
+          schema: { type: integer, minimum: 1, default: 100 }
         - in: query
           name: asset
           schema:
             type: string
+          description: Filter by asset ticker
       responses:
         "200":
           description: Provider balances
@@ -516,10 +2252,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BalanceHistoryResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /adapters:
     get:
+      security: []
       tags: [Adapters]
       summary: List registered adapters
       operationId: listAdapters
@@ -530,11 +2273,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AdaptersResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /adapters/{identifier}:
     get:
+      security: []
       tags: [Adapters]
+      summary: Retrieve adapter metadata
       operationId: getAdapter
       parameters:
         - in: path
@@ -549,11 +2296,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AdapterMetadata"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances:
     get:
+      security: []
       tags: [Instances]
+      summary: List strategy instances
       operationId: listInstances
       responses:
         "200":
@@ -562,11 +2315,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InstancesResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     post:
       tags: [Instances]
+      summary: Create a strategy instance
       operationId: createInstance
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+      description: Register a stopped instance using the providers and catalog reviewed under the supplied gateway revision.
       security:
         - BearerAuth: []
       requestBody:
@@ -576,6 +2335,12 @@ paths:
             schema:
               $ref: "#/components/schemas/InstanceSpec"
       responses:
+        "412":
+          description: A dependency changed. Review the current instance settings and provider versions.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "201":
           description: Instance created
           content:
@@ -586,6 +2351,18 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: An instance already uses this ID.
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances/{id}:
@@ -596,7 +2373,9 @@ paths:
         schema:
           type: string
     get:
+      security: []
       tags: [Instances]
+      summary: Fetch an instance snapshot
       operationId: getInstance
       responses:
         "200":
@@ -605,11 +2384,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InstanceSnapshotResponse"
+        "404":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     put:
       tags: [Instances]
+      summary: Update an instance
+      description: >-
+        Keep the instance ID fixed. A different strategy, effective digest or set of
+        provider/symbol assignments stops the old instance and saves a stopped definition
+        with a new origin. Start it separately. Changing settings alone keeps the origin
+        and restarts a previously running instance. Explicit runtime refresh remains a
+        separate operation. Original orders remain in GET /orders and are not canceled.
       operationId: updateInstance
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       requestBody:
@@ -619,6 +2411,15 @@ paths:
             schema:
               $ref: "#/components/schemas/InstanceSpec"
       responses:
+        "409":
+          description: A runtime dependency or state conflict prevents this operation.
+          $ref: "#/components/responses/Error"
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
           description: Instance updated
           content:
@@ -629,40 +2430,82 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
     delete:
       tags: [Instances]
+      summary: Delete an instance
       operationId: deleteInstance
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       responses:
+        "409":
+          description: A runtime dependency or state conflict prevents this operation.
+          $ref: "#/components/responses/Error"
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
-          description: Instance removed
+          description: Instance removed. The receipt must name the reviewed instance.
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  status:
-                    type: string
-                  id:
-                    type: string
+                  status: { type: string, enum: [removed] }
+                  id: { type: string, minLength: 1 }
+                required: [status, id]
+                additionalProperties: false
+        "400":
+          $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances/{id}/start:
     post:
       tags: [Instances]
+      summary: Start an instance
       operationId: startInstance
       security:
         - BearerAuth: []
       parameters:
+        - $ref: "#/components/parameters/ControlRevision"
         - $ref: "#/components/parameters/InstanceId"
       responses:
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
           description: Instance start response
           content:
@@ -673,31 +2516,69 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The instance is already running.
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances/{id}/stop:
     post:
       tags: [Instances]
+      summary: Stop an instance
       operationId: stopInstance
       security:
         - BearerAuth: []
       parameters:
+        - $ref: "#/components/parameters/ControlRevision"
         - $ref: "#/components/parameters/InstanceId"
       responses:
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
           description: Instance stop response
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/InstanceActionResponse"
+        "400":
+          $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The instance is not running and has no pending stop.
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          description: Stop may already have taken effect in memory. An unverified configuration cannot be overwritten with a stale snapshot. Verify storage before restarting.
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances/{id}/orders:
     get:
+      security: []
       tags: [Instances]
       summary: List recent orders for an instance
       operationId: listInstanceOrders
@@ -705,9 +2586,8 @@ paths:
         - $ref: "#/components/parameters/InstanceId"
         - in: query
           name: limit
-          schema:
-            type: integer
-            minimum: 1
+          description: Return at most this many recent records. Values above 500 are capped at 500.
+          schema: { type: integer, minimum: 1, default: 50 }
         - in: query
           name: provider
           schema:
@@ -727,10 +2607,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OrderHistoryResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
   /strategy/instances/{id}/executions:
     get:
+      security: []
       tags: [Instances]
       summary: List recent executions for an instance
       operationId: listInstanceExecutions
@@ -738,9 +2625,8 @@ paths:
         - $ref: "#/components/parameters/InstanceId"
         - in: query
           name: limit
-          schema:
-            type: integer
-            minimum: 1
+          description: Return at most this many recent records. Values above 500 are capped at 500.
+          schema: { type: integer, minimum: 1, default: 100 }
         - in: query
           name: provider
           schema:
@@ -749,6 +2635,7 @@ paths:
           name: orderId
           schema:
             type: string
+            format: uuid
       responses:
         "200":
           description: Execution history
@@ -756,10 +2643,138 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExecutionHistoryResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/Error"
+  /risk/halt:
+    post:
+      tags: [Risk]
+      operationId: haltOrders
+      summary: Latch a durable halt for new spot orders
+      description: >-
+        Requires configured gateway authentication. Already dispatched orders are not canceled. Does not close positions or stop simulations.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HaltRequest"
+      responses:
+        "200":
+          description: A new gate revision with a durable manual, automatic or interrupted halt. A cooldown or pending projection alone is not a stop receipt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RiskState"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /risk/resume:
+    post:
+      tags: [Risk]
+      operationId: resumeOrders
+      summary: Confirm the reviewed halt revision and reset its breach count
+      description: >-
+        Requires configured gateway authentication and two reviewed versions. Read the control revision before
+        checking running strategies, providers and the current gate. The body revision identifies the halt.
+        A control change requires a new review, even if the gate is unchanged. Does not cancel open orders.
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeRequest"
+      responses:
+        "412":
+          description: The reviewed gateway state changed. Recheck the live scope before resuming.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
+        "200":
+          description: Active gate with a new revision and zero breaches at the time of this decision. Re-read the full snapshot to check current admission.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RiskState"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: Recovery is required for the order gate or an unverified configuration change or restore. Keep the halt in effect.
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /risk/reconcile:
+    post:
+      tags: [Risk]
+      operationId: reconcileOrders
+      summary: Reconcile reservations by exact order identity
+      description: >-
+        Requires a running provider and configured gateway authentication. Performs read-only venue lookups for the verified owner including other local aliases. Projects order history and risk exposure locally. Confirmed fills or rejections can trigger an automatic halt. Can resolve a pending projection block, but never clears a latched halt, cancels or resubmits an order. Check unresolved before relying on the result.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReconcileRequest"
+      responses:
+        "200":
+          description: Reconcile reservations by exact order identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciliation"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
   /risk/limits:
     get:
+      security: []
       tags: [Risk]
       summary: Retrieve runtime risk limits
       operationId: getRiskLimits
@@ -769,17 +2784,18 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  limits:
-                    $ref: "#/components/schemas/RiskConfig"
-                required: [limits]
+                $ref: "#/components/schemas/RiskSnapshot"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     put:
       tags: [Risk]
-      summary: Apply runtime risk limits
+      summary: Replace the complete in-memory risk configuration
+      description: Does not reset an active halt. A gateway restart reads configured limits from YAML.
       operationId: updateRiskLimits
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
       security:
         - BearerAuth: []
       requestBody:
@@ -789,25 +2805,37 @@ paths:
             schema:
               $ref: "#/components/schemas/RiskConfig"
       responses:
+        "409":
+          description: A runtime dependency or state conflict prevents this operation.
+          $ref: "#/components/responses/Error"
+        "412":
+          description: The reviewed gateway state changed. Read the affected resources and request a new confirmation.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision.
+          $ref: "#/components/responses/Error"
         "200":
-          description: Updated risk limits
+          description: The configured limits with normalized decimals, durations and order types, plus the gate state at write time. Read the current snapshot before inferring present admission.
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  status:
-                    type: string
-                  limits:
-                    $ref: "#/components/schemas/RiskConfig"
+                $ref: "#/components/schemas/RiskUpdateResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
         default:
           $ref: "#/components/responses/Error"
   /context/backup:
     get:
+      security: []
       tags: [Context]
       summary: Export providers, lambdas, and risk config
       operationId: exportContext
@@ -818,12 +2846,28 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ContextBackupPayload"
+        "503":
+          $ref: "#/components/responses/ContextUnavailable"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         default:
           $ref: "#/components/responses/Error"
     post:
       tags: [Context]
-      summary: Restore providers, lambdas, and risk config from a backup
+      summary: Replace the dynamic context with a complete snapshot
+      description: |
+        All three sections are required. Empty arrays explicitly remove dynamic resources.
+        Retained order origins keep their history. Restore checks module pins before replacing
+        definitions in one transaction. Restored resources are stopped. Provider
+        credentials are never imported, but existing credentials for the same name and
+        adapter are retained. The risk override is process-local. Replacing an effective revision or scope creates a new order origin. Historical orders and fills remain bound to the prior origin.
+        A verified rollback permits restarting the previous running instances. An
+        unknown outcome stops dynamic resources without retrying the import.
+        See GET /control/revision before relying on subsequent runtime reads.
       operationId: restoreContext
+      parameters:
+        - $ref: "#/components/parameters/ControlRevision"
+        - $ref: "#/components/parameters/AffectedTransfers"
       security:
         - BearerAuth: []
       requestBody:
@@ -833,6 +2877,12 @@ paths:
             schema:
               $ref: "#/components/schemas/ContextBackupPayload"
       responses:
+        "412":
+          description: The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits.
+          $ref: "#/components/responses/Error"
+        "428":
+          description: Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys.
+          $ref: "#/components/responses/Error"
         "200":
           description: Restore status
           content:
@@ -843,6 +2893,22 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Resource state, dependent instances or order history prevent this change.
+          $ref: "#/components/responses/Error"
+        "500":
+          description: The replacement was not applied. Verify the original runtime before reviewing again. Any other 5xx without a recognized receipt leaves the result unconfirmed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreRejected"
+        "413":
+          description: Request body exceeds 1 MiB.
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/TransferSensitiveUnavailable"
         default:
           $ref: "#/components/responses/Error"
 components:
@@ -851,8 +2917,51 @@ components:
       type: http
       scheme: bearer
       bearerFormat: opaque-token
-      description: Bearer token configured by `apiServer.authToken`; required for mutable control-plane routes.
+      description: Bearer token from MELTICA_API_AUTH_TOKEN or apiServer.authToken.
   parameters:
+    ScriptRange:
+      in: header
+      name: Range
+      description: >-
+        Use byte offsets with an immutable name@hash selector or the same snapshot
+        commit, name and hash. Never combine ranges from a moving alias. Use a
+        direct HTTP client for multipart ranges and range headers. The gateway's
+        CORS policy does not allow Range in a preflight or expose Content-Range
+        and Accept-Ranges to cross-origin scripts. The console reads whole files.
+      schema: { type: string }
+    LaunchID:
+      name: X-Meltica-Launch-ID
+      in: header
+      description: Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier.
+      schema: { type: string, format: uuid }
+    AffectedTransfers:
+      name: X-Meltica-Transfer-Review
+      in: header
+      description: >-
+        For an authenticated local transfer journal, send the comma-separated reviewKey
+        values from GET /transfers/impact for the affected aliases, or none for an empty
+        review. Omission acknowledges no rows. The gateway independently checks all
+        unresolved requests before removing a connection, replacing effective account
+        credentials or changing its adapter. Restore checks removed or re-adapted
+        dynamic aliases. An existing request settling does not invalidate this proof.
+        No funds are transferred. Keep these values out of backups and browser storage.
+      schema: { type: string, pattern: '^(none|[a-f0-9]{64}(,[a-f0-9]{64})*)$' }
+    ControlRevision:
+      name: X-Meltica-Revision
+      in: header
+      required: true
+      description: Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart.
+      schema: { type: string, minLength: 1 }
+    Preview:
+      in: query
+      name: preview
+      description: Pass true to compile and preview the exact alias changes without writing source or the registry. Do not combine with review.
+      schema: { type: boolean, const: true }
+    ReviewKey:
+      in: query
+      name: review
+      description: Bind staging to this source, target, control version, manifest, alias choices and affected instances. Required for explicit alias moves or changes affecting a definition. Omitting both parameters without such changes stages immediately.
+      schema: { type: string, minLength: 1 }
     InstanceId:
       in: path
       name: id
@@ -866,6 +2975,67 @@ components:
       schema:
         type: string
   responses:
+    ScriptDownload:
+      description: Original UTF-8 bytes served as an inert attachment. Verify the SHA-256 over all bytes, including any BOM and original line endings.
+      headers:
+        Content-Disposition:
+          schema: { type: string }
+        X-Content-Type-Options:
+          schema: { type: string, const: nosniff }
+        Accept-Ranges:
+          schema: { type: string, const: bytes }
+      content:
+        text/plain:
+          schema: { type: string }
+    ScriptRanges:
+      description: One or more byte ranges, not a complete script response. A range may end inside a UTF-8 code point.
+      headers:
+        Content-Range:
+          description: For a single range. For multiple ranges this header occurs on each part.
+          schema: { type: string }
+        Accept-Ranges:
+          schema: { type: string, const: bytes }
+        Content-Disposition:
+          schema: { type: string }
+        X-Content-Type-Options:
+          schema: { type: string, const: nosniff }
+      content:
+        text/plain:
+          schema: { type: string, format: binary }
+        multipart/byteranges:
+          schema: { type: string, format: binary }
+    ScriptRangeError:
+      description: Invalid or unsatisfiable range. The response is a plain-text error, not source code.
+      headers:
+        Content-Range:
+          description: The original byte length when the requested range does not overlap the file.
+          schema: { type: string }
+      content:
+        text/plain:
+          schema: { type: string }
+    TransferSensitiveUnavailable:
+      description: >-
+        transfer_review_unavailable means the local journal could not be verified and
+        this change has not begun. Recheck after recovery. For context_change_unverified
+        or context_restore_unverified do not replay, verify database state before restarting.
+        A provider change may include partial progress in details.providerChange.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ProviderProgressError"
+              - $ref: "#/components/schemas/ApiErrorPayload"
+    ContextUnavailable:
+      description: >-
+        context_restore_unverified: full replacement unresolved, dynamic resources offline.
+        context_change_unverified: an individual change could not be verified; details contains
+        the ContextStatus with affected names. Other sessions can continue. In either case,
+        check GET /control/revision, do not retry writes and verify storage before restarting.
+        Emergency halt, manual stops and authenticated local history remain available.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorPayload"
     Unauthorized:
       description: Missing or invalid bearer token.
       headers:
@@ -878,11 +3048,48 @@ components:
           schema:
             $ref: "#/components/schemas/ApiErrorPayload"
     Forbidden:
-      description: Valid credentials are authenticated but insufficient for this operation.
+      description: >-
+        Browser origin not allowed. Protected actions can also be disabled because gateway
+        authentication is not configured. Transfers can be disabled or lack account permission.
+        A forbidden read does not indicate an empty journal.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ApiErrorPayload"
+    ProviderConflict:
+      description: >-
+        Resource conflict, or a partial change. For provider_start_incomplete the new
+        settings were saved but startup was not accepted. For provider_stop_incomplete
+        inspect the provider and all dependent outcomes before a new review. Do not
+        replay the original submission.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ProviderProgressError"
+              - $ref: "#/components/schemas/ApiErrorPayload"
+    ProviderUnavailable:
+      description: >-
+        Configuration or restore outcome unverified. If a stage completed, details
+        may include providerChange alongside ContextStatus. The local status is not a
+        durable receipt. Verify storage before restart. Do not resubmit.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ProviderProgressError"
+              - $ref: "#/components/schemas/ApiErrorPayload"
+    RefreshConflict:
+      description: >-
+        A dependency conflict, or a published change with incomplete execution. For
+        refresh_incomplete, inspect results and issues before any new review. A failed
+        tag-triggered reload may also leave the tag changed even if the catalog was not reloaded.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/IncompleteRefresh"
+              - $ref: "#/components/schemas/ApiErrorPayload"
     Error:
       description: Error response
       content:
@@ -899,8 +3106,7 @@ components:
           type: string
         description:
           type: string
-        default:
-          nullable: true
+        default: {}
         required:
           type: boolean
       required: [name, type, required]
@@ -923,7 +3129,7 @@ components:
           type: array
           items:
             type: string
-      required: [name, displayName, description, config, events]
+      required: [name, displayName, config, events]
     StrategyListResponse:
       type: object
       properties:
@@ -935,8 +3141,11 @@ components:
     StrategyModuleRevision:
       type: object
       properties:
+        origin: { $ref: "#/components/schemas/StrategyOrigin" }
+        contract: { type: integer, minimum: 1 }
         hash:
           type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
         tag:
           type: string
         path:
@@ -944,12 +3153,17 @@ components:
         size:
           type: integer
           format: int64
+        alias:
+          type: string
         retired:
           type: boolean
-      required: [hash, path, size]
+      required: [origin, contract, hash, path, size]
     StrategyModuleSummary:
       type: object
       properties:
+        sourceRestricted: { type: boolean, description: Reading any script for this name requires a configured gateway bearer. }
+        origin: { $ref: "#/components/schemas/StrategyOrigin" }
+        contract: { type: integer, minimum: 1 }
         name:
           type: string
         file:
@@ -958,8 +3172,18 @@ components:
           type: string
         selectedRevisionHash:
           type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: Hash of the revision currently selected for the module
+        latestReplacementHash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: >-
+            The hash that would become latest if the current latest revision were removed.
+            Computed from the complete loaded catalog, regardless of the revision selected
+            or any list filter. Omitted if no other revision exists. Does not grant deletion.
         selectedRevisionTag:
           type: string
+          description: Tag associated with the currently selected revision
         tags:
           type: array
           items:
@@ -968,6 +3192,7 @@ components:
           type: object
           additionalProperties:
             type: string
+            pattern: '^sha256:[0-9a-f]{64}$'
         revisions:
           type: array
           items:
@@ -977,7 +3202,7 @@ components:
           format: int64
         metadata:
           $ref: "#/components/schemas/Strategy"
-      required: [name, file, path, selectedRevisionHash, tags, size, metadata]
+      required: [sourceRestricted, origin, contract, name, file, path, selectedRevisionHash, selectedRevisionTag, tags, tagAliases, revisions, size, metadata]
     StrategyModulesResponse:
       type: object
       properties:
@@ -991,20 +3216,22 @@ components:
           type: integer
         limit:
           type: integer
-          nullable: true
-        strategyDirectory:
-          type: string
-      required: [modules]
+      required: [modules, total, offset]
     StrategyModulePayload:
       type: object
+      additionalProperties: false
       properties:
+        moveLatest: { type: boolean, description: Move an existing latest alias only with an explicit accepted preview. }
+        moveTag: { type: boolean, description: Move an occupied version alias other than latest only with an explicit accepted preview. }
         source:
           type: string
-          description: Raw JavaScript source containing module.exports metadata and logic
+          description: Raw JavaScript source containing module.exports metadata and logic. The version alias must not form a bare SHA-256 digest when prefixed with the module name and a colon.
       required: [source]
     StrategyModuleResolution:
       type: object
       properties:
+        origin: { $ref: "#/components/schemas/StrategyOrigin" }
+        contract: { type: integer, minimum: 1 }
         name:
           type: string
         hash:
@@ -1017,46 +3244,83 @@ components:
           type: string
         path:
           type: string
+      required: [origin, contract, name, hash, tag, file, path]
     StrategyModuleOperationResponse:
       type: object
       properties:
         status:
           type: string
-        strategyDirectory:
-          type: string
+          enum: [validated, pending_refresh]
+        review:
+          type: object
+          description: Present only in a preview. An empty hash means the alias does not exist.
+          properties:
+            key: { type: string }
+            latestHash: { type: string }
+            tagHash: { type: string }
+            aliases: { type: array, items: { $ref: "#/components/schemas/SourceAliasChange" } }
+            affected: { type: array, items: { $ref: "#/components/schemas/SourceImpact" } }
+          required: [key, latestHash, tagHash, aliases, affected]
         module:
           $ref: "#/components/schemas/StrategyModuleResolution"
-          nullable: true
-      required: [status, strategyDirectory]
+      required: [status, module]
     StrategyTagAssignmentRequest:
-      type: object
-      properties:
-        hash:
-          type: string
-        refresh:
-          type: boolean
-      required: [hash]
+      description: >-
+        A refresh publishes the entire catalog and requires the pre-assignment
+        registryRevision from GET /strategies/registry. Only the matching pins
+        follow the alias. Explicit false updates the alias without loading other
+        staged code. A supplied manifest revision is always checked.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          properties:
+            hash: { type: string, minLength: 1 }
+            refresh: { type: boolean, const: true, default: true }
+            registryRevision: { type: string, minLength: 1 }
+          required: [hash, registryRevision]
+        - type: object
+          additionalProperties: false
+          properties:
+            hash: { type: string, minLength: 1 }
+            refresh: { type: boolean, const: false }
+            registryRevision: { type: string }
+          required: [hash, refresh]
     StrategyTagMutationResponse:
-      type: object
-      properties:
-        status:
-          type: string
-        strategy:
-          type: string
-        tag:
-          type: string
-        hash:
-          type: string
-        previousHash:
-          type: string
-        allowOrphan:
-          type: boolean
-        refresh:
-          type: boolean
-      required: [status, strategy, tag]
+      oneOf:
+        - type: object
+          additionalProperties: false
+          properties:
+            status: { type: string, const: tag_assigned }
+            strategy: { type: string, minLength: 1 }
+            tag: { type: string, minLength: 1 }
+            hash: { type: string }
+            previousHash: { type: string, description: Empty for a new alias. }
+            refresh: { type: boolean }
+          required: [status, strategy, tag, hash, previousHash, refresh]
+        - type: object
+          additionalProperties: false
+          properties:
+            status: { type: string, const: tag_deleted }
+            strategy: { type: string, minLength: 1 }
+            tag: { type: string, minLength: 1 }
+            hash: { type: string }
+            allowOrphan: { type: boolean }
+          required: [status, strategy, tag, hash, allowOrphan]
     StrategyRefreshRequest:
+      description: >
+        Omitting both target lists or sending two empty lists checks all instances. Null is rejected. A name selects every pin of that module;
+        name:tag matches the case-sensitive alias (latest includes floating names).
+        name@hash selects that exact selector; bare SHA-256 values match current instance hashes.
+        The full catalog is reloaded even for a targeted check. Instances following a changed
+        selector may restart; a missing selector stops its instance without cancelling orders.
       type: object
+      additionalProperties: false
+      required: [registryRevision]
       properties:
+        registryRevision:
+          type: string
+          minLength: 1
+          description: The opaque registryRevision from GET /strategies/registry shown during review. A mismatch prevents loading any revision.
         hashes:
           type: array
           items:
@@ -1066,50 +3330,203 @@ components:
           items:
             type: string
     StrategyRefreshResult:
+      description: One instance outcome, or a requested selector with no matching instance. Missing selectors stop their instances and preserve the original pin.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          properties:
+            selector: { type: string, minLength: 1 }
+            strategy: { type: string, minLength: 1 }
+            hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            previousHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            instances:
+              type: array
+              minItems: 1
+              maxItems: 1
+              items: { type: string, minLength: 1 }
+            reason: { type: string, enum: [refreshed, alreadyPinned, retired] }
+          required: [selector, strategy, hash, previousHash, instances, reason]
+        - type: object
+          additionalProperties: false
+          properties:
+            selector: { type: string, minLength: 1 }
+            reason: { type: string, const: unmatched }
+          required: [selector, reason]
+    IncompleteCleanup:
       type: object
       properties:
-        selector:
-          type: string
-        strategy:
-          type: string
-        hash:
-          type: string
-        previousHash:
-          type: string
-        instances:
-          type: array
-          items:
-            type: string
-        reason:
-          type: string
-      required: [selector]
-    StrategyRefreshResponse:
+        status: { type: string, const: error }
+        error: { type: string, const: revision_cleanup_incomplete }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: false
+          properties:
+            selector:
+              type: string
+              description: The canonical module, alias or qualified revision removed.
+            remainingHashes:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              description: >-
+                Reviewed digests for which local cleanup was not confirmed, in sorted order.
+                Verify the current manifest and file contents before manual cleanup.
+              items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+          required: [selector, remainingHashes]
+      required: [status, error, message, details]
+    IncompleteRefresh:
       type: object
       properties:
-        status:
-          type: string
+        status: { type: string, const: error }
+        error: { type: string, const: refresh_incomplete }
+        message: { type: string }
+        details:
+          $ref: "#/components/schemas/RefreshEffects"
+      required: [status, error, message, details]
+    RefreshEffects:
+      description: >-
+        The catalog was published. Results lists confirmed per-instance outcomes and unused
+        selectors only. Issues names the unsuccessful steps. Verify each instance's current
+        pin and running state; in particular a failed replacement may have stopped the old run.
+        PreviousHash is the reviewed pin, not a claim about the instance after the operation.
+      type: object
+      additionalProperties: false
+      properties:
+        context:
+          $ref: "#/components/schemas/ContextStatus"
+        tagAssigned:
+          type: boolean
+          description: The requested alias assignment was committed before this reload.
         results:
           type: array
           items:
             $ref: "#/components/schemas/StrategyRefreshResult"
-      required: [status]
+        issues:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              instance: { type: string, minLength: 1 }
+              selector: { type: string, minLength: 1 }
+              previousHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+              stage: { type: string, enum: [resolve, stop, configuration, replace] }
+              setting: { type: string, description: Name only. Never the supplied value. }
+            required: [instance, selector, previousHash, stage]
+      required: [tagAssigned, results, issues]
+    StrategyRefreshResponse:
+      type: object
+      description: >-
+        A successful reload always returns a results array. Refreshed means all instances;
+        partial_refresh means targeted, not partial success. Every reviewed instance appears
+        once even if multiple targets matched. Each unused target appears once after
+        normalization. Missing, duplicate or contradictory outcomes do not confirm a refresh.
+      properties:
+        status:
+          type: string
+          enum: [refreshed, partial_refresh]
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/StrategyRefreshResult"
+      required: [status, results]
     ProviderSettings:
       type: object
       additionalProperties: true
     ProviderStatus:
       type: string
       enum: [pending, starting, running, stopped, failed]
-    Provider:
+    ProviderChange:
+      type: object
+      description: >-
+        Local state at the end of a partially applied provider operation, captured under
+        the control lock. No raw configuration or storage diagnostics. Only startup
+        confirms a new settings generation; it does not confirm the requested start.
+      properties:
+        stage:
+          type: string
+          enum: [startup, dependents, disconnect]
+          description: >-
+            startup: settings saved, but startup acceptance failed or is unverified.
+            dependents: stopping or cleaning up dependent instances was interrupted;
+            no disconnect or settings write was attempted afterwards.
+            disconnect: the disconnect was attempted; check the local provider status
+            and any pending stop on the provider or its dependents.
+        name: { type: string, minLength: 1 }
+        identifier: { type: string, minLength: 1 }
+        revision: { type: string, minLength: 1 }
+        status:
+          $ref: "#/components/schemas/ProviderStatus"
+        pendingStop: { type: boolean }
+        dependents:
+          type: array
+          description: >-
+            Empty for startup; otherwise the full dependency set. Attempted records that
+            stop was invoked, even for an already offline instance. Pending stop means
+            cleanup or durable intent was not confirmed. Running describes local execution.
+          items:
+            type: object
+            properties:
+              id: { type: string, minLength: 1 }
+              originId: { type: string, format: uuid }
+              attempted: { type: boolean }
+              running: { type: boolean }
+              pendingStop: { type: boolean }
+            required: [id, originId, attempted, running, pendingStop]
+      required: [stage, name, identifier, revision, status, pendingStop, dependents]
+    ProviderProgressError:
       type: object
       properties:
+        status: { type: string, enum: [error] }
+        message: { type: string }
+        error: { type: string, enum: [provider_start_incomplete, provider_stop_incomplete, context_change_unverified, context_restore_unverified] }
+        details:
+          allOf:
+            - $ref: "#/components/schemas/ContextStatus"
+            - type: object
+              properties:
+                providerChange:
+                  $ref: "#/components/schemas/ProviderChange"
+              required: [providerChange]
+      required: [status, error, message, details]
+    ProviderRuntime:
+      type: object
+      description: >-
+        Running matches status running. Execution readiness requires a running private
+        stream. A pending stop is locally stopped with cleanup or persistence outstanding.
+        Dependencies are distinct instance IDs, included on writes as well as reads;
+        an empty list and zero count may be omitted. An offline summary counts zero
+        live instruments; its detail may include the last cached instrument list.
+      properties:
         name:
-          type: string
-        adapter:
           type: string
         identifier:
           type: string
         instrumentCount:
           type: integer
+        instrumentRevision:
+          type: string
+          format: uuid
+          description: >-
+            Opaque version of the active or last cached instrument catalog, absent
+            before its first publication. Each successful catalog refresh publishes
+            a new version even if the row count is unchanged. Not a provider configuration
+            version, approval token, or indication that the connection is running.
+        executionReady:
+          type: boolean
+          description: The provider is running and its private order stream is acknowledged. Not a trading permission check.
+        revision:
+          type: string
+          description: Opaque configuration generation. Includes credential changes and is invalidated on restart.
+        pendingStop: { type: boolean }
+        credentialsConfigured:
+          type: boolean
+          description: Complete credential group stored. Not evidence of trading or transfer permission.
+        baseline:
+          type: boolean
+          description: Gateway configuration owns this provider. Excluded from context replacement.
         settings:
           $ref: "#/components/schemas/ProviderSettings"
         running:
@@ -1120,45 +3537,45 @@ components:
           type: string
         dependentInstances:
           type: array
-          nullable: true
           items:
             type: string
         dependentInstanceCount:
           type: integer
-          nullable: true
       required:
-        [name, adapter, identifier, instrumentCount, settings, running, status]
+        [name, identifier, instrumentCount, settings, running, status, baseline, credentialsConfigured, executionReady, revision, pendingStop]
+    Provider:
+      allOf:
+        - $ref: "#/components/schemas/ProviderRuntime"
+        - type: object
+          properties:
+            adapter: { type: string }
+          required: [adapter]
     Instrument:
       type: object
       properties:
-        symbol:
-          type: string
-        type:
-          type: string
-        baseAsset:
-          type: string
-          nullable: true
-        baseCurrency:
-          type: string
-          nullable: true
-        quoteAsset:
-          type: string
-          nullable: true
-        quoteCurrency:
-          type: string
-          nullable: true
-        venue:
-          type: string
-          nullable: true
-        expiry:
-          type: string
-          nullable: true
-        contractValue:
-          type: number
-          nullable: true
+        symbol: { type: string }
+        type: { type: string }
+        baseCurrency: { type: string }
+        quoteCurrency: { type: string }
+        venue: { type: string }
+        expiry: { type: string }
+        contractValue: { type: number }
+        contractCurrency: { type: string }
+        strike: { type: number }
+        optionType: { type: string }
+        priceIncrement: { type: string }
+        quantityIncrement: { type: string }
+        pricePrecision: { type: integer }
+        quantityPrecision: { type: integer }
+        notionalPrecision: { type: integer }
+        minNotional: { type: string }
+        minQuantity: { type: string }
+        maxQuantity: { type: string }
+      required: [symbol, type, baseCurrency, quoteCurrency, venue]
     ProviderDetail:
+      description: The adapter identifier matches identifier. Instrument count is the size of the returned list.
       allOf:
-        - $ref: "#/components/schemas/Provider"
+        - $ref: "#/components/schemas/ProviderRuntime"
         - type: object
           properties:
             instruments:
@@ -1167,6 +3584,7 @@ components:
                 $ref: "#/components/schemas/Instrument"
             adapter:
               $ref: "#/components/schemas/AdapterMetadata"
+          required: [instruments, adapter]
     ProvidersResponse:
       type: object
       properties:
@@ -1177,6 +3595,7 @@ components:
       required: [providers]
     ProviderRequest:
       type: object
+      additionalProperties: false
       properties:
         name:
           type: string
@@ -1191,12 +3610,19 @@ components:
           required: [identifier, config]
         enabled:
           type: boolean
+          default: true
+          description: Request asynchronous startup after persisting the settings. Omission requests startup; pass false for settings only.
+        clearCredentials:
+          type: boolean
+          default: false
+          description: On update, discard existing credentials before applying this request.
       required: [name, adapter]
     ProviderSymbols:
       type: object
       properties:
         symbols:
           type: array
+          minItems: 1
           items:
             type: string
       required: [symbols]
@@ -1224,11 +3650,9 @@ components:
                 type: string
               type:
                 type: string
-              default:
-                nullable: true
+              default: {}
               description:
                 type: string
-                nullable: true
               required:
                 type: boolean
             required: [name, type, required]
@@ -1244,6 +3668,7 @@ components:
     LambdaStrategySpec:
       type: object
       properties:
+        contract: { type: integer, minimum: 1, maximum: 2147483647, description: "Expected script API. Saved pins carry the resolved version. An older backup pin without a contract requires API 1." }
         identifier:
           type: string
         selector:
@@ -1272,7 +3697,6 @@ components:
           type: string
         instances:
           type: array
-          nullable: true
           items:
             type: string
         count:
@@ -1280,30 +3704,61 @@ components:
         firstSeen:
           type: string
           format: date-time
-          nullable: true
         lastSeen:
           type: string
           format: date-time
-          nullable: true
         running:
           type: boolean
-      required: [strategy, hash, count]
+      required: [strategy, hash, instances, count, running]
+    ContextStatus:
+      type: object
+      properties:
+        contextState:
+          type: string
+          enum: [ready, restore_unverified, change_unverified]
+          description: >-
+            ready means no pending persistence uncertainty in this process, not proof of any past request.
+            restore_unverified leaves all dynamic definitions offline. change_unverified identifies
+            one or more unknown lifecycle results. Other connections, account reports and instances
+            may still run. Neither state accepts further configuration writes, context export or
+            transfer POSTs. Stop, emergency halt, local history and order checks remain available.
+        uncertainProviders:
+          type: array
+          items: { type: string, minLength: 1 }
+          description: Connection names with an unverified setting, route or lifecycle change.
+        uncertainInstances:
+          type: array
+          items: { type: string, minLength: 1 }
+          description: Instance IDs with unverified persistence. Do not infer the durable restart intent from memory.
+      required: [contextState]
+    ControlRevision:
+      allOf:
+        - $ref: "#/components/schemas/ContextStatus"
+        - type: object
+          properties:
+            revision: { type: string, minLength: 1 }
+          required: [revision]
     InstanceSummary:
       type: object
       properties:
+        originId: { type: string, format: uuid }
+        openOrders: { type: integer, minimum: 0, description: Includes unconfirmed commitments. }
+        pendingStop: { type: boolean }
         id:
           type: string
+        baseline:
+          type: boolean
+          description: Protected from dynamic context replacement.
+        dryRun:
+          type: boolean
         strategyIdentifier:
           type: string
         strategyTag:
           type: string
-          nullable: true
         strategyHash:
           type: string
-          nullable: true
         strategySelector:
           type: string
-          nullable: true
         providers:
           type: array
           items:
@@ -1317,10 +3772,9 @@ components:
         usage:
           allOf:
             - $ref: "#/components/schemas/ModuleRevisionUsage"
-          nullable: true
         links:
           $ref: "#/components/schemas/InstanceLinks"
-      required: [id, strategyIdentifier, providers, aggregatedSymbols, running]
+      required: [id, strategyIdentifier, strategySelector, strategyHash, providers, aggregatedSymbols, running, dryRun, baseline, pendingStop, openOrders, originId, links]
     InstanceSpec:
       type: object
       properties:
@@ -1330,18 +3784,38 @@ components:
           $ref: "#/components/schemas/LambdaStrategySpec"
         scope:
           type: object
+          minProperties: 1
           additionalProperties:
             $ref: "#/components/schemas/ProviderSymbols"
       required: [id, strategy, scope]
     InstanceSnapshotResponse:
+      description: A resolved instance with strategy contract, selector, hash and dry_run flag. Provider names and aggregated symbols match the scope. New owners start stopped.
       allOf:
         - $ref: "#/components/schemas/InstanceSpec"
         - type: object
           properties:
+            strategy:
+              type: object
+              properties:
+                selector: { type: string, minLength: 1 }
+                contract: { type: integer, minimum: 1, maximum: 2147483647 }
+                hash: { type: string, pattern: "^sha256:[0-9a-f]{64}$" }
+                config:
+                  type: object
+                  properties:
+                    dry_run: { type: boolean }
+                  required: [dry_run]
+                  additionalProperties: true
+              required: [selector, contract, hash, config]
             providers:
               type: array
               items:
                 type: string
+            baseline:
+              type: boolean
+            pendingStop: { type: boolean }
+            originId: { type: string, format: uuid }
+            openOrders: { type: integer, minimum: 0 }
             aggregatedSymbols:
               type: array
               items:
@@ -1351,10 +3825,9 @@ components:
             usage:
               allOf:
                 - $ref: "#/components/schemas/ModuleRevisionUsage"
-              nullable: true
             links:
               $ref: "#/components/schemas/InstanceLinks"
-          required: [providers, aggregatedSymbols, running, links]
+          required: [strategy, providers, aggregatedSymbols, running, baseline, pendingStop, openOrders, originId, links]
     InstancesResponse:
       type: object
       properties:
@@ -1365,11 +3838,11 @@ components:
       required: [instances]
     InstanceActionResponse:
       type: object
+      additionalProperties: false
+      description: Success for this ID and requested action at the time of processing. Read back the current state after any change.
       properties:
-        id:
-          type: string
-        status:
-          type: string
+        id: { type: string, minLength: 1 }
+        status: { type: string, enum: [ok] }
         action:
           type: string
           enum: [start, stop]
@@ -1377,6 +3850,10 @@ components:
     OrderRecord:
       type: object
       properties:
+        originId: { type: string, format: uuid, description: Immutable execution owner. Absent for unlinked historical records. }
+        retiredAt: { type: integer, format: int64, description: Original owner retirement in UTC Unix milliseconds. }
+        strategy: { type: string }
+        strategyHash: { type: string }
         id:
           type: string
         provider:
@@ -1395,27 +3872,33 @@ components:
           type: string
         price:
           type: string
-          nullable: true
         state:
           type: string
         externalReference:
           type: string
-          nullable: true
         placedAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
         metadata:
           type: object
           additionalProperties: true
         acknowledgedAt:
           type: integer
-          nullable: true
+          format: int64
+          description: Unix time in milliseconds.
         completedAt:
           type: integer
-          nullable: true
+          format: int64
+          description: Unix time in milliseconds.
         createdAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
         updatedAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
       required:
         [
           id,
@@ -1440,10 +3923,14 @@ components:
             $ref: "#/components/schemas/OrderRecord"
         count:
           type: integer
+          description: Number of records returned, not the total history.
+          minimum: 0
+          maximum: 500
       required: [orders, count]
     ExecutionRecord:
       type: object
       properties:
+        originId: { type: string, format: uuid }
         orderId:
           type: string
         provider:
@@ -1458,20 +3945,21 @@ components:
           type: string
         fee:
           type: string
-          nullable: true
         feeAsset:
           type: string
-          nullable: true
         liquidity:
           type: string
-          nullable: true
         tradedAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
         metadata:
           type: object
           additionalProperties: true
         createdAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
       required:
         [
           orderId,
@@ -1492,6 +3980,9 @@ components:
             $ref: "#/components/schemas/ExecutionRecord"
         count:
           type: integer
+          description: Number of records returned, not the total history.
+          minimum: 0
+          maximum: 500
       required: [executions, count]
     BalanceRecord:
       type: object
@@ -1506,13 +3997,19 @@ components:
           type: string
         snapshotAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
         metadata:
           type: object
           additionalProperties: true
         createdAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
         updatedAt:
           type: integer
+          format: int64
+          description: Unix time in milliseconds.
       required:
         [provider, asset, total, available, snapshotAt, createdAt, updatedAt]
     BalanceHistoryResponse:
@@ -1524,6 +4021,9 @@ components:
             $ref: "#/components/schemas/BalanceRecord"
         count:
           type: integer
+          description: Number of records returned, not the total history.
+          minimum: 0
+          maximum: 500
       required: [balances, count]
     StrategyModuleUsageResponse:
       type: object
@@ -1545,18 +4045,22 @@ components:
         offset:
           type: integer
         limit:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
       required: [selector, strategy, hash, usage, instances, total, offset]
     StrategyRegistryExport:
       type: object
       properties:
+        registryRevision:
+          type: string
+          minLength: 1
+          description: Opaque version of the staged manifest, independent of usage and the gateway configuration revision.
         registry:
           type: object
           additionalProperties:
             type: object
             required: [tags, hashes]
             properties:
+              owner: { $ref: "#/components/schemas/StrategyGitOrigin" }
               tags:
                 type: object
                 additionalProperties:
@@ -1570,29 +4074,155 @@ components:
                       type: string
                     path:
                       type: string
-                  required: [tag, path]
+                    origin: { $ref: "#/components/schemas/StrategyOrigin" }
+                    contract: { type: integer, minimum: 1 }
+                  required: [origin, contract, tag, path]
         usage:
           type: array
           items:
             $ref: "#/components/schemas/ModuleRevisionUsage"
-      required: [registry, usage]
-    RiskConfig:
+      required: [registryRevision, registry, usage]
+    RiskDenial:
+      type: object
+      description: >-
+        Most recent rejected signal in this process, with UTC Unix milliseconds. Does not indicate the current state of trading.
+      properties:
+        originId: { type: string, format: uuid, description: Order owner at the time of this signal. }
+        at: { type: integer, format: int64 }
+        instance: { type: string }
+        provider: { type: string }
+        symbol: { type: string }
+        category: { type: string }
+        reason: { type: string }
+      required: [originId, at, instance, provider, symbol, category, reason]
+    HaltRequest:
+      additionalProperties: false
       type: object
       properties:
+        confirm: { type: boolean, const: true }
+      required: [confirm]
+    ResumeRequest:
+      additionalProperties: false
+      type: object
+      properties:
+        confirm: { type: boolean, const: true }
+        revision: { type: string }
+      required: [confirm, revision]
+    ReconcileRequest:
+      additionalProperties: false
+      type: object
+      properties:
+        confirm: { type: boolean, const: true }
+        provider: { type: string }
+        revision: { type: string, description: Reviewed provider credential generation. }
+      required: [confirm, provider, revision]
+    OrderCheck:
+      type: object
+      properties:
+        provider: { type: string }
+        symbol: { type: string }
+        clientOrderId: { type: string }
+        state: { type: string }
+        issue: { type: string, enum: [lookup_unverified, account_unverified, projection_unverified] }
+      required: [provider, symbol, clientOrderId, state]
+    Reconciliation:
+      type: object
+      properties:
+        revision: { type: string }
+        checked: { type: integer, format: int64 }
+        provider: { type: string }
+        unresolved: { type: integer }
+        orders: { type: array, items: { $ref: "#/components/schemas/OrderCheck" } }
+      required: [provider, revision, checked, unresolved, orders]
+    OrderLimit:
+      additionalProperties: false
+      type: object
+      description: >-
+        Unique alias and canonical symbol. At least one positive decimal; empty disables that bound. Base quantity and native quote notional only.
+      properties:
+        provider: { type: string }
+        symbol: { type: string }
+        maxQuantity: { type: string }
+        maxNotional: { type: string }
+      required: [provider, symbol, maxQuantity, maxNotional]
+    PreTrade:
+      additionalProperties: false
+      type: object
+      description: >-
+        Empty durations disable the individual time caps. Other values use positive Go durations. Current market, subscription, funds and venue constraints remain mandatory.
+      properties:
+        maxSignalAge: { type: string }
+        maxPriceAge: { type: string }
+        maxBalanceAge: { type: string }
+        maxThrottleWait: { type: string }
+        orders: { type: array, items: { $ref: "#/components/schemas/OrderLimit" } }
+      required: [maxSignalAge, maxPriceAge, maxBalanceAge, maxThrottleWait, orders]
+    RiskState:
+      type: object
+      description: >-
+        Effective state at the time of the check. Pending projections take precedence over a cooldown;
+        a durable halt or an unavailable store may mask them. Only cooldown includes cooldownUntil.
+        Reaching that time on a client is not evidence that the gate has reopened.
+      properties:
+        cause: { type: string, enum: [active, manual, automatic, interrupted, cooldown, unavailable, projecting] }
+        revision: { type: string }
+        reservations: { type: integer, minimum: 0 }
+        unconfirmed: { type: integer, minimum: 0 }
+        pendingProjections: { type: integer, minimum: 0 }
+        lastDenial: { $ref: "#/components/schemas/RiskDenial" }
+        halted:
+          type: boolean
+          description: Whether order submission is currently blocked.
+        circuitBreakerOpen: { type: boolean }
+        breachCount: { type: integer, minimum: 0 }
+        cooldownUntil: { type: string, format: date-time }
+      required: [halted, circuitBreakerOpen, breachCount, cause, revision, reservations, unconfirmed, pendingProjections]
+    RiskSnapshot:
+      type: object
+      properties:
+        manualControl: { type: boolean, description: Gateway authentication is configured. A valid bearer is still required. }
+        limits:
+          $ref: "#/components/schemas/RiskConfig"
+        state:
+          $ref: "#/components/schemas/RiskState"
+      required: [limits, state, manualControl]
+    RiskUpdateResponse:
+      allOf:
+        - $ref: "#/components/schemas/RiskSnapshot"
+        - type: object
+          properties:
+            status: { type: string, const: updated }
+          required: [status]
+    RiskConfig:
+      type: object
+      description: Counts are safe integers. Preserve decimal-text limits as strings; do not convert numeric underflow to a zero setting.
+      additionalProperties: false
+      properties:
+        preTrade:
+          $ref: "#/components/schemas/PreTrade"
         maxPositionSize:
           type: string
         maxNotionalValue:
           type: string
         notionalCurrency:
           type: string
+          description: Label only. The gateway compares quantity times the original market price without currency conversion.
         orderThrottle:
-          type: integer
+          type: number
+          maximum: 9007199254740991
+          exclusiveMinimum: 0
         orderBurst:
           type: integer
+          maximum: 9007199254740991
+          minimum: 1
         maxConcurrentOrders:
           type: integer
+          maximum: 9007199254740991
+          minimum: 0
         priceBandPercent:
           type: number
+          maximum: 9007199254740991
+          minimum: 0
         allowedOrderTypes:
           type: array
           items:
@@ -1601,18 +4231,26 @@ components:
           type: boolean
         maxRiskBreaches:
           type: integer
+          maximum: 9007199254740991
+          minimum: 0
         circuitBreaker:
           type: object
+          additionalProperties: false
           properties:
             enabled:
               type: boolean
             threshold:
-              type: number
+              type: integer
+              maximum: 9007199254740991
+              minimum: 0
+              description: Must be positive when the circuit breaker is enabled.
             cooldown:
               type: string
+              description: Go duration; must be positive when the circuit breaker is enabled.
           required: [enabled, threshold, cooldown]
       required:
         [
+          preTrade,
           maxPositionSize,
           maxNotionalValue,
           notionalCurrency,
@@ -1625,14 +4263,26 @@ components:
           maxRiskBreaches,
           circuitBreaker,
         ]
+    ProviderBackup:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1 }
+        adapter: { type: string, minLength: 1 }
+        config:
+          type: object
+          additionalProperties: true
+          description: Sanitized provider configuration, including its nested adapter settings.
+      required: [name, adapter, config]
     ContextBackupPayload:
       type: object
+      description: Provider names and instance IDs are each unique under Unicode simple case folding. References use the exact spelling.
+      additionalProperties: false
       properties:
         providers:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: "#/components/schemas/ProviderBackup"
         lambdas:
           type: array
           items:
@@ -1640,18 +4290,868 @@ components:
         risk:
           $ref: "#/components/schemas/RiskConfig"
       required: [providers, lambdas, risk]
+    RestoreRejected:
+      type: object
+      description: A verified rejection. context_resume_failed means at least one previously running instance did not restart.
+      properties:
+        status: { type: string, enum: [error] }
+        error: { type: string, enum: [context_not_applied, context_resume_failed] }
+        message: { type: string, minLength: 1 }
+      required: [status, error, message]
+      additionalProperties: false
     RestoreContextResponse:
       type: object
+      additionalProperties: false
+      description: Only HTTP 200 with this receipt confirms application at that instant. Do not infer the current running state or resubmit on an ambiguous response.
       properties:
         status:
           type: string
+          enum: [restored]
       required: [status]
+    StrategyDiagnostic:
+      type: object
+      properties:
+        stage: { type: string, enum: [compile, execute, validation] }
+        message: { type: string }
+        line: { type: integer }
+        column: { type: integer }
+        hint: { type: string }
+      required: [stage, message]
     ApiErrorPayload:
       type: object
       properties:
+        status: { type: string }
+        message: { type: string }
+        diagnostics:
+          type: array
+          items:
+            $ref: "#/components/schemas/StrategyDiagnostic"
         error:
           type: string
         details:
           type: object
           additionalProperties: true
       required: [error]
+    MarketScope:
+      type: object
+      description: >-
+        OKX segments SPOT, MARGIN, SWAP, FUTURES, OPTION (family required) and EVENTS (series as family). Binance SPOT, UM, CM or OPTION.
+      properties:
+        venue: { type: string }
+        segment: { type: string }
+        family: { type: string }
+      required: [venue, segment]
+    MarketFamilies:
+      type: object
+      properties:
+        families: { type: array, items: { type: string } }
+      required: [families]
+    DiscoveryResult:
+      type: object
+      properties:
+        count: { type: integer }
+      required: [count]
+    MarketTickBand:
+      type: object
+      properties:
+        minPx: { type: string }
+        maxPx: { type: string }
+        tickSz: { type: string }
+      required: [minPx, maxPx, tickSz]
+    MarketInstrument:
+      type: object
+      description: >-
+        The key is venue:segment:nativeId. State and terms come from the last discovery that listed this instrument, not a reconstruction of past filter changes. The model describes sandbox support only.
+      properties:
+        venue: { type: string }
+        segment: { type: string }
+        family: { type: string }
+        key: { type: string }
+        nativeId: { type: string }
+        category: { type: string }
+        state: { type: string }
+        listed: { type: boolean }
+        observedAt:
+          type: integer
+          format: int64
+          description: Start of the most recent successful catalog check in UTC milliseconds, including absence. Use this version for simulation reviews.
+        retainedTermsAt:
+          type: integer
+          format: int64
+          minimum: 1
+          description: For a delisted instrument only, start of the last check that supplied the stored terms, in UTC milliseconds. Absent if unknown. For listed instruments use observedAt.
+        listedAt: { type: integer, format: int64 }
+        continuousAt: { type: integer, format: int64 }
+        expires: { type: integer, format: int64 }
+        base: { type: string }
+        quote: { type: string }
+        settle: { type: string }
+        contractType: { type: string }
+        face: { type: string }
+        faceCurrency: { type: string }
+        multiplier: { type: string }
+        strike: { type: string }
+        option: { type: string }
+        rule: { type: string }
+        assetClass: { type: string }
+        tick: { type: string }
+        step: { type: string }
+        minimum: { type: string }
+        maximum: { type: string }
+        marketMinimum: { type: string }
+        marketMaximum: { type: string }
+        marketStep: { type: string }
+        minPrice: { type: string }
+        maxPrice: { type: string }
+        minNotional: { type: string }
+        maxNotional: { type: string }
+        marketCapUsdt: { type: string }
+        maxLimitUsd: { type: string }
+        maxMarketUsd: { type: string }
+        minMarketNotional: { type: string }
+        maxMarketNotional: { type: string }
+        bidUpper: { type: string }
+        bidLower: { type: string }
+        askUpper: { type: string }
+        askLower: { type: string }
+        bandMinutes: { type: integer }
+        notionalMinutes: { type: integer }
+        maxOrders: { type: integer }
+        orderTypes: { type: array, items: { type: string } }
+        tickBands: { type: array, items: { $ref: "#/components/schemas/MarketTickBand" } }
+        feeds: { type: array, items: { type: string } }
+        model: { type: string, enum: [spot, future, longOption, quotes] }
+      required: [venue, segment, key, nativeId, category, state, listed, observedAt, feeds, model]
+    MarketListing:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/MarketInstrument" } }
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Matching instruments before pagination, even if the offset is past the last item.
+      required: [items, total]
+    MarketQuote:
+      type: object
+      description: >-
+        Public snapshot only. Optional exchange time, mandatory local receipt time in UTC milliseconds. A missing side has no available quote.
+      properties:
+        key: { type: string }
+        time: { type: integer, format: int64 }
+        received: { type: integer, format: int64 }
+        bid: { type: string }
+        ask: { type: string }
+        bidSize: { type: string }
+        askSize: { type: string }
+      required: [key, received]
+    MarketSeries:
+      type: object
+      properties:
+        key: { type: string }
+        feed: { type: string }
+      required: [key, feed]
+    MarketSpan:
+      type: object
+      properties:
+        from: { type: integer, format: int64 }
+        to: { type: integer, format: int64 }
+      required: [from, to]
+    MarketWindow:
+      type: object
+      description: >-
+        Unix milliseconds [from,to). Minute feeds use the opening time aligned to UTC minutes. Only completed bars are eligible, and become visible at the end of the minute.
+      properties:
+        key: { type: string }
+        feed: { type: string }
+        from: { type: integer, format: int64 }
+        to: { type: integer, format: int64 }
+      required: [key, feed, from, to]
+    MarketCursor:
+      type: object
+      properties:
+        time: { type: integer, format: int64 }
+        sequence: { type: string }
+      required: [time, sequence]
+    MarketPoint:
+      type: object
+      description: >-
+        UTC ms with sequence as an exact decimal string. Price means close for 1m and mark1m, realized rate for funding, index price for delivery. Quantity is in the native feed unit.
+      properties:
+        time: { type: integer, format: int64 }
+        sequence: { type: string }
+        received: { type: integer, format: int64 }
+        origin: { type: string }
+        price: { type: string }
+        quantity: { type: string }
+        side: { type: string }
+        open: { type: string }
+        high: { type: string }
+        low: { type: string }
+        firstId: { type: string }
+        lastId: { type: string }
+      required: [time, sequence, received, origin, price]
+    MarketSlice:
+      type: object
+      description: >-
+        Gaps describe unverified intervals for the requested window, not just this page. Supply both cursor fields for the next page.
+      properties:
+        key: { type: string }
+        feed: { type: string }
+        from: { type: integer, format: int64 }
+        to: { type: integer, format: int64 }
+        items: { type: array, items: { $ref: "#/components/schemas/MarketPoint" } }
+        gaps: { type: array, items: { $ref: "#/components/schemas/MarketSpan" } }
+        next: { $ref: "#/components/schemas/MarketCursor" }
+      required: [key, feed, from, to, items, gaps]
+    MarketSummary:
+      type: object
+      properties:
+        key: { type: string }
+        feed: { type: string }
+        first: { type: integer, format: int64 }
+        last: { type: integer, format: int64 }
+        count: { type: integer, format: int64 }
+      required: [key, feed, first, last, count]
+    MarketInventory:
+      type: object
+      description: >-
+        Storage bytes are for the complete local archive, including indexes, even when filtering the series list.
+      properties:
+        series: { type: array, items: { $ref: "#/components/schemas/MarketSummary" } }
+        bytes: { type: integer, format: int64 }
+      required: [series, bytes]
+    PublicFeedState:
+      type: string
+      enum: [connecting, listening, streaming, reconnecting, repairing]
+      description: >-
+        Public transport phase while following a paper feed. Listening means that the
+        raw channel is open (OKX subscription acknowledged or Binance raw WS connected)
+        but no new trade has advanced this connection. Streaming does not mean the
+        simulation can match orders. Absent once capture ends.
+    MarketJob:
+      type: object
+      description: >-
+        Timestamps in UTC milliseconds. Live windows use zero for both unbounded endpoints. Receiving a job is not evidence that data has arrived. A supplied launchId is echoed in this receipt and in the in-memory task list. For a simulation, finished with state save_unverified means computation ended but durable storage could not be confirmed. Read the original simulation ID before any new launch.
+      properties:
+        id: { type: string, format: uuid }
+        launchId: { type: string, format: uuid }
+        kind: { type: string }
+        window: { $ref: "#/components/schemas/MarketWindow" }
+        started: { type: integer, format: int64 }
+        updated: { type: integer, format: int64 }
+        finished: { type: integer, format: int64 }
+        state:
+          type: string
+          description: >-
+            Workers begin queued. The task list exposes active simulation execution status,
+            not transport readiness. Saving is in progress but no longer cancellable.
+            A recorder can be listening before a new observation advances the watermark.
+        feedState:
+          $ref: "#/components/schemas/PublicFeedState"
+        received:
+          type: integer
+          format: int64
+          description: For collection tasks, observations processed, including duplicates, late trades and REST repairs.
+        written:
+          type: integer
+          format: int64
+          description: Newly inserted observations confirmed by storage, excluding duplicates.
+        pages:
+          type: integer
+          description: Processed REST pages and live frames.
+        reconnects: { type: integer }
+        repairs: { type: integer }
+        gaps:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/MarketSpan" }
+          description: >-
+            Null until checked or when verification is unavailable. History reports the unverified
+            intervals in the requested window at completion, failure or stop, not the download plan.
+            Recording reports the last check of pending repairs only; an empty queue is not proof
+            of full coverage. For simulations see the separate simulation report for session gaps.
+        latest: { $ref: "#/components/schemas/MarketPoint" }
+        message: { type: string }
+      required: [id, kind, window, started, updated, state, received, written, pages, reconnects, repairs, gaps]
+    MarketJobs:
+      type: object
+      properties:
+        jobs: { type: array, items: { $ref: "#/components/schemas/MarketJob" } }
+      required: [jobs]
+    TaskStop:
+      type: object
+      properties:
+        status: { type: string }
+      required: [status]
+    SimulationParameters:
+      type: object
+      description: >-
+        Exact decimal strings. Fees and per-side price adjustments in basis points. Participation is a percent of observed print volume. Leverage is 1 on spot and long options. Max age gates paper matching.
+      properties:
+        cash: { type: string }
+        base: { type: string }
+        makerBps: { type: string }
+        takerBps: { type: string }
+        halfSpreadBps: { type: string }
+        slippageBps: { type: string }
+        participationPct: { type: string }
+        maintenanceBps: { type: string }
+        settlementBps: { type: string }
+        dataLatencyMs: { type: integer, format: int64 }
+        orderLatencyMs: { type: integer, format: int64 }
+        maxAgeMs: { type: integer, format: int64, minimum: 1, maximum: 9007199254740991 }
+        leverage: { type: integer }
+      required: [cash, base, makerBps, takerBps, halfSpreadBps, slippageBps, participationPct, maintenanceBps, settlementBps, dataLatencyMs, orderLatencyMs, maxAgeMs, leverage]
+    SimulationRequest:
+      type: object
+      description: >-
+        One isolated book, one public instrument and one active JS revision. No provider, account, credential keys or dry_run allowed. Use zero endpoints for paper.
+      properties:
+        window: { $ref: "#/components/schemas/MarketWindow" }
+        selector: { type: string }
+        contract: { type: integer, minimum: 1, maximum: 2147483647, description: "Expected script API when submitting. New reports include its resolved value. Repeat older reports without this field using API 1." }
+        config: { type: object, additionalProperties: true }
+        seed: { type: integer, format: int32 }
+        parameters: { $ref: "#/components/schemas/SimulationParameters" }
+      required: [window, selector, config, seed, parameters]
+    SimulationSubmission:
+      description: Bind the submission to the observedAt returned by GET /markets/instrument. Include contract from the selected revision. Rediscovery or a mismatched script API requires a new review, otherwise 409.
+      allOf:
+        - $ref: "#/components/schemas/SimulationRequest"
+        - type: object
+          properties:
+            observedAt: { type: integer, format: int64, minimum: 1 }
+          required: [observedAt]
+    SimulationHeader:
+      type: object
+      description: >-
+        Started and finished are wall time. First, last and observations refer only to consumed public trades or bar closes. Separate mark, funding or settlement events on result.curve can value the account after last. A final bar at its close boundary uses any funding at that instant; individual trades use the exclusive end. During settling, paper trading has ended and the final exchange value is pending. During settling and saving, finished is absent and the report is provisional. Only a stored final report has a finished time. No equity is a verified exchange balance.
+      properties:
+        id: { type: string }
+        mode: { type: string, enum: [paper, backtest] }
+        key: { type: string }
+        feed: { type: string }
+        strategy: { type: string }
+        hash: { type: string }
+        tag: { type: string }
+        state: { type: string }
+        feedState:
+          $ref: "#/components/schemas/PublicFeedState"
+        started: { type: integer, format: int64 }
+        finished: { type: integer, format: int64 }
+        first: { type: integer, format: int64 }
+        last: { type: integer, format: int64 }
+        observations: { type: integer }
+        orders: { type: integer }
+        fills: { type: integer }
+        currency: { type: string }
+        equity: { type: string }
+        pnl: { type: string }
+        maxDrawdownPct: { type: string }
+      required: [id, mode, key, feed, strategy, hash, tag, state, started, observations, orders, fills, currency, equity, pnl, maxDrawdownPct]
+    SimulationIndex:
+      type: object
+      description: Both counts describe the full selection, including when a page is empty.
+      properties:
+        runs: { type: array, items: { $ref: "#/components/schemas/SimulationHeader" } }
+        total: { type: integer, minimum: 0 }
+        active: { type: integer, minimum: 0 }
+      required: [runs, total, active]
+    SimulationIntent:
+      type: object
+      description: >-
+        Spot base units or number of contracts. expireAt is an optional local cancellation timer in UTC ms, not an exchange order type. Omitted or zero means no timer. Supply a positive time for an explicit deadline; the simulation rejects a nonzero deadline at or before acceptance.
+      properties:
+        side: { type: string, enum: [BUY, SELL] }
+        type: { type: string, enum: [MARKET, LIMIT, POST_ONLY] }
+        quantity: { type: string }
+        price: { type: string }
+        tif: { type: string, enum: [GTC, IOC, FOK] }
+        expireAt: { type: integer, format: int64, description: "Local expiry in UTC milliseconds. A later cancellation arriving at the same instant cannot preempt expiry." }
+      required: [side, type, quantity]
+    SimulationQueued:
+      type: object
+      description: >-
+        The action entered the local latency queue. Consult the run for acceptance, rejection and fills.
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [queued] }
+      required: [id, status]
+    SimulationOrder:
+      type: object
+      properties:
+        side: { type: string }
+        type: { type: string }
+        quantity: { type: string }
+        price: { type: string }
+        tif: { type: string }
+        expireAt: { type: integer, format: int64 }
+        id: { type: string }
+        sent: { type: integer, format: int64 }
+        due: { type: integer, format: int64 }
+        accepted: { type: integer, format: int64 }
+        completed: { type: integer, format: int64 }
+        cancelAt: { type: integer, format: int64, description: Arrival of the cancellation request in UTC ms. It may be later than completion. }
+        state: { type: string }
+        reason: { type: string }
+        filled: { type: string }
+        average: { type: string, description: "Cumulative execution price weighted by base volume. Inverse contracts use the harmonic mean weighted by contract count from event-book/5 onward." }
+      required: [side, type, quantity, id, sent, due, state, filled]
+    SimulationFill:
+      type: object
+      description: >-
+        Use (time, sequence) within the same simulation to join to a market sample. An individual fill fee is denominated in feeAsset.
+      properties:
+        time: { type: integer, format: int64 }
+        id: { type: string }
+        orderId: { type: string }
+        sequence: { type: string }
+        side: { type: string }
+        price: { type: string }
+        quantity: { type: string }
+        liquidity: { type: string }
+        fee: { type: string }
+        feeAsset: { type: string }
+      required: [time, id, orderId, sequence, side, price, quantity, liquidity, fee, feeAsset]
+    SimulationBalance:
+      type: object
+      description: >-
+        All amounts except position and heldUnits are in the quote or settlement asset.
+        Entry is in the market price unit. Fees are valued at execution, funding is signed
+        and P&L is net. From event-book/7, P&L uses the accumulated cost of the open
+        position, not the rounded entry. Report fields are rounded independently to at
+        most 24 fractional digits. Free is equity less holds and initial margin for
+        futures; a negative amount is a shortfall, not an available credit line.
+      properties:
+        cash: { type: string }
+        free: { type: string }
+        frozen: { type: string }
+        position: { type: string }
+        heldUnits: { type: string }
+        entry: { type: string }
+        margin: { type: string }
+        maintenance: { type: string }
+        equity: { type: string }
+        pnl: { type: string }
+        realized: { type: string }
+        unrealized: { type: string }
+        fees: { type: string }
+        funding: { type: string }
+      required: [cash, free, frozen, position, heldUnits, entry, margin, maintenance, equity, pnl, realized, unrealized, fees, funding]
+    SimulationMovement:
+      description: >-
+        Balances immediately after the event. CANCEL_REJECTED with reason already_closed
+        records a late cancellation request; it does not reverse a fill or trigger a cancellation callback.
+        Funding balances use signed settlement amounts, not rates. Terminal kinds from event-book/6 onward:
+        delivery for a futures position, exercise for an in-the-money long option even when the
+        amount rounds to zero, expired_otm for no positive intrinsic value, expired_flat for
+        expiration without a position. A missing amount is not a zero settlement.
+      type: object
+      properties:
+        time: { type: integer, format: int64 }
+        kind: { type: string }
+        orderId: { type: string }
+        fillId: { type: string }
+        amount: { type: string }
+        reason: { type: string }
+        balance: { $ref: "#/components/schemas/SimulationBalance" }
+      required: [time, kind, balance]
+    SimulationSample:
+      type: object
+      description: >-
+        Ordered by availability in UTC ms. Only market samples carry trade prices and observed volume. Drawdown is percent below peak equity, not a return.
+      properties:
+        kind: { type: string, enum: [market, mark, funding, settlement] }
+        time: { type: integer, format: int64 }
+        sequence: { type: string }
+        price: { type: string }
+        volume: { type: string }
+        mark: { type: string }
+        equity: { type: string }
+        position: { type: string }
+        pnl: { type: string }
+        realized: { type: string }
+        fees: { type: string }
+        funding: { type: string }
+        drawdownPct: { type: string }
+      required: [kind, time, sequence, mark, equity, position, pnl, realized, fees, funding, drawdownPct]
+    SimulationResult:
+      type: object
+      properties:
+        orders: { type: array, items: { $ref: "#/components/schemas/SimulationOrder" } }
+        fills: { type: array, items: { $ref: "#/components/schemas/SimulationFill" } }
+        account: { type: array, items: { $ref: "#/components/schemas/SimulationMovement" } }
+        curve: { type: array, items: { $ref: "#/components/schemas/SimulationSample" } }
+        balance: { $ref: "#/components/schemas/SimulationBalance" }
+        currency: { type: string }
+        initialEquity: { type: string }
+        maxDrawdownPct: { type: string }
+        halted: { type: string }
+      required: [orders, fills, account, curve, balance, currency, initialEquity, maxDrawdownPct]
+    SimulationReport:
+      type: object
+      description: >-
+        The input hash fingerprints observations consumed, excluding local receipt time. References contain realized funding rates (fractions) for perpetuals or a final settlement index (quote currency) for dated contracts and options. The net settlement amount is in the account ledger in header.currency. Gaps suspend matching. Logs retain the first 200 entries; logCount includes subsequent entries.
+      properties:
+        header: { $ref: "#/components/schemas/SimulationHeader" }
+        modelVersion: { type: string, description: "Matching, scheduling and accounting model in the stored run." }
+        inputHash: { type: string }
+        instrument: { $ref: "#/components/schemas/MarketInstrument" }
+        request: { $ref: "#/components/schemas/SimulationRequest" }
+        result: { $ref: "#/components/schemas/SimulationResult" }
+        gaps: { type: array, items: { $ref: "#/components/schemas/MarketSpan" } }
+        references: { type: array, items: { $ref: "#/components/schemas/MarketPoint" } }
+        logs: { type: array, items: { type: string } }
+        logCount: { type: integer }
+        message: { type: string }
+      required: [header, modelVersion, inputHash, instrument, request, result, gaps, references, logs, logCount]
+    TransferStatus:
+      type: object
+      description: >-
+        Enabled requires explicit gateway configuration and a bearer token even in dev. History is access-controlled independently of write availability.
+      properties:
+        enabled: { type: boolean }
+        history: { type: boolean }
+      required: [enabled, history]
+    TransferCheck:
+      type: object
+      additionalProperties: false
+      properties:
+        scope: { type: string, enum: [local, exchange] }
+      required: [scope]
+    TransferImpact:
+      type: object
+      properties:
+        providers:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+        transfers:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              provider: { type: string }
+              venue: { type: string }
+              account: { type: string, description: Masked account reference. }
+              from: { type: string }
+              to: { type: string }
+              asset: { type: string }
+              amount: { type: string }
+              state: { type: string, enum: [unknown, pending] }
+              reviewKey:
+                type: string
+                pattern: '^[a-f0-9]{64}$'
+                description: Acknowledges one existing hold at this control revision; not a transfer confirmation.
+            required: [id, provider, venue, account, from, to, asset, amount, state, reviewKey]
+      required: [providers, transfers]
+    TransferProvider:
+      type: object
+      properties:
+        provider: { type: string }
+      required: [provider]
+    TransferDependency:
+      type: object
+      description: >-
+        Instances attached to known same-key local aliases. Other API keys or clients are outside this scope. The immutable origin is part of the approval.
+      properties:
+        originId: { type: string, format: uuid }
+        provider: { type: string }
+        id: { type: string }
+        running: { type: boolean }
+        dryRun: { type: boolean }
+      required: [provider, id, originId, running, dryRun]
+    TransferRoute:
+      type: object
+      description: >-
+        One direct internal move between two wallets on the same exchange and same account.
+      properties:
+        from: { type: string }
+        to: { type: string }
+      required: [from, to]
+    TransferProfile:
+      type: object
+      description: >-
+        Signals are not instrument-level permissions. Only the returned direct routes can be reviewed. No permission is inferred from public market data.
+      properties:
+        provider: { type: string }
+        venue: { type: string }
+        mode: { type: string }
+        account: { type: string }
+        dependents: { type: array, items: { $ref: "#/components/schemas/TransferDependency" } }
+        spotPermission: { type: string, enum: [unknown, granted, denied, conditional] }
+        transferPermission: { type: string, enum: [unknown, granted, denied, conditional] }
+        wallets: { type: array, items: { type: string } }
+        routes: { type: array, items: { $ref: "#/components/schemas/TransferRoute" } }
+      required: [provider, venue, mode, account, dependents, spotPermission, transferPermission, wallets, routes]
+    TransferIntent:
+      type: object
+      description: >-
+        Use a positive plain decimal string; never send an address, external payee or API credentials.
+      properties:
+        provider: { type: string }
+        from: { type: string }
+        to: { type: string }
+        asset: { type: string }
+        amount: { type: string }
+      required: [provider, from, to, asset, amount]
+    TransferReview:
+      type: object
+      description: >-
+        Valid for two minutes and bound to the returned instruction, account, observed available balance and local dependencies. Keep it in memory only. Preview is not a reservation.
+      properties:
+        id: { type: string }
+        provider: { type: string }
+        from: { type: string }
+        to: { type: string }
+        asset: { type: string }
+        amount: { type: string }
+        venue: { type: string }
+        mode: { type: string }
+        account: { type: string }
+        dependents: { type: array, items: { $ref: "#/components/schemas/TransferDependency" } }
+        available: { type: string }
+        basis: { type: string }
+        checked: { type: integer, format: int64 }
+        expires: { type: integer, format: int64 }
+        proof: { type: string }
+      required: [id, provider, from, to, asset, amount, venue, mode, account, dependents, available, basis, checked, expires, proof]
+    TransferConfirmation:
+      type: object
+      description: >-
+        Send the complete unchanged review only after explicit confirmation. The review ID is the local idempotency key.
+      properties:
+        review: { $ref: "#/components/schemas/TransferReview" }
+        confirm: { type: boolean, enum: [true] }
+      required: [review, confirm]
+    TransferRecord:
+      type: object
+      description: >-
+        A response is not a receipt of success. The instruction, reviewed terms and
+        requested time are immutable. Never combine two different sets of terms under
+        one ID. A terminal result cannot regress. Keep the ID when pending or unknown
+        and check the same record; never retry the transfer with a new ID.
+      properties:
+        id: { type: string }
+        provider: { type: string }
+        from: { type: string }
+        to: { type: string }
+        asset: { type: string }
+        amount: { type: string }
+        venue: { type: string }
+        mode: { type: string }
+        account: { type: string }
+        dependents: { type: array, items: { $ref: "#/components/schemas/TransferDependency" } }
+        available: { type: string }
+        basis: { type: string }
+        checked: { type: integer, format: int64 }
+        expires: { type: integer, format: int64 }
+        state: { type: string, enum: [unknown, pending, succeeded, failed] }
+        code: { type: string }
+        venueId: { type: string }
+        requested: { type: integer, format: int64 }
+        updated: { type: integer, format: int64 }
+        journalVersion:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+          description: >-
+            Monotonically increasing decimal integer per request ID. Compare as an integer,
+            not by update time or as a floating point number. For result_not_persisted it is
+            the last known local version, not confirmation of the provisional outcome.
+      required: [id, provider, from, to, asset, amount, venue, mode, account, dependents, available, basis, checked, expires, state, requested, updated, journalVersion]
+    TransferIndex:
+      type: object
+      properties:
+        transfers: { type: array, items: { $ref: "#/components/schemas/TransferRecord" } }
+        offset: { type: integer, minimum: 0 }
+        more: { type: boolean }
+      required: [transfers, offset, more]
+    OrderJournal:
+      type: object
+      properties:
+        orders: { type: array, items: { $ref: "#/components/schemas/OrderRecord" } }
+        offset: { type: integer }
+        more: { type: boolean }
+      required: [orders, offset, more]
+    ExecutionJournal:
+      type: object
+      properties:
+        executions: { type: array, items: { $ref: "#/components/schemas/ExecutionRecord" } }
+        offset: { type: integer }
+        more: { type: boolean }
+      required: [executions, offset, more]
+    StrategyGitOrigin:
+      type: object
+      description: >-
+        Original publisher at registration. Public module and registry reads omit repositoryUrl; this remains available to authenticated operators even after removing a subscription.
+      properties:
+        kind: { type: string, const: git }
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1 }
+        repositoryUrl: { type: string, minLength: 1 }
+        ref: { type: string, minLength: 1 }
+        commit: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
+      required: [kind, id, name, ref, commit]
+    StrategySource:
+      type: object
+      description: >-
+        Name, commit and syncedAt (UTC Unix milliseconds) describe the last successful snapshot. An error advances syncRevision but retains those values. No initial sync is implied.
+      properties:
+        kind: { type: string, const: git }
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1 }
+        repositoryUrl: { type: string, minLength: 1 }
+        ref: { type: string, minLength: 1 }
+        commit: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
+        syncedAt: { type: integer, format: int64, minimum: 0 }
+        syncRevision: { type: integer, format: int64, minimum: 0 }
+        syncError: { type: string, minLength: 1 }
+      required: [kind, id, repositoryUrl, ref, syncRevision]
+    ScriptContracts:
+      type: array
+      description: Exact script API versions available on this gateway. Version 2 adds explicit price-grid quotes. The list is not an implicit version range.
+      items: { type: integer, minimum: 1, maximum: 2147483647 }
+      uniqueItems: true
+      minItems: 1
+    StrategySources:
+      type: object
+      properties:
+        sources: { type: array, items: { $ref: "#/components/schemas/StrategySource" } }
+        contracts: { $ref: "#/components/schemas/ScriptContracts" }
+      required: [sources, contracts]
+    SourceSubscription:
+      type: object
+      additionalProperties: false
+      description: >-
+        Use HTTPS without credentials, SSH, user@host:path or absolute file:///. Do not include passwords, query strings or fragments. Omit ref for HEAD. A short branch or tag must resolve uniquely; a commit must be a full Git object ID.
+      properties:
+        repositoryUrl: { type: string, minLength: 1 }
+        ref: { type: string, minLength: 1 }
+      required: [repositoryUrl]
+    SourceSync:
+      type: object
+      additionalProperties: false
+      properties:
+        syncRevision: { type: integer, format: int64, minimum: 0 }
+      required: [syncRevision]
+    SourceSyncFailure:
+      type: object
+      properties:
+        status: { type: string, const: error }
+        error: { type: string, minLength: 1 }
+        source: { $ref: "#/components/schemas/StrategySource" }
+      required: [status, error, source]
+    SourceSelection:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1 }
+        hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      required: [name, hash]
+    SourceOffer:
+      type: object
+      description: >-
+        Aliases belong to the source. latestHash, if present, is the committed gateway alias, not a loaded runtime pin. A conflict names the other publisher that owns this strategy.
+      properties:
+        name: { type: string, minLength: 1 }
+        hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        tag: { type: string, minLength: 1 }
+        contract: { type: integer, minimum: 1, maximum: 2147483647 }
+        aliases: { type: array, items: { type: string } }
+        compatible: { type: boolean, description: Requires an available contract and no change to the contract of an existing content pin. }
+        registered: { type: boolean }
+        registeredContract: { type: integer, minimum: 1, maximum: 2147483647, description: Present only for an already registered hash. Its script API cannot change in place. }
+        requiresClaim: { type: boolean, description: Registration will reserve the name for this Git publisher. }
+        aliasTargets: { type: object, additionalProperties: { type: string }, description: Current gateway mappings for the aliases offered by this revision. }
+        latestHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        conflict: { $ref: "#/components/schemas/StrategyGitOrigin" }
+      required: [name, hash, tag, contract, aliases, compatible, registered, requiresClaim, aliasTargets]
+    SourceSnapshot:
+      type: object
+      properties:
+        source: { $ref: "#/components/schemas/StrategySource" }
+        contracts: { $ref: "#/components/schemas/ScriptContracts" }
+        registryRevision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revisions: { type: array, items: { $ref: "#/components/schemas/SourceOffer" } }
+      required: [source, contracts, registryRevision, revisions]
+    SourceRegistration:
+      type: object
+      additionalProperties: false
+      description: >-
+        Commit, syncRevision and registryRevision come from the reviewed snapshot. For a new name include the source latest. Existing latest aliases never move unless listed in moveLatest and reviewed.
+      properties:
+        commit: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
+        syncRevision: { type: integer, format: int64, minimum: 0 }
+        registryRevision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revisions: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/SourceSelection" } }
+        moveLatest: { type: array, items: { type: string } }
+      required: [commit, syncRevision, registryRevision, revisions]
+    SourceConfirmation:
+      type: object
+      additionalProperties: false
+      description: >-
+        Submit the reviewed selection and key with its original X-Meltica-Revision. The result is staged; instance selection and runtime loading are separate operations.
+      properties:
+        commit: { type: string, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$' }
+        syncRevision: { type: integer, format: int64, minimum: 0 }
+        registryRevision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revisions: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/SourceSelection" } }
+        moveLatest: { type: array, items: { type: string } }
+        key: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      required: [commit, syncRevision, registryRevision, revisions, key]
+    SourceAliasChange:
+      type: object
+      properties:
+        name: { type: string, minLength: 1 }
+        tag: { type: string, minLength: 1 }
+        previous: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      required: [name, tag, hash]
+    SourceImpact:
+      type: object
+      description: >-
+        Definition following a changed alias. Equal hashes can mean restoring a removed alias that would otherwise stop the instance on refresh.
+      properties:
+        id: { type: string, minLength: 1 }
+        originId: { type: string, format: uuid }
+        selector: { type: string, minLength: 1 }
+        hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        running: { type: boolean }
+        dryRun: { type: boolean }
+        nextHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      required: [id, originId, selector, hash, running, dryRun, nextHash]
+    SourceRevisionChange:
+      type: object
+      properties:
+        name: { type: string, minLength: 1 }
+        hash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        tag: { type: string, minLength: 1 }
+        origin: { $ref: "#/components/schemas/StrategyOrigin" }
+        contract: { type: integer, minimum: 1, maximum: 2147483647 }
+        added: { type: boolean }
+      required: [name, hash, tag, origin, contract, added]
+    SourceReview:
+      type: object
+      description: >-
+        Claims are first-time name reservations for this publisher, even for an already local hash. Aliases lists actual changes; kept lists conflicts that stay at previous. This review does not execute source JavaScript.
+      properties:
+        key: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        controlRevision: { type: string, minLength: 1 }
+        source: { $ref: "#/components/schemas/StrategySource" }
+        registryRevision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        nextRegistryRevision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revisions: { type: array, items: { $ref: "#/components/schemas/SourceRevisionChange" } }
+        claims: { type: array, items: { type: string } }
+        aliases: { type: array, items: { $ref: "#/components/schemas/SourceAliasChange" } }
+        kept: { type: array, items: { $ref: "#/components/schemas/SourceAliasChange" } }
+        affected: { type: array, items: { $ref: "#/components/schemas/SourceImpact" } }
+      required: [key, controlRevision, source, registryRevision, nextRegistryRevision, revisions, claims, aliases, kept, affected]
+    StrategyOrigin:
+      oneOf:
+        - type: object
+          properties:
+            kind: { type: string, const: local }
+          required: [kind]
+        - $ref: "#/components/schemas/StrategyGitOrigin"

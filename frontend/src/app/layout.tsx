@@ -1,50 +1,78 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
-import "./globals.css";
-import { Nav } from "@/components/nav";
-import { ClientProviders } from "@/components/providers/client-providers";
-import { ThemeScript } from "@/components/ui/theme-script";
-import { BackgroundCanvas } from "@/components/ui/background-canvas";
+import type { Metadata, Viewport } from 'next';
+import localFont from 'next/font/local';
+import { requestLocale } from './request-locale';
+import { LocaleProvider } from '@/components/providers/locale-provider';
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
+import { ContextAvailability } from '@/components/context-status';
+import { Nav } from '@/components/nav';
+import { ClientProviders } from '@/components/providers/client-providers';
+import { ThemeScript } from '@/components/ui/theme-script';
+import './globals.css';
+
+const mona = localFont({
+  src: '../../node_modules/@fontsource-variable/mona-sans/files/mona-sans-latin-standard-normal.woff2',
+  variable: '--mona',
+  weight: '200 900',
+  display: 'swap',
+});
+const geist = localFont({
+  src: '../../node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2',
+  variable: '--geist-mono',
+  weight: '100 900',
+  display: 'swap',
 });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+export async function generateMetadata(): Promise<Metadata> {
+  const { t } = await requestLocale();
+  return {
+    title: { template: '%s · Meltica', default: 'Meltica · ' + t('Trading operations') },
+    description: t(
+      'Inspect running strategies, review risk limits and manage gateway connections.',
+    ),
+    robots: { index: false, follow: false },
+    other: { 'page-type': 'software', 'site-kind': 'software', 'text-scale': 'scale' },
+  };
+}
 
-export const metadata: Metadata = {
-  title: "Meltica Control - Trading Strategy Management",
-  description: "Control plane for Meltica trading gateway",
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  colorScheme: 'light dark',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#f2f2f2' },
+    { media: '(prefers-color-scheme: dark)', color: '#111111' },
+  ],
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  const { locale, t } = await requestLocale();
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html
+      lang={locale}
+      data-type="software"
+      data-radius="sharp"
+      data-buttons="solid"
+      className={`${mona.variable} ${geist.variable}`}
+      suppressHydrationWarning
+    >
       <head>
         <ThemeScript />
       </head>
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} relative min-h-screen bg-background antialiased`}
-      >
-        <ClientProviders>
-          <BackgroundCanvas interactive className="fixed inset-0 -z-10 rounded-none" />
-          <div className="relative z-0 flex min-h-screen flex-col bg-background/40 dark:bg-background/80 backdrop-blur-sm">
-            <Nav />
-            <main className="relative z-10 w-full px-4 py-6 md:px-6">
-              <div className="mx-auto w-full max-w-6xl">
-                {children}
-              </div>
-            </main>
-          </div>
-        </ClientProviders>
+      <body>
+        <LocaleProvider initial={locale}>
+          <ClientProviders>
+            <div className="workspace">
+              <Nav />
+              <main id="work" tabIndex={-1}>
+                <noscript>
+                  {t('Enable JavaScript to read the gateway and manage trading strategies.')}
+                </noscript>
+                <ContextAvailability>{children}</ContextAvailability>
+              </main>
+            </div>
+          </ClientProviders>
+        </LocaleProvider>
       </body>
     </html>
   );

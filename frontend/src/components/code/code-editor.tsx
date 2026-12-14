@@ -1,110 +1,166 @@
 'use client';
+import { useHydrated } from '@/lib/hooks/use-hydrated';
+import { Search } from 'lucide-react';
+import { catchError } from 'next/error';
+import { useLocale } from '@/components/providers/locale-provider';
 
-import {
-  forwardRef,
-  useMemo,
-  type AriaAttributes,
-} from 'react';
-import CodeMirror from '@uiw/react-codemirror';
-import { githubDark, githubLight } from '@uiw/codemirror-themes-all';
-import { javascript } from '@codemirror/lang-javascript';
-import { json } from '@codemirror/lang-json';
-import { EditorView, keymap } from '@codemirror/view';
+import { useEffect, useId, useRef, useState, type ComponentType, type Ref } from 'react';
+import { Button } from '@/components/ui/button';
+import { CheckField } from '../fields';
 
-import { useTheme } from '@/components/ui/theme-provider';
-import { cn } from '@/lib/utils';
-
-export type CodeEditorLanguage = 'javascript' | 'json' | 'text';
-
-export interface CodeEditorProps extends AriaAttributes {
-  id?: string;
+export interface CodeEditorProps {
+  label: string;
   value: string;
-  onChange?: (next: string) => void;
-  language?: CodeEditorLanguage;
+  language: 'javascript' | 'json';
+  onChange?: (text: string) => void;
   readOnly?: boolean;
-  className?: string;
-  editorClassName?: string;
-  height?: string | number;
   onSubmitShortcut?: () => void;
-  wrapLines?: boolean;
-  allowHorizontalScroll?: boolean;
-  autoFocus?: boolean;
-  placeholder?: string;
+  error?: string;
+  height?: string;
 }
 
-export const CodeEditor = forwardRef<HTMLDivElement, CodeEditorProps>(function CodeEditor(
-  props,
-  ref,
-) {
+export type EditorActions = { find: () => void };
+export type EditorSurface = CodeEditorProps & {
+  actions: Ref<EditorActions>;
+  wrap: boolean;
+  editorId: string;
+  labelId: string;
+  height: string;
+};
+
+// A loaded enhancement can still fail while constructing its extensions.
+// Keep the value and the surrounding review outside that failure boundary.
+const EditorBoundary = catchError(({ input }: { input: CodeEditorProps }) => (
+  <EditorPanel {...input} failed />
+));
+
+export function CodeEditor(props: CodeEditorProps) {
+  return (
+    <EditorBoundary input={props}>
+      <EditorPanel {...props} />
+    </EditorBoundary>
+  );
+}
+
+function EditorPanel({ failed = false, ...props }: CodeEditorProps & { failed?: boolean }) {
+  const { t, label: message } = useLocale();
+
+  const ready = useHydrated();
+  const id = useId();
+  const actions = useRef<EditorActions>(null);
+  const [Editor, setEditor] = useState<ComponentType<EditorSurface>>();
+  const [unavailable, setUnavailable] = useState(failed);
+  const [plain, setPlain] = useState(false);
+  const [wrap, setWrap] = useState(true);
   const {
     value,
+    label,
+    readOnly,
+    error,
     onChange,
-    language = 'javascript',
-    readOnly = false,
-    className,
-    editorClassName,
-    height = '18rem',
     onSubmitShortcut,
-    wrapLines,
-    allowHorizontalScroll,
-    autoFocus,
-    id,
-    placeholder,
-    ...ariaProps
+    height = 'clamp(14rem,40dvh,34rem)',
   } = props;
-  const { resolvedTheme } = useTheme();
-
-  const shouldWrap = wrapLines ?? !allowHorizontalScroll;
-
-  const extensions = useMemo(() => {
-    const list = [];
-    if (language === 'json') {
-      list.push(json());
-    } else if (language === 'javascript') {
-      list.push(javascript({ jsx: true, typescript: true }));
-    }
-    if (shouldWrap) {
-      list.push(EditorView.lineWrapping);
-    }
-    if (onSubmitShortcut) {
-      list.push(
-        keymap.of([
-          {
-            key: 'Mod-Enter',
-            run: () => {
-              onSubmitShortcut();
-              return true;
-            },
-          },
-        ]),
-      );
-    }
-    return list;
-  }, [language, onSubmitShortcut, shouldWrap]);
-
-  const resolvedHeight = typeof height === 'number' ? `${height}px` : height;
+  const labelId = id + '-label';
+  useEffect(() => {
+    if (failed) return;
+    let active = true;
+    void import('./enhanced').then(
+      ({ Enhanced }) => {
+        if (active) setEditor(() => Enhanced);
+      },
+      () => {
+        if (active) setUnavailable(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [failed]);
 
   return (
-    <div ref={ref} className={cn('rounded-md border bg-background', className)}>
-      <CodeMirror
-        id={id}
-        value={value}
-        onChange={(next) => onChange?.(next)}
-        height={resolvedHeight}
-        theme={resolvedTheme === 'dark' ? githubDark : githubLight}
-        extensions={extensions}
-        editable={!readOnly}
-        className={editorClassName}
-        basicSetup={{
-          lineNumbers: true,
-          foldGutter: true,
-          highlightActiveLine: true,
-          highlightActiveLineGutter: true,
+    <div className="stack-sm">
+      <div className="between">
+        <span className="field-label" id={labelId}>
+          {label}
+        </span>
+        <div className="cluster">
+          <CheckField label={t('Wrap lines')} checked={wrap} onChange={() => setWrap(!wrap)} />
+          {Editor && !plain && (
+            <Button
+              variant="outline"
+              size="icon"
+              title={t('Find in document')}
+              aria-label={t('Find in document')}
+              onClick={() => actions.current?.find()}
+            >
+              <Search aria-hidden />
+            </Button>
+          )}
+          {Editor && (
+            <Button variant="outline" size="sm" onClick={() => setPlain(!plain)}>
+              {plain ? t('Use code editor') : t('Use plain text')}
+            </Button>
+          )}
+        </div>
+      </div>
+      {unavailable && (
+        <p role="status" className="hint">
+          {t('Code highlighting unavailable. Plain text is still available.')}
+        </p>
+      )}
+      <div
+        className="code-surface"
+        aria-invalid={!!error}
+        onKeyDownCapture={(e) => {
+          if (
+            onSubmitShortcut &&
+            !readOnly &&
+            e.target instanceof HTMLElement &&
+            e.target.id === id &&
+            !e.nativeEvent.isComposing &&
+            (e.metaKey || e.ctrlKey) &&
+            e.key === 'Enter'
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            onSubmitShortcut();
+          }
         }}
-        autoFocus={autoFocus}
-        placeholder={placeholder}
-        {...ariaProps}
-      />
+      >
+        {Editor && !plain ? (
+          <Editor
+            {...props}
+            actions={actions}
+            height={height}
+            editorId={id}
+            labelId={labelId}
+            wrap={wrap}
+          />
+        ) : (
+          <textarea
+            disabled={!ready && !readOnly}
+            value={value}
+            id={id}
+            wrap={wrap ? 'soft' : 'off'}
+            readOnly={readOnly}
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="none"
+            style={{ height }}
+            aria-labelledby={labelId}
+            aria-invalid={!!error}
+            aria-describedby={error ? id + '-error' : undefined}
+            onFocus={() => setPlain(true)}
+            onChange={(event) => onChange?.(event.target.value)}
+          />
+        )}
+      </div>
+      {error && (
+        <p className="field-error" role="alert" id={id + '-error'}>
+          {message(error)}
+        </p>
+      )}
     </div>
   );
-});
+}

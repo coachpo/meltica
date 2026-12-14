@@ -1,0 +1,452 @@
+export const controls = {
+  'Snapshot copied': '已复制快照',
+  'Snapshot download requested': '已请求下载快照',
+  'Export failed': '导出失败',
+  'Refresh snapshot': '刷新快照',
+  'Current context': '当前上下文',
+  'Context restored': '上下文已恢复',
+  'Dynamic providers and instances were stopped at restore time. Check their current state, credentials and order mode before starting them.':
+    '恢复时已停止动态连接和实例。启动前请核对当前状态、凭据与下单模式。',
+  'Review connections': '核对连接',
+  'Review instances': '核对实例',
+  'Save the current context': '备份当前上下文',
+  'Export dynamic providers, strategy instances and the current risk limits as JSON.':
+    '将动态连接、策略实例和当前风险限制导出为 JSON。',
+  'This snapshot exceeds 1 MiB and cannot be restored in one request. Keep the export for review.':
+    '快照超过 1 MiB，无法通过一次请求恢复。仍可导出以供核对。',
+  'Download JSON': '下载 JSON',
+  'Copy snapshot': '复制快照',
+  'View JSON': '查看 JSON',
+  'Reading a fresh snapshot…': '正在读取最新快照…',
+  'Excludes credentials, gateway-managed resources, module source, orders, executions and balances.':
+    '不包含凭据、由网关配置管理的资源、模块源码、订单、成交和余额。',
+  'Context snapshot': '上下文快照',
+  'Exported JSON': '导出的 JSON',
+  'Backup file loaded': '已加载备份文件',
+  'Import failed': '导入失败',
+  'Validation failed': '校验失败',
+  'Restore a backup': '从备份恢复',
+  'Review a complete replacement before applying it. The sanitized request must fit within 1 MiB.':
+    '请在应用前核对完整替换内容。移除敏感字段后的请求不得超过 1 MiB。',
+  'Import JSON file': '导入 JSON 文件',
+  'Loaded {file}': '已加载 {file}',
+  'Backup JSON': '备份 JSON',
+  '{count} characters': '{count} 个字符',
+  'Clear document': '清空文档',
+  'Cannot compare with the current context': '无法与当前上下文比较',
+  'Checking context…': '正在核对上下文…',
+  'Validate backup': '校验备份',
+  'Review context replacement': '核对上下文替换',
+  'The gateway will replace all dynamic resources and apply the imported risk limits. This is not a merge.':
+    '网关将替换所有动态资源并应用导入的风险限制，不会合并配置。',
+  'Refresh comparison': '刷新比较',
+  'Review restore': '确认恢复内容',
+  'Wait for these connections to finish starting, then refresh the comparison.':
+    '请等待以下连接完成启动，再刷新比较。',
+  'Missing providers': '缺少连接',
+  'Live order mode on next start': '下次启动将实盘下单',
+  'Empty replacement': '替换内容为空',
+  'All dynamic providers and instances will be removed.': '将移除全部动态连接和实例。',
+  'Existing credentials carry over only for the same provider name and adapter. The gateway checks adapters, revision pins and database dependencies when you submit.':
+    '仅在连接名称和适配器均未变化时保留原凭据。提交后，网关会检查适配器、固定的策略版本和数据库依赖。',
+  'Risk changes': '风险限制变更',
+  'Review sanitized definitions': '查看已移除敏感字段的定义',
+  'Proposed context': '将要应用的上下文',
+  'Replace gateway context': '替换网关上下文',
+  'Replace context': '替换上下文',
+  'Restored resources stay stopped.': '恢复的资源将保持停止状态。',
+  'Open orders are not canceled. Save the current context first if you need to restore it later.':
+    '未成交订单不会自动撤销。如果以后需要还原到当前状态，请先备份。',
+  'This replaces every dynamic definition. The imported limits also apply to gateway-managed instances.':
+    '将替换所有动态配置。导入的风险限制也适用于网关配置的实例。',
+  'The sanitized document exceeds the 1 MiB gateway limit.':
+    '移除敏感字段后的文档仍超过网关的 1 MiB 限制。',
+  'Clipboard API unavailable. Download the JSON file instead.':
+    '无法使用剪贴板，请下载 JSON 文件。',
+  'Dynamic providers': '动态连接',
+  'Dynamic instances': '动态实例',
+  Included: '已包含',
+  'Request size': '请求大小',
+  '{count} bytes': '{count} 字节',
+  'The context changed. Cancel and refresh the comparison before you restore.':
+    '上下文已变化。请取消此次操作，刷新比较后再恢复。',
+  'Choose a JSON file.': '请选择 JSON 文件。',
+  'Reading {file}…': '正在读取 {file}…',
+  'The replacement file was not loaded. Edit the existing document or choose another file to continue.':
+    '未加载替换文件。请编辑现有文档或重新选择文件后再继续。',
+  'File loaded. Sensitive settings have been removed.': '文件已加载，已移除敏感字段。',
+  'Document structure verified. Sensitive settings have been removed.':
+    '文档结构校验通过，已移除敏感字段。',
+  'Providers to stop': '将停止的连接',
+  'Instances to stop': '将停止的实例',
+  'Remove providers': '将移除的连接',
+  'Remove instances': '将移除的实例',
+  'Change adapters': '将更换适配器的连接',
+  'Install stopped providers': '恢复后停止的连接',
+  'Install stopped instances': '恢复后停止的实例',
+  'Paste JSON or choose a file.': '请粘贴 JSON 或选择文件。',
+  'Invalid JSON. Check commas, quotes and closing brackets.':
+    'JSON 格式无效。请检查逗号、引号和括号。',
+  'A number cannot be represented safely. Check the numeric fields.':
+    '数字超出安全表示范围，请检查数值字段。',
+  'Duplicate JSON property on line {line}. Keep one value for each property.':
+    '第 {line} 行出现重复的 JSON 属性。每个属性只能保留一个值。',
+  'Duplicate resource name.': '资源名称重复。',
+  Document: '文档',
+  'Cannot read this document.': '无法读取此文档。',
+  'Invalid field or type': '字段或类型无效',
+  'Edit limits': '编辑限制',
+  'Risk controls': '风险控制',
+  'Recorded breaches': '已记录违规',
+  'Kill switch triggered': '紧急停机已触发',
+  'New orders are blocked. Editing limits does not reset a halt or cancel open orders.':
+    '当前已阻止提交新订单。修改限制不会解除停机，也不会撤销未成交订单。',
+  'Configured limits': '已配置的限制',
+  'These values apply to every instance in this gateway. Restarting reloads the gateway configuration.':
+    '这些值适用于本网关中的所有实例。重启时会重新加载网关配置。',
+  'Edit risk limits': '编辑风险限制',
+  'Fields marked * are required. Changes apply to the current gateway process.':
+    '标有 * 的字段为必填项。更改适用于当前网关进程。',
+  'Cannot apply these limits': '无法应用这些限制',
+  'Add type': '添加类型',
+  'No changes to apply.': '没有可应用的更改。',
+  'Review risk changes': '核对风险限制变更',
+  'Apply limits': '应用限制',
+  'Apply these changes to all instances now. This resets rate allowances, but an active halt stays in place.':
+    '将立即为所有实例应用这些更改。速率额度会重置，当前的停机状态仍会保留。',
+  'Restore failed': '恢复失败',
+  'Unable to restore context backup.': '无法恢复上下文备份。',
+  'Risk limits applied': '风险限制已应用',
+  'The current gateway accepted your changes.': '当前网关已接受更改。',
+  'Save failed': '保存失败',
+  'Unable to update risk limits.': '无法更新风险限制。',
+  'Market exposure': '市场敞口',
+  'Applies per symbol across providers. Notional uses the original market price, with no currency conversion.':
+    '对所有连接中的同一标的合并检查。名义金额使用市场原价，不做币种换算。',
+  'Max position size': '持仓数量上限',
+  'Absolute units per symbol': '每个标的持仓数量的绝对值',
+  'Max notional value': '名义金额上限',
+  'Quantity × price': '数量 × 价格',
+  'Notional currency': '名义金额币种',
+  'Label only': '仅作标签',
+  'Price band (%)': '价格偏离范围（%）',
+  '0 disables the band': '设为 0 则停用价格偏离检查',
+  'Order submission': '订单提交',
+  'The rate and burst limits apply to the gateway and each provider–symbol pair.':
+    '速率和突发限制同时适用于整个网关和每个连接下的每个标的。',
+  'Orders per second': '每秒订单数',
+  'Positive rate': '必须大于 0',
+  'Burst capacity': '突发容量',
+  'Orders per burst': '单次突发可提交的订单数',
+  'Concurrent orders': '并发订单数',
+  'Per symbol; 0 means no cap': '按标的限制；0 表示不设上限',
+  'Allowed order types': '允许的订单类型',
+  'An empty list permits all types': '留空则允许所有类型',
+  'Automatic stops': '自动停机',
+  'The kill switch can also halt orders immediately after a fill breaches exposure limits.':
+    '如果成交后敞口超过限制，紧急停机功能也可以立即阻止下单。',
+  'Halt on a qualifying breach': '发生符合条件的违规时停止下单',
+  'Kill threshold': '紧急停机阈值',
+  '0 disables the count trigger': '设为 0 则停用按违规次数触发的停机',
+  'Pause orders until cooldown ends': '暂停下单，直到冷却结束',
+  'Breaker threshold': '熔断阈值',
+  'Breaches before a pause': '触发暂停的违规次数',
+  Cooldown: '冷却时间',
+  'Duration such as 30s or 1m30s': '时长，例如 30s 或 1m30s',
+  'All types': '不限类型',
+  '0 (no cap)': '0（不设上限）',
+  '0 (off)': '0（已停用）',
+  'Enter a rate greater than 0.': '请输入大于 0 的速率。',
+  'Enter a percentage of 0 or greater.': '请输入非负百分比。',
+  'Enter a whole number greater than 0.': '请输入大于 0 的整数。',
+  'Enter a whole number of 0 or greater.': '请输入非负整数。',
+  'Enter a positive decimal number.': '请输入正十进制数。',
+  'Enter a duration such as 30s or 1m30s.': '请输入时长，例如 30s 或 1m30s。',
+  'Enter a positive breaker threshold.': '请输入大于 0 的熔断阈值。',
+  'Enter a positive cooldown.': '请输入大于 0 的冷却时间。',
+  'The gateway limits changed while you were editing. Reopen this form to review the current values.':
+    '编辑期间网关限制已变化。请重新打开表单，核对最新值。',
+  'Use Enter or a comma to add a type.': '按回车或输入逗号添加类型。',
+  'Remove {type}': '移除 {type}',
+  'Review the updated limits before saving.': '保存前请核对最新限制。',
+  'Order admission': '下单准入',
+  'Last check only': '仅为上次检查结果',
+  'The limits may have changed. Check the current values before starting a new review.':
+    '限制可能已经更改。请核对当前值，再重新发起审阅。',
+  'Current admission is unverified. The figures below are from the last check.':
+    '当前能否下单尚未核实。以下为上次检查结果。',
+  'These are the last known limits. Refresh before editing.':
+    '以下为上次读取的限制。请先刷新再编辑。',
+  'Admission is unverified. Close this review and check the gate.':
+    '下单状态尚未核实。请关闭确认窗口，重新核对。',
+  'A stop was requested. Check order admission now. Do not assume new orders are blocked.':
+    '已请求停单，但不能认定新单已被拦截。请立即核实下单状态。',
+  'New orders may already be possible. Check admission and the order journal before another review.':
+    '网关可能已经恢复下单。再次确认前，请核实下单状态和订单台账。',
+  'Stop request acknowledged': '网关已确认停单请求',
+  'Resume request acknowledged': '网关已确认恢复下单请求',
+  'Check the latest admission state. The receipt is not a current status.':
+    '请核对最新下单状态。请求回执不代表当前状态。',
+  'Manual halt': '手动停单',
+  'Automatic halt': '自动停单',
+  'Interrupted session or account handoff': '会话中断或回报未交接',
+  'Gate storage unavailable': '停单记录不可用',
+  'Waiting for ledger verification': '等待核实订单记账',
+  'New orders paused': '已暂停新单',
+  'Stop new orders': '停止新单',
+  'Resume orders': '恢复下单',
+  'Hold after cooldown': '冷却结束后继续停单',
+  'Keep new orders stopped': '保持停单',
+  'Lift this halt?': '解除此次停单？',
+  'Stop new spot orders?': '停止现货新单？',
+  'Stop all new live spot orders on this gateway, including orders waiting for a rate token. This stop persists across restarts.':
+    '停止此网关上的所有实盘现货新单，包括等待限流放行的订单。重启后保持停单。',
+  'Clear the latch and reset the breach counter. Running live strategies may place orders immediately if all checks pass.':
+    '解除停单并重置违规计数。所有检查通过后，正在运行的实盘策略可立即发单。',
+  'This does not cancel open orders, close positions or affect local simulations.':
+    '此操作不会撤销已有订单、平仓或影响本地仿真。',
+  'The halt changed. Close this review and check the new state.':
+    '停单状态已变化，请关闭确认窗口并核对最新状态。',
+  'Authentication must be configured on the gateway for manual controls and reconciliation.':
+    '使用手动停单、恢复及对账功能前，请先在网关配置身份验证。',
+  'Open reservations': '订单占用',
+  'Awaiting confirmation': '待确认订单',
+  'Unconfirmed projections': '待核实记账',
+  'Last denial in this process': '本次运行中最近一次拒单',
+  'A clear gate is not proof of trading permission. Each order still requires current feeds, verified funds and venue checks.':
+    '未停单不代表已获得交易权限。每笔订单仍须通过行情、回报、资金及交易所规则检查。',
+  'Reconcile orders and check balances before resuming.': '请先核对订单和余额，再恢复下单。',
+  'Verify the database and restart the gateway to recover the order gate.':
+    '请核实数据库状态并重启网关，重新加载停单记录。',
+  'Reconcile pending ledger updates before resuming.': '恢复前请先核对待记账的订单变动。',
+  'This is a temporary ledger block. Running strategies may send orders as soon as it clears.':
+    '待核实的账本更新会暂时阻止下单。核实后，运行中的策略可能立即下新单。',
+  'Order gate': '下单开关',
+  'Stop takes priority at breach {count}. The cooldown threshold cannot be reached first.':
+    '第 {count} 次违规将优先触发停单，冷却阈值不会先于停单生效。',
+  'Order reconciliation': '订单对账',
+  'Read order status': '查询订单状态',
+  Reconcile: '对账',
+  'Review open orders for {name}': '核对 {name} 的未决订单',
+  'Check the exchange and update local order history and reservations for this account across its connections. This check does not send or cancel orders.':
+    '向交易所查证，更新此账户在各连接上的本地订单记录和占用。对账操作本身不会下单或撤单。',
+  'Unresolved: {count}': '仍待核实：{count}',
+  'Order records checked: {count}': '已核对订单记录：{count}',
+  'No orders to reconcile for this account.': '此账户没有需要核对的订单。',
+  'Order status could not be verified': '无法核实订单状态',
+  'Account identity changed or unavailable': '账户身份已变化或不可用',
+  'Ledger update not confirmed': '尚未确认订单记账',
+  'Order stream': '订单回报流',
+  'Not ready': '未就绪',
+  'Use a running spot connection with credentials to check orders, even during a halt.':
+    '通过已运行并配置凭据的现货连接核对订单，停单期间也可操作。',
+  'This check cannot lift a latched halt. If the last ledger block clears, running strategies may send new orders immediately.':
+    '对账不能解除已锁存的停单。若只剩账本待核实，核实后运行中的策略可能立即下新单。',
+  'A fill or rejection can trigger an automatic halt. If orders must stay blocked, confirm a halt first.':
+    '成交或拒单可能触发自动停单。如需持续阻止下单，请先确认已停单锁存。',
+  'risk: order gate changed; review its current state': '下单开关状态已变化，请重新核对。',
+  'risk: no latched halt to reset': '当前没有可解除的停单状态。',
+  'risk: order gate storage unavailable; restart and verify the gate':
+    '停单记录不可用，请重启后核实状态。',
+  'running spot provider required': '需要已运行的现货连接。',
+  'account identity unverified': '无法核实账户身份。',
+  'order reconciliation unavailable': '暂时无法核对订单。',
+  'unverified outgoing transfer or order for this wallet and asset':
+    '来源钱包的此币种有未确认的划出或订单，请核实后重试。',
+  'Age and wait limits': '时效与等待限制',
+  'Leave a duration empty to disable that time limit. Missing required data still blocks live orders.':
+    '时长留空表示不启用该时间限制。缺少必要数据仍会阻止实盘新单。',
+  'Signal age': '信号最大时长',
+  'Since the triggering event, including queued time': '从触发事件起算，包括排队时间',
+  'Price age': '价格最大时长',
+  'Reference and venue observations': '适用于参考价与交易所报价',
+  'Balance age': '余额最大时长',
+  'Since the account balance check started': '从开始查询账户余额时起算',
+  'Throttle wait': '限流最长等待',
+  'Combined global and symbol wait': '全局和标的限流的累计等待时间',
+  'Per-order caps': '单笔限制',
+  'Additional ceilings for one exact provider and symbol. Leave one amount empty to apply only the other. Venue rules still apply.':
+    '限制指定连接与标的的单笔下单量或金额。可将其中一项留空，交易所硬限制始终生效。',
+  'Add a cap': '添加单笔限制',
+  'No additional per-order caps.': '未设置额外单笔限制。',
+  'Quantity cap': '数量上限',
+  'Notional cap': '名义金额上限',
+  'In base currency': '单位为基础币',
+  'In the symbol’s quote currency': '单位为标的报价币',
+  'Cap {index}': '限制 {index}',
+  'Remove cap {index}': '删除限制 {index}',
+  'Use the exact provider name.': '使用准确的连接名称。',
+  'Use the gateway symbol, for example BTC-USDT.': '使用网关标的代码，例如 BTC-USDT。',
+  'Provider not in the current gateway. This cap applies only if that exact name is registered.':
+    '当前网关中没有此连接。仅在注册同名连接后才会适用该限制。',
+  'Symbol is not in this connection’s current instrument list.':
+    '此标的不在该连接当前的标的列表中。',
+  'Enter a quantity or a notional cap.': '请输入数量上限或名义金额上限。',
+  'Enter a positive duration or leave it empty.': '请填写正数时长或留空。',
+  'Use each provider and symbol pair only once.': '同一连接与标的只能设置一次。',
+  'Enter a positive number or leave it empty.': '请填写正数或留空。',
+  'Retry stop': '重试停止',
+  'Stop not confirmed': '停止未确认',
+  'The runtime has stopped, but cleanup or storage failed. Retry stop before starting again.':
+    '运行已停止，但清理或持久化失败。请先重试停止，再启动。',
+  'Manual controls': '手动控制',
+  Verification: '核实状态',
+  'Client order ID': '客户订单 ID',
+  'Stop status': '停止状态',
+  Direction: '方向',
+  'Gate restored': '已恢复下单',
+  'Live spot orders stopped': '已停止实盘现货新单',
+  'Only orders from this gateway are covered. No other client is stopped.':
+    '仅影响此网关发起的订单，不会停止其他客户端。',
+  'Review order activity': '查看订单记录',
+  Remove: '移除',
+  'Private stream subscribed': '已订阅私有回报',
+  'The execution stream is not ready for {names}. Live requests will be rejected until it is ready.':
+    '{names} 的订单回报流尚未就绪。就绪前会拒绝实盘订单。',
+  'No execution reports for {name}': '{name} 的订单回报流尚未就绪',
+  'Verify private subscriptions and credentials. Public quotes do not establish trading readiness.':
+    '请核实私有订阅和凭据。收到公开行情不代表可以交易。',
+  '{count} orders awaiting confirmation': '{count} 笔订单待确认',
+  'Review open orders by account. Do not resubmit an unconfirmed order.':
+    '请按账户核对未决订单，不要重新提交未确认的订单。',
+  'Retry stopping {name}': '重试停止 {name}',
+  'Retry incomplete stops before replacing the context.':
+    '替换上下文前，请先重试未确认的停止操作。',
+  'Pending stops': '停止未确认',
+  'Connections with stored credentials': '已存储凭据的连接',
+  'This revision changed. Review the refreshed settings before submitting.':
+    '所选版本已变化，请核对刷新后的配置再提交。',
+  'The provider configuration has changed. Check its current settings and credentials before starting.':
+    '连接配置已变化，请先核对当前设置与凭据再启动。',
+  'Order stream: {status}': '订单回报流：{status}',
+  'Do not reuse unconfirmed funds.': '请勿重复使用待确认的资金。',
+  'read the control revision before reviewing this change': '请在确认变更前读取网关版本。',
+  'gateway state changed; review this action again': '网关状态已变化，请重新核对此操作。',
+  'Review this action before submitting.': '请先核对此操作再提交。',
+  'Check orders': '核对订单',
+  'Limit orders only. 0 disables this band.': '仅适用于限价单。0 表示关闭价格带。',
+  'Totals are per symbol across providers, in native quote units without conversion. Market orders reserve the higher of the reference and observed execution estimate.':
+    '同一标的跨连接汇总，按原报价单位计算，不换汇。市价单按参考价与预计成交价中的较高者预占。',
+  'Native quote units · no conversion': '按原报价币计价，不换汇',
+  'Records follow the connection name, including any previous account. They are not current buying power.':
+    '记录按连接名称归类，可能包含旧账户的数据，不代表当前可动用资金。',
+  'This result belongs to an earlier connection or an unavailable snapshot. Check the account again.':
+    '此结果来自之前的连接配置，或当前状态已不可用。请重新对账。',
+  'Checked at': '核对时间',
+  'Configuration rejected': '配置未被接受',
+  'Order journal': '订单台账',
+  'Gateway orders and executions': '网关订单与成交',
+  'View order journal': '打开订单台账',
+  'Gateway orders only. Local simulations have separate ledgers.':
+    '这里只显示网关订单，本地仿真使用独立账本。',
+  'Configure gateway authentication to access the order journal.':
+    '请在网关配置身份验证后访问订单台账。',
+  'Enter a gateway token to view orders across current and archived strategies.':
+    '输入网关令牌，查看当前和已归档策略的订单。',
+  'configure gateway authentication before viewing the order journal':
+    '请在网关配置身份验证后访问订单台账。',
+  'Search order IDs, instances, strategies or symbols': '搜索订单编号、实例、策略或标的',
+  'All origins': '全部归属',
+  'Archived origins': '已归档归属',
+  Origin: '订单归属',
+  'Origin ID': '归属 ID',
+  'Original instance': '原始实例',
+  'Owner retired': '归属已归档',
+  'Active definition': '当前定义',
+  'Archived definition': '已归档定义',
+  'Unknown origin': '原始归属未知',
+  'This order stays with its original definition. Late executions update exposure and history, but do not reach the replacement strategy.':
+    '本单仍归原定义。迟到的成交会更新风险占用与历史记录，不会送给替代策略。',
+  'All orders': '全部订单',
+  'Open & unconfirmed': '未结及待确认',
+  'No gateway orders match these filters.': '没有符合条件的网关订单。',
+  'Select all orders to include completed and rejected requests.':
+    '选择全部订单可查看已完成和已拒绝的请求。',
+  'Clear origin filter': '清除归属筛选',
+  'Filter this origin': '按此归属筛选',
+  'Order not found': '未找到订单',
+  'No fills have been recorded for this order.': '此订单尚无成交记录。',
+  'Order and execution data': '订单与成交数据',
+  'An unconfirmed order may have reached the venue. Check its status before taking another action. Never resubmit it as a retry.':
+    '待确认的订单可能已到达交易所。请先核对状态，不要重新提交原指令。',
+  'Open order reconciliation': '前往订单对账',
+  '{count} orders are still open or unconfirmed. They stay with their original definition after removal or replacement. No orders will be canceled.':
+    '仍有 {count} 笔订单未结或待确认。删除或替换后，订单仍归原定义，不会自动撤单。',
+  'Instances with open orders': '有未结订单的实例',
+  'Orders from this definition': '此定义的订单',
+  'Order state': '订单状态',
+  'Original strategy': '原始策略',
+  'Filter orders': '筛选订单',
+  'More records': '更多记录',
+  'Showing {start}–{end}': '显示第 {start} 至 {end} 条',
+  'Show earlier records': '显示更早记录',
+  'Show later records': '显示更新记录',
+  'Life cycle': '生命周期',
+  'Local order ID': '本地订单 ID',
+  'Order submitted': '订单已提交',
+  'Submitted at': '提交时间',
+  Records: '记录',
+  'No matches': '没有匹配项',
+  'Clear filters': '清除筛选',
+  'Origin status': '归属状态',
+  'Active and archived': '当前及已归档',
+  'View order': '查看订单',
+  'Order type': '订单类型',
+  'Fill history': '成交历史',
+  'Order history': '订单历史',
+  'Gateway orders': '网关订单',
+  'Copy origin ID': '复制归属 ID',
+  'Copy order ID': '复制订单 ID',
+  'Running with live orders enabled: {count}': '运行中可实盘下单的实例：{count}',
+  'A change to the gate, strategies, instances or connections requires another review.':
+    '下单开关、策略、实例或连接有变更时，必须重新核对后才能恢复下单。',
+  'Set a gateway token before confirming.': '请先设置网关令牌，再确认操作。',
+  'Reconcile {count} pending ledger updates.': '请核对 {count} 笔待记账的订单变动。',
+  'Instance status not verified.': '当前实例状态尚未核实。',
+  'Open orders keep their owner and exposure. Deletion or a change of strategy, resolved hash or trading scope isolates late fills. After a settings-only edit, the same instance can still receive them when running.':
+    '未结订单保留原归属和风险占用。删除实例、换策略、更改生效版本或交易范围后，旧成交不会触发新策略。仅修改参数时，原实例运行后仍可收到这些回报。',
+  'A connection changed during editing. Reopen this editor and review the current provider settings.':
+    '编辑期间连接已变更。请重新打开编辑器，核对最新的连接设置。',
+  'Provider versions': '连接版本',
+  'Provider version': '连接版本',
+  'Connection changed since the last view. Review this version before resuming.':
+    '此连接与上次查看时不同。恢复下单前请核对此版本。',
+  'Current provider settings': '当前连接设置',
+  'Connection unavailable': '连接不可用',
+  'Saved credentials · private stream not ready': '凭据已保存 · 私有回报未就绪',
+  'This review is no longer valid. Close it and review the transfer again.':
+    '本次审阅已失效。请关闭后重新核对划转内容。',
+  'Check storage': '核实存储',
+  'Verify storage for {name}': '核实 {name} 的存储状态',
+  'The restart intent was not verified. Check the stored configuration before restarting the gateway.':
+    '无法核实重启后是否会自动启动。请在重启网关前核对数据库中的配置。',
+  'Configuration changes and transfers are paused. Close this review and check the gateway status.':
+    '配置变更和划转已暂停。请关闭此次审阅，检查网关状态。',
+  'Configuration write unverified': '配置写入结果尚未核实',
+  'Check the database before restarting the gateway. Do not repeat this change.':
+    '请先核对数据库，再重启网关。不要重复提交本次变更。',
+  'Configuration changes and transfers are paused. Other sessions can still run and receive account updates. You can stop them manually.':
+    '配置变更和划转已暂停。其他实例和连接仍可运行并接收账户回报，可手动停止。',
+  'Affected instances: {names}': '涉及的实例：{names}',
+  'Affected connections: {names}': '涉及的连接：{names}',
+  'configuration write outcome unverified; check the database before restarting the gateway':
+    '无法核实配置写入结果，请在重启网关前核对数据库。',
+  'Configuration changes are paused until the gateway state is verified.':
+    '核实网关状态前，配置变更已暂停。',
+  'Restore outcome unverified': '恢复结果尚未核实',
+  'Dynamic connections and instances are stopped. The settings shown may differ from the database. Configuration changes and new transfers are blocked.':
+    '动态连接和实例已停止。界面显示的配置可能与数据库不同。配置变更和新划转已暂停。',
+  'Do not retry the restore. Verify the database before restarting the gateway.':
+    '请勿重复恢复。请先核对数据库，再重启网关。',
+  'Check gateway again': '重新检查网关',
+  'Cannot verify the latest gateway state.': '无法核实网关最新状态。',
+  'context restore outcome unverified; check the database before restarting the gateway':
+    '上下文恢复结果尚未核实。请先核对数据库，再重启网关。',
+  'context persistence failed': '上下文保存失败，请核对原有实例的运行状态。',
+  'restore failed; at least one previous instance could not resume, verify stopped instances':
+    '恢复失败，至少有一个原实例未能重新启动。请核对已停止的实例。',
+  'No restore receipt': '未收到恢复回执',
+  'The change may already be in effect. Do not send it again. Read the current context and check the order journal before a new review.':
+    '变更可能已生效，请勿重复提交。请先读取当前上下文并核对订单台账，再重新审阅。',
+  'Could not refresh {name}. Trying again…': '{name}刷新失败，正在重试…',
+} as const;

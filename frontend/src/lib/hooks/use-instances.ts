@@ -1,6 +1,7 @@
 'use client';
+import { resourceLabel } from '@/lib/display';
+import type { ReviewedWrite } from '@/lib/api/control';
 
-import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createInstance,
@@ -16,42 +17,18 @@ import {
   type OrderHistoryFilters,
 } from '@/lib/api/instances';
 import { fetchProviderBalances } from '@/lib/api/providers';
-import type { InstanceActionResponse } from '@/lib/api/schemas';
+import { MissingOperationReceipt, isUnverifiedContext } from '@/lib/api/errors';
 import type {
   BalanceRecord,
   ExecutionHistoryResponse,
+  InstanceActionResponse,
   InstanceSnapshotResponse,
   InstanceSpec,
   InstanceSummary,
   OrderHistoryResponse,
 } from '@/lib/types';
-import { queryKeys } from './query-keys';
+import { invalidateRuntime, queryKeys } from './query-keys';
 import { useApiNotifications } from './use-api-notifications';
-
-function orderHistoryFiltersKey(filters?: OrderHistoryFilters) {
-  if (!filters) {
-    return undefined;
-  }
-  const normalizedState = filters.state?.length
-    ? [...filters.state].sort((a, b) => a.localeCompare(b))
-    : undefined;
-  return {
-    ...(filters.limit !== undefined ? { limit: filters.limit } : {}),
-    ...(filters.provider ? { provider: filters.provider } : {}),
-    ...(normalizedState ? { state: normalizedState } : {}),
-  } satisfies Record<string, unknown>;
-}
-
-function executionHistoryFiltersKey(filters?: ExecutionHistoryFilters) {
-  if (!filters) {
-    return undefined;
-  }
-  return {
-    ...(filters.limit !== undefined ? { limit: filters.limit } : {}),
-    ...(filters.provider ? { provider: filters.provider } : {}),
-    ...(filters.orderId ? { orderId: filters.orderId } : {}),
-  } satisfies Record<string, unknown>;
-}
 
 export function useInstancesQuery(enabled = true) {
   return useQuery<InstanceSummary[]>({
@@ -74,68 +51,41 @@ export function useInstanceQuery(id?: string, enabled = false) {
       return fetchInstance(id);
     },
     enabled: Boolean(id && enabled),
+    refetchInterval: 5_000,
   });
 }
 
-export function useInstanceOrdersQuery(
-  id?: string,
-  filters?: OrderHistoryFilters,
-  enabled = false,
-) {
-  const key = id ?? '__pending__';
+export function useInstanceOrdersQuery(id: string, filters: OrderHistoryFilters) {
   return useQuery<OrderHistoryResponse>({
-    queryKey: queryKeys.instanceOrders(key, orderHistoryFiltersKey(filters)),
-    queryFn: () => {
-      if (!id) {
-        throw new Error('Instance identifier missing');
-      }
-      return fetchInstanceOrders(id, filters);
-    },
-    enabled: Boolean(id && enabled),
+    queryKey: queryKeys.instanceOrders(id, { ...filters, state: filters.state?.slice().sort() }),
+    queryFn: () => fetchInstanceOrders(id, filters),
+    refetchInterval: 5000,
   });
 }
 
-export function useInstanceExecutionsQuery(
-  id?: string,
-  filters?: ExecutionHistoryFilters,
-  enabled = false,
-) {
-  const key = id ?? '__pending__';
+export function useInstanceExecutionsQuery(id: string, filters: ExecutionHistoryFilters) {
   return useQuery<ExecutionHistoryResponse>({
-    queryKey: queryKeys.instanceExecutions(key, executionHistoryFiltersKey(filters)),
-    queryFn: () => {
-      if (!id) {
-        throw new Error('Instance identifier missing');
-      }
-      return fetchInstanceExecutions(id, filters);
-    },
-    enabled: Boolean(id && enabled),
+    queryKey: queryKeys.instanceExecutions(id, filters),
+    queryFn: () => fetchInstanceExecutions(id, filters),
+    refetchInterval: 5000,
   });
-}
-
-function invalidateInstanceCaches(queryClient: ReturnType<typeof useQueryClient>, id?: string) {
-  void queryClient.invalidateQueries({ queryKey: queryKeys.instances() });
-  void queryClient.invalidateQueries({ queryKey: queryKeys.providers() });
-  if (id) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.instance(id) });
-    void queryClient.invalidateQueries({ queryKey: ['strategy-modules'] });
-  }
 }
 
 export function useCreateInstanceMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<InstanceSnapshotResponse, unknown, InstanceSpec>({
-    mutationFn: (spec) => createInstance(spec),
+  return useMutation<InstanceSnapshotResponse, unknown, ReviewedWrite<InstanceSpec>>({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, beforeSend }) => createInstance(input, revision, beforeSend),
     onSuccess: (instance) => {
       notifySuccess({
         title: 'Instance created',
-        description: `${instance.id} created successfully.`,
+        description: resourceLabel(instance.id),
       });
-      invalidateInstanceCaches(queryClient, instance.id);
     },
     onError: (error) => {
+      if (error instanceof MissingOperationReceipt || isUnverifiedContext(error)) return;
       notifyError({
         title: 'Create failed',
         error,
@@ -145,20 +95,26 @@ export function useCreateInstanceMutation() {
   });
 }
 
-export function useUpdateInstanceMutation(id: string) {
+export function useUpdateInstanceMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<InstanceSnapshotResponse, unknown, InstanceSpec>({
-    mutationFn: (spec) => updateInstance(id, spec),
+  return useMutation<
+    InstanceSnapshotResponse,
+    unknown,
+    ReviewedWrite<InstanceSpec> & { before: InstanceSnapshotResponse }
+  >({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ before, input, revision, beforeSend }) =>
+      updateInstance(before, input, revision, beforeSend),
     onSuccess: (instance) => {
       notifySuccess({
-        title: 'Instance updated',
-        description: `${instance.id} updated successfully.`,
+        title: instance.running ? 'Instance updated' : 'Updated · awaiting start',
+        description: resourceLabel(instance.id),
       });
-      invalidateInstanceCaches(queryClient, instance.id);
     },
     onError: (error) => {
+      if (error instanceof MissingOperationReceipt || isUnverifiedContext(error)) return;
       notifyError({
         title: 'Update failed',
         error,
@@ -172,16 +128,17 @@ export function useDeleteInstanceMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<void, unknown, string>({
-    mutationFn: (identifier) => deleteInstance(identifier),
-    onSuccess: (_, identifier) => {
+  return useMutation<void, unknown, ReviewedWrite<string>>({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, beforeSend }) => deleteInstance(input, revision, beforeSend),
+    onSuccess: (_, { input: identifier }) => {
       notifySuccess({
         title: 'Instance deleted',
-        description: `${identifier} removed successfully.`,
+        description: resourceLabel(identifier),
       });
-      invalidateInstanceCaches(queryClient, identifier);
     },
     onError: (error) => {
+      if (error instanceof MissingOperationReceipt || isUnverifiedContext(error)) return;
       notifyError({
         title: 'Delete failed',
         error,
@@ -195,16 +152,17 @@ export function useStartInstanceMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<InstanceActionResponse, unknown, string>({
-    mutationFn: (identifier) => startInstance(identifier),
+  return useMutation<InstanceActionResponse, unknown, ReviewedWrite<string>>({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, beforeSend }) => startInstance(input, revision, beforeSend),
     onSuccess: (response) => {
       notifySuccess({
-        title: 'Instance starting',
-        description: `${response.id} is starting.`,
+        title: 'Instance started',
+        description: resourceLabel(response.id),
       });
-      invalidateInstanceCaches(queryClient, response.id);
     },
     onError: (error) => {
+      if (error instanceof MissingOperationReceipt || isUnverifiedContext(error)) return;
       notifyError({
         title: 'Start failed',
         error,
@@ -218,16 +176,17 @@ export function useStopInstanceMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<InstanceActionResponse, unknown, string>({
-    mutationFn: (identifier) => stopInstance(identifier),
+  return useMutation<InstanceActionResponse, unknown, ReviewedWrite<string>>({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, beforeSend }) => stopInstance(input, revision, beforeSend),
     onSuccess: (response) => {
       notifySuccess({
-        title: 'Instance stopping',
-        description: `${response.id} is stopping.`,
+        title: 'Instance stopped',
+        description: resourceLabel(response.id),
       });
-      invalidateInstanceCaches(queryClient, response.id);
     },
     onError: (error) => {
+      if (error instanceof MissingOperationReceipt || isUnverifiedContext(error)) return;
       notifyError({
         title: 'Stop failed',
         error,
@@ -237,52 +196,28 @@ export function useStopInstanceMutation() {
   });
 }
 
-export function useInstanceLoader() {
-  const queryClient = useQueryClient();
-  return useCallback(
-    async (id: string) => {
-      if (!id) {
-        throw new Error('Instance identifier missing');
-      }
-      return queryClient.fetchQuery({
-        queryKey: queryKeys.instance(id),
-        queryFn: () => fetchInstance(id),
-      });
-    },
-    [queryClient],
-  );
-}
-
 type InstanceBalancesResult = {
   balances: BalanceRecord[];
   count: number;
+  unavailable: string[];
 };
 
-export function useInstanceBalancesQuery(
-  providers?: string[],
-  limit = 50,
-  enabled = false,
-) {
-  const keyPart =
-    providers && providers.length > 0
-      ? providers
-          .slice()
-          .sort((a, b) => a.localeCompare(b))
-          .join(',')
-      : 'none';
+export function useInstanceBalancesQuery(providers?: string[], limit = 50, enabled = false) {
+  const names = [...new Set(providers)].sort();
   return useQuery<InstanceBalancesResult>({
-    queryKey: ['instance-balances', keyPart, limit],
-    enabled: Boolean(enabled && providers && providers.length > 0),
+    queryKey: queryKeys.instanceBalances(names, limit),
+    enabled: enabled && names.length > 0,
     queryFn: async () => {
-      if (!providers || providers.length === 0) {
-        return { balances: [], count: 0 };
-      }
-      const responses = await Promise.all(
-        providers.map((provider) => fetchProviderBalances(provider, { limit })),
+      const responses = await Promise.allSettled(
+        names.map((provider) => fetchProviderBalances(provider, { limit })),
       );
-      const balances = responses.flatMap((res) => res.balances ?? []);
-      const count = responses.reduce((sum, res) => sum + (res.count ?? 0), 0);
-      return { balances, count };
+      const unavailable = names.filter((_, index) => responses[index].status === 'rejected');
+      if (unavailable.length === names.length && responses[0].status === 'rejected')
+        throw responses[0].reason;
+      const balances = responses
+        .flatMap((res) => (res.status === 'fulfilled' ? res.value.balances : []))
+        .sort((a, b) => b.snapshotAt - a.snapshotAt);
+      return { balances, count: balances.length, unavailable };
     },
   });
 }

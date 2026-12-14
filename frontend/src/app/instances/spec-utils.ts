@@ -1,165 +1,130 @@
-import type { InstanceSpec } from '@/lib/types';
+import { normalizedSelector, reviewedStrategyName } from '@/lib/instance-definition';
+import { canonicalHash } from '@/lib/strategy-selector';
+import { checkedRecord } from '@/lib/checked-record';
+import { z } from 'zod';
+import { instanceSpecSchema } from '@/lib/api/schemas';
+import { readDocument, documentError } from '@/lib/document';
+import { redactSettings } from '@/lib/settings';
+import type { Presentation } from '@/lib/locale';
+import type { InstanceSnapshotResponse, InstanceSpec } from '@/lib/types';
 
-type ParseOptions = {
-  strict?: boolean;
-};
+const draftSchema = z.strictObject({
+  id: z.string(),
+  strategy: z.strictObject({
+    contract: z.int().positive().max(2147483647).optional(),
+    identifier: z.string(),
+    selector: z.string().optional(),
+    hash: z.string().optional(),
+    tag: z.string().optional(),
+    config: checkedRecord(z.string(), z.unknown()).refine(
+      (value) => value.dry_run === undefined || typeof value.dry_run === 'boolean',
+      'dry_run must be true or false.',
+    ),
+  }),
+  scope: checkedRecord(z.string(), z.strictObject({ symbols: z.array(z.string()) })),
+});
 
-export type InstanceSpecParseResult = {
-  spec?: InstanceSpec;
-  error?: string;
-};
-
-const sanitizeString = (value: unknown): string => {
-  if (typeof value !== 'string') {
-    return '';
-  }
-  return value.trim();
-};
-
-const sanitizeOptionalString = (value: unknown): string | undefined => {
-  const trimmed = sanitizeString(value);
-  return trimmed ? trimmed : undefined;
-};
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
-export const formatInstanceSpec = (spec: InstanceSpec, indent = 2): string => {
-  const base: Record<string, unknown> = {
-    id: spec.id,
-    strategy: {
-      identifier: spec.strategy.identifier,
-      selector: spec.strategy.selector,
-      config: spec.strategy.config ?? {},
-    },
-    scope: spec.scope,
+export function emptySpec(raw = ''): InstanceSpec {
+  const selector = normalizedSelector(raw);
+  return {
+    id: '',
+    strategy: { identifier: selector.split(/[:@]/)[0], selector, config: { dry_run: true } },
+    scope: {},
   };
+}
 
-  if (spec.strategy.tag) {
-    (base.strategy as Record<string, unknown>).tag = spec.strategy.tag;
-  }
-  if (spec.strategy.hash) {
-    (base.strategy as Record<string, unknown>).hash = spec.strategy.hash;
-  }
-  return JSON.stringify(base, null, indent);
-};
+export function onlySpec({ id, strategy, scope }: InstanceSpec): InstanceSpec {
+  return { id, strategy: { ...strategy, config: redactSettings(strategy.config) }, scope };
+}
 
-export const parseInstanceSpecDraft = (
-  rawInput: string,
-  options?: ParseOptions,
-): InstanceSpecParseResult => {
-  const strict = options?.strict ?? true;
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
-    return { error: 'Provide an instance specification in JSON format.' };
-  }
+export function formatInstanceSpec(spec: InstanceSpec) {
+  return JSON.stringify(onlySpec(spec), null, 2);
+}
 
-  let parsed: unknown;
+export function parseInstanceSpecDraft(
+  raw: string,
+  strict = true,
+  ui?: Presentation,
+): { spec?: InstanceSpec; error?: string } {
   try {
-    parsed = JSON.parse(trimmed);
-  } catch (err) {
-    const message =
-      err instanceof SyntaxError ? err.message.split('\n')[0] : (err as Error | undefined)?.message;
-    return { error: message ? `Invalid JSON: ${message}` : 'Invalid JSON payload' };
-  }
-
-  if (!isRecord(parsed)) {
-    return { error: 'Instance specification must be a JSON object.' };
-  }
-
-  const data = parsed as Record<string, unknown>;
-  const id = sanitizeString(data.id);
-  if (strict && !id) {
-    return { error: 'Instance ID is required.' };
-  }
-
-  const strategyRaw = data.strategy;
-  if (strict && !isRecord(strategyRaw)) {
-    return { error: 'Strategy definition is required.' };
-  }
-
-  const strategy = isRecord(strategyRaw) ? strategyRaw : {};
-  const identifier = sanitizeString(strategy.identifier);
-  if (strict && !identifier) {
-    return { error: 'Strategy identifier is required.' };
-  }
-
-  const tag = sanitizeOptionalString(strategy.tag);
-  const hash = sanitizeOptionalString(strategy.hash);
-  let selector = sanitizeString(strategy.selector);
-  if (!selector) {
-    if (hash) {
-      selector = `${identifier || ''}@${hash}`;
-    } else if (tag) {
-      selector = `${identifier || ''}:${tag}`;
-    } else {
-      selector = identifier;
+    const source = readDocument(raw);
+    const parsed = strict ? instanceSpecSchema.parse(source) : draftSchema.parse(source);
+    if (
+      JSON.stringify(parsed.strategy.config) !==
+      JSON.stringify(redactSettings(parsed.strategy.config))
+    ) {
+      return {
+        error:
+          'Remove credential fields from strategy settings. Use the provider for account access.',
+      };
     }
-  }
-
-  const config =
-    isRecord(strategy.config) || Array.isArray(strategy.config) ? strategy.config : {};
-
-  const scopeRaw = data.scope;
-  if (strict && !isRecord(scopeRaw)) {
-    return { error: 'Scope must map providers to symbol assignments.' };
-  }
-
-  const scopeSource = isRecord(scopeRaw) ? scopeRaw : {};
-  const scope: InstanceSpec['scope'] = {};
-  const aggregatedSymbols = new Set<string>();
-
-  for (const [providerName, assignment] of Object.entries(scopeSource)) {
-    const name = providerName.trim();
-    if (!name) {
-      if (strict) {
-        return { error: 'Provider names in scope must be non-empty strings.' };
-      }
-      // Skip unnamed providers in non-strict mode.
-      continue;
+    const spec = onlySpec(parsed);
+    const strategy = spec.strategy;
+    strategy.identifier = normalizedSelector(strategy.identifier.trim());
+    if (strategy.selector != null) strategy.selector = normalizedSelector(strategy.selector.trim());
+    if (strategy.tag != null) strategy.tag = strategy.tag.trim();
+    if (strategy.hash != null)
+      strategy.hash = canonicalHash(strategy.hash.trim()) ?? strategy.hash.trim();
+    if (strict && !reviewedStrategyName(spec.strategy)) {
+      return { error: 'Use the same strategy name and revision in identifier and selector.' };
     }
-
-    if (!isRecord(assignment) || !Array.isArray(assignment.symbols)) {
-      if (strict) {
-        return { error: `Scope entry for "${name}" must include a symbols array.` };
-      }
-      scope[name] = { symbols: [] };
-      continue;
-    }
-
-    const rawSymbols = assignment.symbols as unknown[];
-    const symbols = rawSymbols
-      .map((symbol) => (typeof symbol === 'string' ? symbol.trim().toUpperCase() : ''))
-      .filter((symbol) => symbol.length > 0);
-
-    if (strict && symbols.length === 0) {
-      return { error: `Provider "${name}" requires at least one instrument symbol.` };
-    }
-
-    symbols.forEach((symbol) => aggregatedSymbols.add(symbol));
-    scope[name] = { symbols };
+    spec.strategy.config.dry_run ??= true;
+    return { spec };
+  } catch (error) {
+    return { error: documentError(error, ui) };
   }
+}
 
-  if (strict && Object.keys(scope).length === 0) {
-    return { error: 'Assign at least one provider with symbols in scope.' };
+export function immutableError(base: InstanceSpec, spec: InstanceSpec) {
+  if (base.id !== spec.id) return 'The instance ID cannot change.';
+}
+
+export function instanceVersion(row: InstanceSnapshotResponse) {
+  return JSON.stringify([
+    row.originId,
+    row.running,
+    row.pendingStop,
+    row.baseline,
+    formatInstanceSpec(row),
+  ]);
+}
+
+export type SavedDraft = { mode: 'guided' | 'json'; baseVersion?: string; spec: InstanceSpec };
+
+export function draftKey(editId?: string, preset?: string) {
+  return 'meltica.instance-draft:' + JSON.stringify([editId || null, preset || null]);
+}
+
+export function draftSnapshot(key: string) {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
   }
+}
 
-  const spec: InstanceSpec = {
-    id,
-    strategy: {
-      identifier,
-      selector,
-      config: config as Record<string, unknown>,
-    },
-    scope,
-  };
-
-  if (tag) {
-    spec.strategy.tag = tag;
+export function persistedDraft(raw: string | null): SavedDraft | undefined {
+  if (!raw) return;
+  try {
+    const result = z
+      .object({
+        mode: z.enum(['guided', 'json']),
+        baseVersion: z.string().optional(),
+        spec: draftSchema,
+      })
+      .parse(JSON.parse(raw));
+    return { ...result, spec: onlySpec(result.spec) };
+  } catch {
+    return;
   }
-  if (hash) {
-    spec.strategy.hash = hash;
-  }
+}
 
-  return { spec };
-};
+export function persistDraft(key: string, draft?: SavedDraft) {
+  try {
+    if (draft)
+      window.sessionStorage.setItem(key, JSON.stringify({ ...draft, spec: onlySpec(draft.spec) }));
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage is optional; the form remains editable without it.
+  }
+}

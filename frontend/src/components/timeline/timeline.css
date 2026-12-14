@@ -1,0 +1,284 @@
+@layer components {
+  .trace-view {
+    min-inline-size: 0;
+    container: timeline / inline-size;
+  }
+  .plot-values {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+    gap: 1.25rem 1rem;
+    padding-block: var(--inset);
+    border-block: 1px solid var(--border);
+  }
+  .plot-values dd {
+    font-size: 1rem;
+    margin-block-start: 0.25rem;
+  }
+  .plot-stage {
+    --axis-space: 7rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .plot-hitbox {
+    position: relative;
+    display: grid;
+    gap: 0.875rem;
+  }
+  .plot-geometry {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--axis-space);
+  }
+  .plot-geometry > svg {
+    /* Keep selected points legible over the shared vertical guide. */
+    position: relative;
+    z-index: 1;
+    display: block;
+    min-inline-size: 0;
+    border-block: 1px solid var(--border);
+    overflow: visible;
+    cursor: crosshair;
+    touch-action: pan-y pinch-zoom;
+    user-select: none;
+  }
+  .plot-geometry[data-series='price'] {
+    --trace: var(--link);
+  }
+  .plot-geometry:is([data-series='drawdownPct'], [data-series='fees']) {
+    --trace: var(--danger);
+  }
+  .plot-geometry:is([data-series='volume'], [data-series='position']) {
+    --trace: var(--quiet);
+  }
+  .plot-geometry[data-series='equity'] {
+    --trace: var(--success);
+  }
+  .plot-pane {
+    min-inline-size: 0;
+  }
+  .plot-pane > .between {
+    position: relative;
+    z-index: 1;
+    gap: 0.25rem;
+    margin-inline-end: calc(var(--axis-space) - 0.5rem);
+    padding-inline-end: 0.5rem;
+    padding-block-end: 0.25rem;
+    background: var(--surface);
+  }
+  .plot-overlay {
+    position: absolute;
+    inset-block: 0;
+    inset-inline: 0 var(--axis-space);
+    pointer-events: none;
+  }
+  .plot-guide,
+  .plot-sweep {
+    position: absolute;
+    inset-block: 0;
+    pointer-events: none;
+  }
+  .plot-guide {
+    opacity: 0.7;
+    border-left: 1px dashed var(--foreground);
+  }
+  .plot-sweep {
+    background: color-mix(in srgb, var(--info) 20%, transparent);
+  }
+  .plot-gap {
+    fill: var(--warning);
+    fill-opacity: 0.16;
+  }
+  .plot-y {
+    padding-inline-start: 0.5rem;
+    cursor: default;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    white-space: nowrap;
+    color: var(--quiet);
+    font-family: var(--geist-mono), monospace;
+    font-size: 0.75rem;
+  }
+  .plot-time {
+    margin-block-start: 0.625rem;
+    margin-inline-end: var(--axis-space);
+    gap: 0.25rem 0.125rem;
+    font-size: var(--label);
+    font-family: var(--geist-mono), monospace;
+  }
+  .plot-time time:last-child:nth-child(2) {
+    margin-inline-start: auto;
+    text-align: end;
+  }
+  .plot-zero {
+    stroke: var(--control-border);
+    stroke-dasharray: 3 3;
+  }
+  .plot-trace,
+  .plot-single {
+    stroke: var(--trace, var(--info));
+    stroke-width: 1.75;
+  }
+  .plot-single {
+    stroke-width: 5;
+  }
+  .plot-reading {
+    fill: var(--trace, var(--info));
+    stroke: var(--surface);
+    stroke-width: 1.5;
+  }
+  .plot-buy {
+    fill: var(--success);
+    color: var(--success);
+  }
+  .plot-sell {
+    fill: var(--danger);
+    color: var(--danger);
+  }
+  .plot-key span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+  .plot-key span::before {
+    content: '';
+    border-inline: 5px solid transparent;
+    border-bottom: 8px solid currentColor;
+  }
+  .plot-key .plot-sell::before {
+    transform: rotate(180deg);
+  }
+  .plot-options,
+  .plot-actions {
+    gap: 0.5rem;
+  }
+  .plot-markers {
+    gap: 1.25rem;
+  }
+  .plot-controls[open] {
+    flex-basis: 100%;
+  }
+  .plot-bounds {
+    padding-block-start: 0.625rem;
+  }
+  @container records (max-width: 46rem) {
+    .plot-bounds .records tbody tr {
+      padding-block: 0.75rem;
+      row-gap: 0.25rem;
+    }
+    /* Wrap the label and amount as a pair before breaking the amount. */
+    .plot-bounds .records tbody tr > td[data-numeric] {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.125rem 0.625rem;
+    }
+    .plot-bounds td .cell-value {
+      max-inline-size: 100%;
+    }
+  }
+  @container records (width < 36rem) {
+    .plot-bounds td .cell-value {
+      margin-inline-start: auto;
+      text-align: end;
+    }
+  }
+  .plot-range form {
+    padding: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+  }
+  .plot-cursor {
+    display: grid;
+    align-items: center;
+    gap: 0.75rem;
+    grid-template-columns: minmax(0, 1.8fr) minmax(8rem, 1fr);
+  }
+  .plot-controls summary svg {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .plot-chosen {
+    stroke: var(--foreground);
+    stroke-width: 1.75;
+  }
+  .plot-execution {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.875rem;
+  }
+  .plot-execution code {
+    margin-inline-start: auto;
+  }
+  .plot-detail {
+    min-block-size: 3rem;
+    align-content: center;
+    background: var(--muted);
+    padding: 0.625rem 0.875rem;
+    border-left: 3px solid var(--link);
+    display: grid;
+    gap: 0.625rem;
+  }
+  .plot-slider {
+    cursor: pointer;
+    min-height: var(--target);
+    inline-size: 100%;
+  }
+  @container timeline (max-width:44rem) {
+    .plot-detail {
+      min-block-size: 4.75rem;
+    }
+  }
+  @container timeline (max-width:32rem) {
+    .plot-detail {
+      min-block-size: 6.25rem;
+    }
+    .plot-execution code {
+      margin-inline-start: 0;
+    }
+    .plot-cursor {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.25rem;
+    }
+    .plot-stage {
+      --axis-space: 5.375rem;
+    }
+    .plot-y {
+      padding-inline-start: 0.375rem;
+      font-size: 0.75rem;
+    }
+    .plot-time {
+      font-size: 0.75rem;
+    }
+    .plot-pane > .between {
+      margin-inline-end: 0;
+      padding-inline-end: 0;
+    }
+  }
+  @container timeline (width < 14.5rem) {
+    .plot-time {
+      margin-inline-end: 0;
+    }
+    .plot-range form {
+      padding-inline: 0;
+      border-inline: 0;
+      border-radius: 0;
+    }
+  }
+  @media (forced-colors: active) {
+    .plot-reading {
+      fill: CanvasText;
+      stroke: Canvas;
+    }
+    .plot-trace,
+    .plot-single,
+    .plot-chosen {
+      stroke: CanvasText;
+    }
+    .plot-sell,
+    .plot-buy {
+      fill: CanvasText;
+    }
+    .plot-gap {
+      fill: Highlight;
+    }
+  }
+}

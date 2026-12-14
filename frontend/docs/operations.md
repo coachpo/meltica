@@ -1,12 +1,5 @@
-# Browser deployment
+# 操作台部署与回退
 
-Set the gateway URL at build time. [Next.js inlines public variables](https://nextjs.org/docs/app/guides/environment-variables#bundling-environment-variables-for-the-browser); setting an environment variable on an existing container does not retarget the browser bundle. The [image build](../Dockerfile) passes the URL but excludes [local environment files](../.dockerignore). Setting `NEXT_PUBLIC_API_AUTH_TOKEN` at container startup cannot supply the [browser client](../src/lib/api/http.ts) with a token. Any token bundled at build time is public.
+在 `frontend/` 按[构建与运行](../README.md#构建与运行)生成 standalone 产物。目标必须是浏览器可达的网关地址，而非仅在构建网络内可解析的服务名。Next.js 在[构建时内联公开变量](https://nextjs.org/docs/app/guides/environment-variables#bundling-environment-variables-for-the-browser)；镜像按[构建边界](../.dockerignore)排除本地环境文件。修改容器启动环境不能重定向已有产物，也不能用 `NEXT_PUBLIC_API_AUTH_TOKEN` 私下提供令牌。
 
-From `frontend/`, set `NEXT_PUBLIC_API_URL` to a browser-reachable URL, then build and run the [standalone image](../Dockerfile):
-
-```bash
-docker build -t meltica-frontend:local --build-arg NEXT_PUBLIC_API_URL="$NEXT_PUBLIC_API_URL" .
-docker run --rm -p 3000:3000 meltica-frontend:local
-```
-
-Check the browser’s actual request destination and response, including CORS and HTTPS. If it points at the wrong gateway, rebuild with the intended URL or restore the previous image.
+从目标浏览器检查实际请求地址、响应、HTTPS 和 CORS。若地址错误，用正确的 `NEXT_PUBLIC_API_URL` 重新构建，或回退到与当前网关契约相容的上一版镜像。跨单元升级须遵循[系统恢复顺序](../../docs/operations.md#升级与恢复)。

@@ -1,0 +1,56 @@
+@layer components {
+  .archive-range-loading {
+    min-block-size: 27rem;
+  }
+  .archive-range-loading .skeleton {
+    block-size: var(--target);
+    inline-size: 100%;
+  }
+  @container frame (max-width: 62rem) {
+    .archive-range-loading {
+      min-block-size: 34rem;
+    }
+  }
+  @container frame (max-width: 40rem) {
+    .archive-range-loading {
+      min-block-size: 47rem;
+    }
+    .archive-inventory-head {
+      flex-direction: column;
+      align-items: start;
+      gap: 0.5rem;
+    }
+  }
+  .archive-placeholder {
+    container: archive-rows / inline-size;
+  }
+  .archive-placeholder > div {
+    display: grid;
+    grid-template-columns: 2fr 1fr 2fr;
+    align-items: center;
+    padding: 1.75rem var(--inset);
+    gap: 0.875rem;
+  }
+  .archive-placeholder .skeleton {
+    background: color-mix(in srgb, var(--foreground) 7%, var(--surface));
+  }
+  @container archive-rows (max-width: 46rem) {
+    .archive-placeholder > div {
+      grid-template-columns: 1fr 1fr;
+    }
+    .archive-placeholder .skeleton:first-child {
+      grid-column: 1/-1;
+      inline-size: 45%;
+    }
+  }
+  @container archive-rows (max-width: 38rem) {
+    .archive-placeholder > div {
+      grid-template-columns: 1fr;
+    }
+  }
+  #collection-tasks a[href='#work'] {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: var(--target);
+  }
+}

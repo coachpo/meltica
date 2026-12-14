@@ -2,121 +2,121 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useMemo,
+  useLayoutEffect,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { ThemeProvider as NextThemesProvider, useTheme as useNextTheme } from 'next-themes';
-
-import { DEFAULT_THEME_PALETTE, type ThemePalette, isThemePalette } from '@/components/ui/theme-config';
+import {
+  DEFAULT_THEME_PALETTE,
+  isThemePalette,
+  MEDIA,
+  MODE_KEY,
+  PALETTE_KEY,
+  type ThemePalette,
+} from './theme-config';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
-type ResolvedTheme = 'light' | 'dark';
 
-interface ThemeContextValue {
-  theme: ThemePreference;
-  resolvedTheme: ResolvedTheme;
+type Appearance = {
   palette: ThemePalette;
-  toggleTheme: () => void;
-  setTheme: (theme: ThemePreference) => void;
-  setPalette: (palette: ThemePalette) => void;
+  theme: ThemePreference;
+  systemTheme: 'light' | 'dark';
+  resolvedTheme: 'light' | 'dark';
+  setPalette: (value: ThemePalette) => void;
+  setTheme: (value: ThemePreference) => void;
+};
+
+const ThemeContext = createContext<Appearance | null>(null);
+
+function subscribe(listener: () => void) {
+  const media = window.matchMedia(MEDIA);
+  media.addEventListener('change', listener);
+  return () => media.removeEventListener('change', listener);
 }
 
-const ThemeContext = createContext<ThemeContextValue | null>(null);
-const STORAGE_KEY = 'meltica-theme';
-const PALETTE_STORAGE_KEY = 'meltica-theme-palette';
-const MEDIA_QUERY = '(prefers-color-scheme: dark)';
+function preference() {
+  return window.matchMedia(MEDIA).matches ? 'dark' : 'light';
+}
 
-function getStoredPalette(): ThemePalette {
-  if (typeof window === 'undefined') {
-    return DEFAULT_THEME_PALETTE;
+function read(key: string) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
   }
-  const stored = window.localStorage.getItem(PALETTE_STORAGE_KEY);
-  if (stored && isThemePalette(stored)) {
-    return stored;
+}
+
+function persist(key: string, value: string | null) {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // When storage is blocked this tab still has a functioning theme.
   }
-  return DEFAULT_THEME_PALETTE;
+}
+
+function savedTheme(): ThemePreference {
+  const mode = read(MODE_KEY);
+  return mode === 'light' || mode === 'dark' ? mode : 'system';
+}
+
+function savedPalette() {
+  const value = read(PALETTE_KEY);
+  return isThemePalette(value) ? value : DEFAULT_THEME_PALETTE;
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  return (
-    <NextThemesProvider
-      attribute="class"
-      defaultTheme="system"
-      enableSystem
-      disableTransitionOnChange
-      storageKey={STORAGE_KEY}
-    >
-      <PaletteProvider>{children}</PaletteProvider>
-    </NextThemesProvider>
-  );
-}
+  const [theme, setMode] = useState(savedTheme);
+  const [palette, changePalette] = useState(savedPalette);
+  const systemTheme = useSyncExternalStore(subscribe, preference, () => 'light' as const);
+  const resolvedTheme = theme === 'system' ? systemTheme : theme;
 
-function PaletteProvider({ children }: { children: ReactNode }) {
-  const { theme: nextTheme, setTheme: setNextTheme, resolvedTheme } = useNextTheme();
-  const [palette, setPaletteState] = useState<ThemePalette>(getStoredPalette);
-
-  const normalizedTheme = (nextTheme ?? 'system') as ThemePreference;
-  const fallbackResolved: ResolvedTheme = typeof window === 'undefined'
-    ? 'light'
-    : window.matchMedia?.(MEDIA_QUERY).matches
-      ? 'dark'
-      : 'light';
-  const normalizedResolved = (resolvedTheme ?? fallbackResolved) as ResolvedTheme;
-
-  useEffect(() => {
-    const root = document.documentElement;
-    root.dataset.theme = normalizedResolved;
-    root.dataset.themePreference = normalizedTheme;
-    root.classList.toggle('dark', normalizedResolved === 'dark');
-  }, [normalizedResolved, normalizedTheme]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.themePalette = palette;
-  }, [palette]);
+    root.dataset.themePreference = theme;
+    root.dataset.theme = resolvedTheme;
+    root.classList.toggle('dark', resolvedTheme === 'dark');
+    const scheme = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (scheme) scheme.content = theme === 'system' ? 'light dark' : theme;
+  }, [palette, theme, resolvedTheme]);
 
-  const setPalette = useCallback((next: ThemePalette) => {
-    setPaletteState(next);
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(PALETTE_STORAGE_KEY, next);
-    }
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (!event.key || event.key === MODE_KEY) setMode(savedTheme());
+      if (!event.key || event.key === PALETTE_KEY) changePalette(savedPalette());
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    const current = normalizedTheme === 'system' ? normalizedResolved : normalizedTheme;
-    setNextTheme(current === 'dark' ? 'light' : 'dark');
-  }, [normalizedTheme, normalizedResolved, setNextTheme]);
-
-  const setTheme = useCallback(
-    (value: ThemePreference) => {
-      setNextTheme(value);
-    },
-    [setNextTheme],
+  return (
+    <ThemeContext.Provider
+      value={{
+        theme,
+        palette,
+        resolvedTheme,
+        systemTheme,
+        setPalette(value) {
+          changePalette(value);
+          persist(PALETTE_KEY, value);
+        },
+        setTheme(value) {
+          setMode(value);
+          persist(MODE_KEY, value === 'system' ? null : value);
+        },
+      }}
+    >
+      {children}
+    </ThemeContext.Provider>
   );
-
-  const value = useMemo(
-    () => ({
-      theme: normalizedTheme,
-      resolvedTheme: normalizedResolved,
-      palette,
-      toggleTheme,
-      setTheme,
-      setPalette,
-    }),
-    [normalizedTheme, normalizedResolved, palette, toggleTheme, setTheme, setPalette],
-  );
-
-  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 
 export function useTheme() {
-  const context = useContext(ThemeContext);
-  if (!context) {
-    throw new Error('useTheme must be used within a ThemeProvider');
-  }
-  return context;
+  const theme = useContext(ThemeContext);
+  if (!theme) throw new Error('useTheme must be used within a ThemeProvider');
+  return theme;
 }

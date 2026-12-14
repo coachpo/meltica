@@ -1,0 +1,47 @@
+@layer components {
+  .scope-picker {
+    padding: 0.5rem 0.75rem;
+    background: var(--background);
+    border-radius: var(--r-md);
+  }
+  .scope-selected {
+    max-block-size: 12rem;
+    overflow: auto;
+    padding: 0.25rem;
+  }
+  .symbol-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: 0.5rem;
+    align-items: start;
+  }
+  .scope-picker .pager {
+    padding-inline: 0;
+  }
+  .scope-picker details {
+    font-size: 0.875rem;
+  }
+  .run-mode {
+    display: grid;
+    gap: 0.75rem;
+  }
+  .run-mode .check {
+    border: 1px solid var(--border);
+    padding: 0.75rem;
+    border-radius: var(--r-md);
+  }
+  .run-mode .check:has(:checked) {
+    border-color: var(--link);
+    background: var(--tint);
+  }
+  @container frame (max-width: 40rem) {
+    .symbol-row:has([open]) {
+      grid-template-columns: 1fr;
+    }
+  }
+  @container frame (width < 19rem) {
+    .symbol-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+}

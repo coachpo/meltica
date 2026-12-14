@@ -1,0 +1,90 @@
+@layer components {
+  .risk-state {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+    gap: 1rem;
+  }
+  .risk-state dt {
+    font-size: 0.875rem;
+    color: var(--quiet);
+  }
+  .risk-state dd {
+    font-size: 1.25rem;
+    font-weight: 500;
+    margin-block-start: 0.25rem;
+  }
+  .risk-cause dd {
+    text-wrap: balance;
+  }
+  .risk-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    gap: 2rem;
+  }
+  .risk-group h3 {
+    font-size: 1.125rem;
+  }
+  .order-type-entry {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0.5rem;
+  }
+  .order-type-entry > .btn {
+    margin-block-start: 1.75rem;
+  }
+  @container frame (max-width: 25rem) {
+    .order-type-entry {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .order-type-entry > .btn {
+      margin-block-start: 0;
+    }
+  }
+  .limit-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.8fr);
+    gap: 0.5rem;
+    align-items: center;
+    padding-block: 0.75rem;
+  }
+  .limit-row:first-child {
+    padding-block-start: 0;
+  }
+  .limit-row:last-child {
+    padding-block-end: 0;
+  }
+  .limit-row dd {
+    text-align: end;
+  }
+  @container frame (max-width: 50rem) {
+    .risk-group {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1rem;
+    }
+    .limit-row {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 0.55fr);
+    }
+  }
+
+  @container frame (max-width: 40rem) {
+    .risk-state {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .risk-state > :is(.risk-cause, .risk-cooldown) {
+      grid-column: 1/-1;
+    }
+    .risk-state dd {
+      font-size: 1.125rem;
+    }
+  }
+  @container frame (width < 19rem) {
+    .risk-state,
+    .limit-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .limit-row dd {
+      text-align: start;
+    }
+  }
+}

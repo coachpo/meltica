@@ -1,0 +1,155 @@
+@layer base {
+  :root {
+    --p-bg: #111111;
+    --p-surface: #1c1c1c;
+    --p-ink: #f2f2f2;
+    --p-muted: #8f8f8f;
+    --p-accent: #a08672;
+    --p-action: #a08672;
+    --p-action-ink: #111111;
+    --p-inv-bg: #f2f2f2;
+    --p-inv-surface: #e0e0e0;
+    --p-inv-ink: #111111;
+    --p-inv-muted: #5c5c5c;
+    --r-sm: 4px;
+    --r-md: 6px;
+    --r-lg: 8px;
+    --label: 0.8125rem;
+    --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --target: 2.75rem;
+    --inset: 1.5rem;
+    --gutter: clamp(1.5rem, 3vw, 3rem);
+    --light-ink: #704629;
+    --dark-ink: #dcbda4;
+    --light-ground: #f6f5f3;
+    --dark-ground: var(--p-bg);
+    --light-surface: #fff;
+    --dark-surface: var(--p-surface);
+    --action-dark: var(--p-action);
+    --background: var(--light-ground);
+    --surface: var(--light-surface);
+    --foreground: #1c1b19;
+    --quiet: #54534f;
+    --control-border: #84817c;
+    --action: var(--light-ink);
+    --on-action: white;
+    --link: var(--light-ink);
+    --success: #146545;
+    --danger: #a42725;
+    --critical: #ac2727;
+    --on-danger: white;
+    --warning: #824600;
+    --info: #225988;
+    --ring: var(--link);
+    --border: color-mix(in srgb, var(--foreground) 15%, var(--surface));
+    --muted: color-mix(in srgb, var(--foreground) 5%, var(--surface));
+    --tint: color-mix(in srgb, var(--link) 9%, var(--surface));
+    --rail: var(--p-surface);
+    --rail-ink: var(--p-ink);
+    --rail-quiet: #c0bdb9;
+    --radius: var(--r-md);
+  }
+
+  :root[data-theme='dark'] {
+    --background: var(--dark-ground);
+    --surface: var(--dark-surface);
+    --foreground: var(--p-ink);
+    --quiet: #b2b0ad;
+    --control-border: #858585;
+    --action: var(--action-dark);
+    --on-action: var(--p-action-ink);
+    --link: var(--dark-ink);
+    --success: #80d9ac;
+    --danger: #ffaaa2;
+    --critical: #ffaaa2;
+    --on-danger: #2a0807;
+    --warning: #f2c183;
+    --info: #a0cdff;
+    --rail: var(--p-bg);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+      --background: var(--dark-ground);
+      --surface: var(--dark-surface);
+      --foreground: var(--p-ink);
+      --quiet: #b2b0ad;
+      --action: var(--action-dark);
+      --on-action: var(--p-action-ink);
+      --link: var(--dark-ink);
+      --success: #80d9ac;
+      --danger: #ffaaa2;
+      --warning: #f2c183;
+      --info: #a0cdff;
+    }
+  }
+
+  /* Palette accents change; state tones and their meanings stay fixed. */
+  [data-theme-palette='claude'] {
+    --light-ink: #923d20;
+    --dark-ink: #ffb08d;
+    --light-ground: #faf6ee;
+    --dark-surface: #28221f;
+  }
+  [data-theme-palette='amber-minimal'] {
+    --light-ink: #814600;
+    --dark-ink: #f7c362;
+    --light-ground: #fff9ed;
+    --dark-surface: #292317;
+  }
+  [data-theme-palette='corporate'] {
+    --light-ink: #254b8b;
+    --dark-ink: #adcbff;
+    --light-ground: #f4f6fb;
+    --dark-surface: #1b222e;
+  }
+  [data-theme-palette='modern-minimal'] {
+    --light-ink: #383b40;
+    --dark-ink: #d9dce2;
+    --light-ground: #f8f8f8;
+    --dark-surface: #232325;
+  }
+  [data-theme-palette='claymorphism'] {
+    --light-ink: #934016;
+    --dark-ink: #f9b985;
+    --light-ground: #f8efe9;
+    --dark-surface: #2d231f;
+  }
+  [data-theme-palette='art-deco'] {
+    --light-ink: #105b57;
+    --dark-ink: #e7c382;
+    --light-ground: #f6f4ea;
+    --dark-surface: #132726;
+  }
+  [data-theme-palette='cyberpunk'] {
+    --light-ink: #9c1a50;
+    --dark-ink: #ff90b3;
+    --light-ground: #fcf4f6;
+    --dark-surface: #251c20;
+  }
+  [data-theme-palette='ghibli-studio'] {
+    --light-ink: #496127;
+    --dark-ink: #bad697;
+    --light-ground: #f4f6ed;
+    --dark-surface: #202619;
+  }
+  [data-theme-palette='vs-code'] {
+    --light-ink: #065f9a;
+    --dark-ink: #84c9ff;
+    --light-ground: #f1f6fa;
+    --dark-surface: #1f242a;
+  }
+  :root[data-theme-palette]:not([data-theme-palette='lunar']) {
+    --action-dark: var(--dark-ink);
+  }
+  @media (max-width: 40rem) {
+    :root {
+      --gutter: 1rem;
+      --inset: 1rem;
+    }
+  }
+  @media (pointer: coarse) {
+    :root {
+      --target: 3rem;
+    }
+  }
+}

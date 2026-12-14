@@ -1,45 +1,15 @@
 'use client';
-
 import { useCallback } from 'react';
-import { useToast } from '@/components/ui/toast-provider';
-import type { ApiErrorPayload } from '@/lib/types';
+import { useToast, type ToastOptions } from '@/components/ui/toast-provider';
+import type { Message } from '@/lib/locale';
+import { errorText } from '@/lib/display';
+import { UnsentOperation } from '@/lib/api/errors';
 
-interface SuccessOptions {
-  title?: string;
-  description?: string;
-  duration?: number;
-}
-
-interface ErrorOptions extends SuccessOptions {
+type SuccessOptions = Partial<Omit<ToastOptions, 'variant'>>;
+interface ErrorOptions extends Omit<SuccessOptions, 'description'> {
   error?: unknown;
-  fallbackMessage?: string;
-  telemetryTag?: string;
-  suppressConsole?: boolean;
-}
-
-const DEFAULT_ERROR_TITLE = 'Request failed';
-const DEFAULT_SUCCESS_TITLE = 'Request completed';
-
-function extractErrorMessage(error: unknown): string | undefined {
-  if (!error) {
-    return undefined;
-  }
-  if (typeof error === 'string') {
-    return error;
-  }
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (typeof error === 'object') {
-    const candidate = error as Partial<ApiErrorPayload> & { message?: string; error?: string };
-    if (typeof candidate.message === 'string' && candidate.message.trim()) {
-      return candidate.message.trim();
-    }
-    if (typeof candidate.error === 'string' && candidate.error.trim()) {
-      return candidate.error.trim();
-    }
-  }
-  return undefined;
+  description?: string;
+  fallbackMessage?: Message;
 }
 
 export function useApiNotifications() {
@@ -49,7 +19,7 @@ export function useApiNotifications() {
     (options: SuccessOptions = {}) => {
       show({
         variant: 'success',
-        title: options.title ?? DEFAULT_SUCCESS_TITLE,
+        title: options.title ?? 'Request completed',
         description: options.description,
         duration: options.duration ?? 4000,
       });
@@ -59,23 +29,17 @@ export function useApiNotifications() {
 
   const notifyError = useCallback(
     (options: ErrorOptions = {}) => {
-      const description =
+      if (options.error instanceof UnsentOperation) return;
+      const detail =
         options.description ??
-        extractErrorMessage(options.error) ??
+        (options.error ? errorText(options.error) : undefined) ??
         options.fallbackMessage ??
         'Something went wrong. Please try again.';
 
-      if (options.error && options.suppressConsole === false) {
-        console.error(
-          `[api-error${options.telemetryTag ? `:${options.telemetryTag}` : ''}]`,
-          options.error,
-        );
-      }
-
       show({
         variant: 'destructive',
-        title: options.title ?? DEFAULT_ERROR_TITLE,
-        description,
+        title: options.title ?? 'Request failed',
+        description: ({ problem }) => problem(detail),
         duration: options.duration ?? 5000,
       });
     },

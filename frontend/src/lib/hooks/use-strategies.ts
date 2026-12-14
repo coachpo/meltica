@@ -1,10 +1,15 @@
 'use client';
+import { resourceLabel } from '@/lib/display';
+import { revisionSelector } from '@/lib/strategy-selector';
+import type { FromReview, ReviewedWrite } from '@/lib/api/control';
 
-import { useCallback } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  IncompleteCleanup,
   assignStrategyTag,
-  createStrategyModule,
+  uploadModule,
+  type UploadInput,
+  type TagReview,
   deleteStrategyModule,
   deleteStrategyTag,
   exportStrategyRegistry,
@@ -15,25 +20,31 @@ import {
   fetchStrategyModules,
   fetchStrategyModuleUsage,
   refreshStrategyCatalog,
-  updateStrategyModule,
   type StrategyModuleUsageFilters,
   type StrategyModulesFilters,
 } from '@/lib/api/strategies';
 import type {
+  SourceSelection,
   Strategy,
   StrategyModuleOperationResponse,
-  StrategyModulePayload,
   StrategyModuleSummary,
   StrategyModuleUsageResponse,
   StrategyModulesResponse,
   StrategyRefreshRequest,
   StrategyRefreshResponse,
+  StrategyRefreshResult,
   StrategyRegistryExport,
   StrategyTagMutationResponse,
+  StrategyTagAssignmentRequest,
 } from '@/lib/types';
-import { StrategyValidationError } from '@/lib/api';
-import { isRegistryUnavailableError, isSelectorNotRegisteredError } from '@/lib/api/errors';
-import { queryKeys } from './query-keys';
+import {
+  StrategyValidationError,
+  isRegistryUnavailableError,
+  isSelectorNotRegisteredError,
+  MissingOperationReceipt,
+} from '@/lib/api/errors';
+import { invalidateRuntime, queryKeys } from './query-keys';
+import { IncompleteRefresh } from '@/lib/api/refresh-receipt';
 import { useApiNotifications } from './use-api-notifications';
 
 function strategyModulesFiltersKey(filters?: StrategyModulesFilters) {
@@ -45,17 +56,6 @@ function strategyModulesFiltersKey(filters?: StrategyModulesFilters) {
     ...(filters.hash ? { hash: filters.hash } : {}),
     ...(filters.limit !== undefined ? { limit: filters.limit } : {}),
     ...(filters.offset !== undefined ? { offset: filters.offset } : {}),
-  } satisfies Record<string, unknown>;
-}
-
-function strategyModuleUsageFiltersKey(filters?: StrategyModuleUsageFilters) {
-  if (!filters) {
-    return undefined;
-  }
-  return {
-    ...(filters.limit !== undefined ? { limit: filters.limit } : {}),
-    ...(filters.offset !== undefined ? { offset: filters.offset } : {}),
-    ...(filters.includeStopped !== undefined ? { includeStopped: filters.includeStopped } : {}),
   } satisfies Record<string, unknown>;
 }
 
@@ -92,15 +92,20 @@ export function useStrategyModulesQuery(filters?: StrategyModulesFilters, enable
   });
 }
 
-export function useStrategyModuleQuery(identifier?: string, enabled = false) {
+export function useStrategyModuleQuery(
+  identifier?: string,
+  enabled = false,
+  authenticatedRead = false,
+) {
   const key = identifier ?? '__pending__';
   return useQuery<StrategyModuleSummary>({
-    queryKey: queryKeys.strategyModule(key),
+    queryKey: authenticatedRead ? queryKeys.privateModule(key) : queryKeys.strategyModule(key),
+    ...(authenticatedRead ? { gcTime: 0 } : {}),
     queryFn: () => {
       if (!identifier) {
         throw new Error('Strategy module identifier missing');
       }
-      return fetchStrategyModule(identifier);
+      return fetchStrategyModule(identifier, authenticatedRead);
     },
     enabled: Boolean(identifier && enabled),
     staleTime: 15_000,
@@ -114,78 +119,39 @@ export function useStrategyModuleUsageQuery(
 ) {
   const key = selector ?? '__pending__';
   return useQuery<StrategyModuleUsageResponse>({
-    queryKey: queryKeys.strategyModuleUsage(key, strategyModuleUsageFiltersKey(filters)),
-    queryFn: () => {
+    queryKey: queryKeys.strategyModuleUsage(key, filters),
+    gcTime: 0,
+    queryFn: ({ signal }) => {
       if (!selector) {
         throw new Error('Strategy module selector missing');
       }
-      return fetchStrategyModuleUsage(selector, filters);
+      return fetchStrategyModuleUsage(selector, filters, signal);
     },
     enabled: Boolean(selector && enabled),
   });
 }
 
-export function useStrategyModuleSourceQuery(identifier?: string, enabled = false) {
-  const key = identifier ?? '__pending__';
+export function useStrategyModuleSourceQuery(pin: SourceSelection, enabled: boolean) {
   return useQuery<string>({
-    queryKey: queryKeys.strategyModuleSource(key),
-    queryFn: () => {
-      if (!identifier) {
-        throw new Error('Strategy module identifier missing');
-      }
-      return fetchStrategyModuleSource(identifier);
-    },
-    enabled: Boolean(identifier && enabled),
+    queryKey: queryKeys.strategyModuleSource(revisionSelector(pin)),
+    gcTime: 0,
+    queryFn: ({ signal }) => fetchStrategyModuleSource(pin, signal),
+    enabled,
   });
-}
-
-export function useStrategyModuleSourceLoader() {
-  const queryClient = useQueryClient();
-  return useCallback(
-    async (identifier: string) => {
-      if (!identifier) {
-        throw new Error('Strategy module identifier missing');
-      }
-      try {
-        return await queryClient.fetchQuery({
-          queryKey: queryKeys.strategyModuleSource(identifier),
-          queryFn: () => fetchStrategyModuleSource(identifier),
-        });
-      } catch (error) {
-        if (isSelectorNotRegisteredError(error)) {
-          throw new Error(SELECTOR_NOT_REGISTERED_MESSAGE, {
-            cause: error instanceof Error ? error : undefined,
-          });
-        }
-        if (isRegistryUnavailableError(error)) {
-          throw new Error(REGISTRY_UNAVAILABLE_MESSAGE, {
-            cause: error instanceof Error ? error : undefined,
-          });
-        }
-        throw error;
-      }
-    },
-    [queryClient],
-  );
 }
 
 export function useExportStrategyRegistryQuery(enabled = false) {
   return useQuery<StrategyRegistryExport>({
-    queryKey: ['strategy-registry'],
+    queryKey: queryKeys.strategyRegistry(),
     queryFn: exportStrategyRegistry,
     enabled,
   });
 }
 
-function invalidateStrategyCaches(queryClient: ReturnType<typeof useQueryClient>) {
-  void queryClient.invalidateQueries({ queryKey: ['strategy-modules'] });
-  void queryClient.invalidateQueries({ queryKey: queryKeys.strategies() });
-}
-
 const REGISTRY_UNAVAILABLE_MESSAGE =
-  'Strategy registry is missing or unreadable. Ensure strategies/registry.json exists (even if empty) and is valid JSON before retrying.';
+  'The gateway cannot read the strategy registry. Verify registry.json before retrying.';
 const SELECTOR_NOT_REGISTERED_MESSAGE =
-  'Selector is not registered in the strategy registry. Register the module (via this UI or by editing strategies/registry.json) before retrying.';
+  'The selector is not registered. Check the version and refresh the catalog.';
 
 function describeStrategyError(
   error: unknown,
@@ -200,100 +166,58 @@ function describeStrategyError(
   return null;
 }
 
-export function useCreateStrategyModuleMutation() {
-  const queryClient = useQueryClient();
-  const { notifySuccess, notifyError } = useApiNotifications();
-
-  return useMutation<StrategyModuleOperationResponse, unknown, StrategyModulePayload>({
-    mutationFn: (payload) => createStrategyModule(payload),
-    onSuccess: (response) => {
-      const identifier =
-        response.module?.name ?? response.module?.file ?? response.module?.hash ?? 'strategy module';
-      notifySuccess({
-        title: 'Module saved',
-        description: `Saved ${identifier}.`,
-      });
-      invalidateStrategyCaches(queryClient);
-    },
+export function usePreviewModuleMutation() {
+  const { notifyError } = useApiNotifications();
+  return useMutation({
+    mutationFn: (input: UploadInput) => uploadModule(input, { preview: true }),
     onError: (error) => {
-      if (error instanceof StrategyValidationError) {
-        return;
-      }
-      notifyError({
-        title: 'Module save failed',
-        error,
-        description: describeStrategyError(error, { includeSelector: false }) ?? undefined,
-        fallbackMessage: 'Unable to save strategy module.',
-      });
+      if (!(error instanceof StrategyValidationError))
+        notifyError({ title: 'Preview failed', error });
     },
   });
 }
 
-export function useUpdateStrategyModuleMutation() {
+export function useStageModuleMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
-
   return useMutation<
     StrategyModuleOperationResponse,
     unknown,
-    { identifier: string; payload: StrategyModulePayload }
+    FromReview & UploadInput & { review: string }
   >({
-    mutationFn: ({ identifier, payload }) => updateStrategyModule(identifier, payload),
-    onSuccess: (response) => {
-      const identifier =
-        response.module?.name ?? response.module?.file ?? response.module?.hash ?? 'strategy module';
+    mutationFn: ({ review, beforeSend, ...input }) => uploadModule(input, { review }, beforeSend),
+    onSettled: () => invalidateRuntime(queryClient),
+    onSuccess: (response) =>
       notifySuccess({
-        title: 'Module updated',
-        description: `Updated ${identifier}.`,
-      });
-      invalidateStrategyCaches(queryClient);
-    },
-    onError: (error) => {
-      if (error instanceof StrategyValidationError) {
-        return;
-      }
-      notifyError({
-        title: 'Update failed',
-        error,
-        description: describeStrategyError(error) ?? undefined,
-        fallbackMessage: 'Unable to update strategy module.',
-      });
-    },
+        title: 'Revision staged',
+        description: ({ t }) =>
+          t('Refresh to load {name}.', { name: resourceLabel(response.module.name) }),
+      }),
+    onError: (error) => notifyError({ title: 'Stage failed', error }),
   });
-}
-
-function isRevisionInUseError(error: unknown): boolean {
-  const message =
-    typeof error === 'string'
-      ? error
-      : error instanceof Error
-        ? error.message
-        : typeof (error as { message?: string })?.message === 'string'
-          ? (error as { message?: string }).message ?? ''
-          : '';
-  return typeof message === 'string' && message.toLowerCase().includes('is in use');
 }
 
 export function useDeleteStrategyModuleMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<void, unknown, string>({
-    mutationFn: (identifier) => deleteStrategyModule(identifier),
+  return useMutation<void, unknown, ReviewedWrite<string> & { reviewedHashes: string[] }>({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, reviewedHashes, beforeSend }) =>
+      deleteStrategyModule(input, revision, reviewedHashes, beforeSend),
     onSuccess: () => {
       notifySuccess({
         title: 'Module removed',
-        description: 'Removed registry entry. Run `node strategies/gc.js --write` to clean stray files.',
+        description: ({ t }) => t('Removed the registry entry and the corresponding source.'),
       });
-      invalidateStrategyCaches(queryClient);
     },
     onError: (error) => {
+      if (error instanceof IncompleteCleanup) return;
       notifyError({
-        title: 'Delete failed',
+        title: error instanceof MissingOperationReceipt ? 'Action not confirmed' : 'Delete failed',
         error,
         description: describeStrategyError(error) ?? undefined,
         fallbackMessage: 'Unable to delete strategy module.',
-        suppressConsole: isRevisionInUseError(error),
       });
     },
   });
@@ -303,19 +227,29 @@ export function useRefreshStrategiesMutation() {
   const queryClient = useQueryClient();
   const { notifySuccess, notifyError } = useApiNotifications();
 
-  return useMutation<StrategyRefreshResponse, unknown, StrategyRefreshRequest | undefined>({
-    mutationFn: (payload) => refreshStrategyCatalog(payload),
+  return useMutation<
+    StrategyRefreshResponse,
+    unknown,
+    ReviewedWrite<StrategyRefreshRequest> & { reviewed: StrategyRefreshResult[] }
+  >({
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ input, revision, reviewed, beforeSend }) =>
+      refreshStrategyCatalog(input, revision, reviewed, beforeSend),
     onSuccess: (response) => {
-      const refreshed = response.results?.length ?? 0;
+      const refreshed = response.results.filter((item) => item.reason === 'refreshed').length;
       notifySuccess({
         title: 'Runtime refreshed',
-        description: refreshed > 0 ? `Updated ${refreshed} strategies.` : 'Strategy runtime refreshed.',
+        description: ({ t }) => t('Updated {count} instance pins.', { count: refreshed }),
       });
-      invalidateStrategyCaches(queryClient);
     },
     onError: (error) => {
       notifyError({
-        title: 'Refresh failed',
+        title:
+          error instanceof IncompleteRefresh
+            ? 'Review instance outcomes'
+            : error instanceof MissingOperationReceipt
+              ? 'Action not confirmed'
+              : 'Refresh failed',
         error,
         description: describeStrategyError(error, { includeSelector: false }) ?? undefined,
         fallbackMessage: 'Unable to refresh strategies.',
@@ -331,20 +265,35 @@ export function useAssignStrategyTagMutation() {
   return useMutation<
     StrategyTagMutationResponse,
     unknown,
-    { strategy: string; tag: string; hash: string; refresh?: boolean }
+    FromReview & {
+      revision: string;
+      strategy: string;
+      tag: string;
+      change: StrategyTagAssignmentRequest;
+      review: TagReview;
+    }
   >({
-    mutationFn: ({ strategy, tag, hash, refresh }) =>
-      assignStrategyTag(strategy, tag, { hash, refresh }),
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ revision, strategy, tag, change, review, beforeSend }) =>
+      assignStrategyTag(strategy, tag, change, revision, review, beforeSend),
     onSuccess: (response) => {
       notifySuccess({
         title: 'Tag updated',
-        description: `${response.tag} now points to ${response.hash?.slice(0, 12) ?? 'the selected hash'}.`,
+        description: ({ t }) =>
+          t('{tag} now points to {hash}.', {
+            tag: resourceLabel(response.tag),
+            hash: response.hash,
+          }),
       });
-      invalidateStrategyCaches(queryClient);
     },
     onError: (error) => {
       notifyError({
-        title: 'Tag update failed',
+        title:
+          error instanceof IncompleteRefresh
+            ? 'Review instance outcomes'
+            : error instanceof MissingOperationReceipt
+              ? 'Action not confirmed'
+              : 'Check tag and instance pins',
         error,
         description: describeStrategyError(error) ?? undefined,
         fallbackMessage: 'Unable to update tag.',
@@ -360,20 +309,34 @@ export function useDeleteStrategyTagMutation() {
   return useMutation<
     StrategyTagMutationResponse,
     unknown,
-    { strategy: string; tag: string; allowOrphan?: boolean }
+    FromReview & {
+      revision: string;
+      strategy: string;
+      tag: string;
+      hash: string;
+      allowOrphan?: boolean;
+    }
   >({
-    mutationFn: ({ strategy, tag, allowOrphan }) =>
-      deleteStrategyTag(strategy, tag, allowOrphan ? { allowOrphan } : undefined),
+    onSettled: () => invalidateRuntime(queryClient),
+    mutationFn: ({ revision, strategy, tag, allowOrphan, hash, beforeSend }) =>
+      deleteStrategyTag(
+        strategy,
+        tag,
+        allowOrphan ? { allowOrphan } : undefined,
+        revision,
+        hash,
+        beforeSend,
+      ),
     onSuccess: (response) => {
       notifySuccess({
         title: 'Tag removed',
-        description: `Removed tag ${response.tag}.`,
+        description: ({ t }) => t('Removed tag {tag}.', { tag: resourceLabel(response.tag) }),
       });
-      invalidateStrategyCaches(queryClient);
     },
     onError: (error) => {
       notifyError({
-        title: 'Tag removal failed',
+        title:
+          error instanceof MissingOperationReceipt ? 'Action not confirmed' : 'Tag removal failed',
         error,
         description: describeStrategyError(error) ?? undefined,
         fallbackMessage: 'Unable to delete tag.',

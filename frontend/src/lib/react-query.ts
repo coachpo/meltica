@@ -1,13 +1,20 @@
-import { dehydrate, type DehydrateOptions, type DehydratedState, QueryClient, type QueryClientConfig } from '@tanstack/react-query';
+import { ZodError } from 'zod';
+import { ApiError } from './api/errors';
+import { QueryClient, type QueryClientConfig } from '@tanstack/react-query';
 
 const defaultConfig: QueryClientConfig = {
   defaultOptions: {
     queries: {
       staleTime: 5_000,
       gcTime: 5 * 60_000,
-      refetchOnWindowFocus: false,
+      refetchOnWindowFocus: true,
       retry: (failureCount, error) => {
-        if (error instanceof Error && error.message?.includes('abort')) {
+        if (
+          error instanceof ZodError ||
+          (error instanceof ApiError && error.status && error.status < 500)
+        )
+          return false;
+        if (error instanceof Error && /abort|cancel/i.test(error.message)) {
           return false;
         }
         return failureCount < 2;
@@ -15,6 +22,9 @@ const defaultConfig: QueryClientConfig = {
     },
     mutations: {
       retry: 0,
+      // Never replay an operator action automatically after reconnecting.
+      networkMode: 'always',
+      gcTime: 0,
     },
   },
 };
@@ -36,27 +46,4 @@ export function createQueryClient(config?: QueryClientConfig) {
       },
     },
   });
-}
-
-let browserQueryClient: QueryClient | undefined;
-
-export function getBrowserQueryClient(): QueryClient {
-  if (!browserQueryClient) {
-    browserQueryClient = createQueryClient();
-  }
-  return browserQueryClient;
-}
-
-export function getQueryClient(): QueryClient {
-  if (typeof window === 'undefined') {
-    return createQueryClient();
-  }
-  return getBrowserQueryClient();
-}
-
-export function dehydrateClient(
-  client: QueryClient,
-  options?: DehydrateOptions,
-): DehydratedState {
-  return dehydrate(client, options);
 }

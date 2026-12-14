@@ -1,4 +1,9 @@
+import { checkedRefresh, matchesReview } from './refresh-receipt';
+import { ApiError, confirmedOperation } from './errors';
+import { controlHeaders } from './control';
 import type {
+  CleanupReceipt,
+  SourceSelection,
   Strategy,
   StrategyModuleOperationResponse,
   StrategyModulePayload,
@@ -7,11 +12,13 @@ import type {
   StrategyModulesResponse,
   StrategyRefreshRequest,
   StrategyRefreshResponse,
+  StrategyRefreshResult,
   StrategyRegistryExport,
   StrategyTagMutationResponse,
   StrategyTagAssignmentRequest,
 } from '@/lib/types';
 import {
+  cleanupReceiptSchema,
   strategyListSchema,
   strategyModuleOperationResponseSchema,
   strategyModuleSummarySchema,
@@ -22,7 +29,9 @@ import {
   strategyRefreshResponseSchema,
   strategyTagMutationResponseSchema,
 } from './schemas';
-import { requestJson, requestText } from './http';
+import { requestJson } from './http';
+import { readScript } from './script';
+import { revisionSelector } from '../strategy-selector';
 
 export interface StrategyModulesFilters {
   strategy?: string;
@@ -47,12 +56,14 @@ export async function fetchStrategies(): Promise<Strategy[]> {
 
 export async function fetchStrategy(name: string): Promise<Strategy> {
   return requestJson({
-    path: `/strategies/${encodeURIComponent(name)}`,
+    path: `/strategies/catalog/${encodeURIComponent(name)}`,
     schema: strategySchema,
   });
 }
 
-export async function fetchStrategyModules(filters?: StrategyModulesFilters): Promise<StrategyModulesResponse> {
+export async function fetchStrategyModules(
+  filters?: StrategyModulesFilters,
+): Promise<StrategyModulesResponse> {
   const searchParams = filters
     ? {
         ...(filters.strategy ? { strategy: filters.strategy } : {}),
@@ -61,25 +72,28 @@ export async function fetchStrategyModules(filters?: StrategyModulesFilters): Pr
         ...(filters.offset !== undefined ? { offset: filters.offset } : {}),
       }
     : undefined;
-  const response = await requestJson({
+  return requestJson({
     path: '/strategies/modules',
     searchParams,
     schema: strategyModulesResponseSchema,
   });
-  return response as StrategyModulesResponse;
 }
 
-export async function fetchStrategyModule(identifier: string): Promise<StrategyModuleSummary> {
-  const summary = await requestJson({
+export async function fetchStrategyModule(
+  identifier: string,
+  authenticatedRead = false,
+): Promise<StrategyModuleSummary> {
+  return requestJson({
     path: `/strategies/modules/${encodeURIComponent(identifier)}`,
+    authenticatedRead,
     schema: strategyModuleSummarySchema,
   });
-  return summary as StrategyModuleSummary;
 }
 
 export async function fetchStrategyModuleUsage(
   selector: string,
   filters?: StrategyModuleUsageFilters,
+  signal?: AbortSignal,
 ): Promise<StrategyModuleUsageResponse> {
   const searchParams = filters
     ? {
@@ -88,94 +102,200 @@ export async function fetchStrategyModuleUsage(
         ...(filters.includeStopped !== undefined ? { includeStopped: filters.includeStopped } : {}),
       }
     : undefined;
-  const usage = await requestJson({
+  return requestJson({
     path: `/strategies/modules/${encodeURIComponent(selector)}/usage`,
     searchParams,
+    signal,
     schema: strategyModuleUsageResponseSchema,
   });
-  return usage as StrategyModuleUsageResponse;
 }
 
-export async function fetchStrategyModuleSource(identifier: string): Promise<string> {
-  return requestText({
-    path: `/strategies/modules/${encodeURIComponent(identifier)}/source`,
+export function fetchStrategyModuleSource(pin: SourceSelection, signal?: AbortSignal) {
+  return readScript(pin.hash, {
+    path: `/strategies/modules/${encodeURIComponent(revisionSelector(pin))}/source`,
+    signal,
   });
 }
 
-export async function createStrategyModule(
-  payload: StrategyModulePayload,
+export interface UploadInput extends StrategyModulePayload {
+  identifier?: string;
+}
+
+export async function uploadModule(
+  { identifier, ...payload }: UploadInput,
+  step: { preview: true } | { review: string },
+  beforeSend?: () => void,
 ): Promise<StrategyModuleOperationResponse> {
-  const response = await requestJson({
-    path: '/strategies/modules',
-    method: 'POST',
-    body: payload,
-    schema: strategyModuleOperationResponseSchema,
-  });
-  return response as StrategyModuleOperationResponse;
+  const execute = async () => {
+    const data = await requestJson({
+      beforeSend,
+      path: identifier
+        ? `/strategies/modules/${encodeURIComponent(identifier)}`
+        : '/strategies/modules',
+      method: identifier ? 'PUT' : 'POST',
+      searchParams: step,
+      body: payload,
+      schema: strategyModuleOperationResponseSchema,
+    });
+    if ('preview' in step !== (data.status === 'validated'))
+      throw new Error('Unexpected registry response. Check the registry before retrying.');
+    return data;
+  };
+  return 'preview' in step
+    ? execute()
+    : confirmedOperation(
+        'The gateway did not confirm the registered revision. Check the registry before trying again.',
+        execute,
+      );
 }
 
-export async function updateStrategyModule(
+export class IncompleteCleanup extends ApiError {
+  constructor(
+    readonly removal: CleanupReceipt['details'],
+    cause: ApiError,
+  ) {
+    super(cause.message, { status: 409, payload: cause.payload, cause });
+    this.name = 'IncompleteCleanup';
+  }
+}
+
+export async function deleteStrategyModule(
   identifier: string,
-  payload: StrategyModulePayload,
-): Promise<StrategyModuleOperationResponse> {
-  const response = await requestJson({
-    path: `/strategies/modules/${encodeURIComponent(identifier)}`,
-    method: 'PUT',
-    body: payload,
-    schema: strategyModuleOperationResponseSchema,
-  });
-  return response as StrategyModuleOperationResponse;
-}
-
-export async function deleteStrategyModule(identifier: string): Promise<void> {
-  await requestJson({
-    path: `/strategies/modules/${encodeURIComponent(identifier)}`,
-    method: 'DELETE',
-  });
+  revision: string,
+  reviewedHashes: readonly string[],
+  beforeSend?: () => void,
+): Promise<void> {
+  const headers = controlHeaders(revision);
+  return confirmedOperation(
+    'Removal not confirmed. Check the registry and instance pins before a new review.',
+    async () => {
+      try {
+        await requestJson({
+          beforeSend,
+          headers,
+          path: `/strategies/modules/${encodeURIComponent(identifier)}`,
+          method: 'DELETE',
+          expectedStatus: 204,
+        });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.payload?.error !== 'revision_cleanup_incomplete')
+          throw error;
+        const receipt = cleanupReceiptSchema.safeParse(error.payload);
+        const reviewed = new Set(reviewedHashes);
+        if (
+          error.status !== 409 ||
+          !receipt.success ||
+          receipt.data.details.selector !== identifier ||
+          !receipt.data.details.remainingHashes.every((hash) => reviewed.has(hash))
+        )
+          throw new Error('Invalid removal receipt');
+        throw new IncompleteCleanup(receipt.data.details, error);
+      }
+    },
+  );
 }
 
 export interface DeleteStrategyTagOptions {
-	allowOrphan?: boolean;
+  allowOrphan?: boolean;
+}
+
+export interface TagReview {
+  previousHash: string;
+  outcomes: StrategyRefreshResult[];
 }
 
 export async function assignStrategyTag(
-	strategy: string,
-	tag: string,
-	payload: StrategyTagAssignmentRequest,
+  strategy: string,
+  tag: string,
+  payload: StrategyTagAssignmentRequest,
+  revision: string,
+  review: TagReview,
+  beforeSend?: () => void,
 ): Promise<StrategyTagMutationResponse> {
-	const response = await requestJson({
-		path: `/strategies/modules/${encodeURIComponent(strategy)}/tags/${encodeURIComponent(tag)}`,
-		method: 'PUT',
-		body: payload,
-		schema: strategyTagMutationResponseSchema,
-	});
-	return response as StrategyTagMutationResponse;
+  const headers = controlHeaders(revision);
+  return checkedRefresh(
+    'Tag change not confirmed. Check the alias and instance pins before a new review.',
+    true,
+    review.outcomes,
+    () =>
+      requestJson({
+        beforeSend,
+        headers,
+        path: `/strategies/modules/${encodeURIComponent(strategy)}/tags/${encodeURIComponent(tag)}`,
+        method: 'PUT',
+        body: payload,
+        expectedStatus: 200,
+        schema: strategyTagMutationResponseSchema.refine(
+          (row) =>
+            row.status === 'tag_assigned' &&
+            row.tag === tag &&
+            row.strategy === strategy &&
+            row.hash === payload.hash &&
+            row.previousHash === review.previousHash &&
+            row.refresh === (payload.refresh ?? true),
+        ),
+      }),
+  );
 }
 
 export async function deleteStrategyTag(
-	strategy: string,
-	tag: string,
-	options?: DeleteStrategyTagOptions,
+  strategy: string,
+  tag: string,
+  options: DeleteStrategyTagOptions | undefined,
+  revision: string,
+  hash: string,
+  beforeSend?: () => void,
 ): Promise<StrategyTagMutationResponse> {
-	const searchParams = options?.allowOrphan ? { allowOrphan: options.allowOrphan } : undefined;
-	const response = await requestJson({
-		path: `/strategies/modules/${encodeURIComponent(strategy)}/tags/${encodeURIComponent(tag)}`,
-		method: 'DELETE',
-		searchParams,
-		schema: strategyTagMutationResponseSchema,
-	});
-	return response as StrategyTagMutationResponse;
+  const searchParams = options?.allowOrphan ? { allowOrphan: true } : undefined;
+  const headers = controlHeaders(revision);
+  return confirmedOperation(
+    'Tag removal not confirmed. Check the registry before a new review.',
+    () =>
+      requestJson({
+        beforeSend,
+        headers,
+        path: `/strategies/modules/${encodeURIComponent(strategy)}/tags/${encodeURIComponent(tag)}`,
+        method: 'DELETE',
+        searchParams,
+        expectedStatus: 200,
+        schema: strategyTagMutationResponseSchema.refine(
+          (row) =>
+            row.status === 'tag_deleted' &&
+            row.tag === tag &&
+            row.strategy === strategy &&
+            row.hash === hash &&
+            row.allowOrphan === !!options?.allowOrphan,
+        ),
+      }),
+  );
 }
 
 export async function refreshStrategyCatalog(
-  payload?: StrategyRefreshRequest,
+  payload: StrategyRefreshRequest,
+  revision: string,
+  reviewed: readonly StrategyRefreshResult[],
+  beforeSend?: () => void,
 ): Promise<StrategyRefreshResponse> {
-  return requestJson({
-    path: '/strategies/refresh',
-    method: 'POST',
-    body: payload,
-    schema: strategyRefreshResponseSchema,
-  });
+  const headers = controlHeaders(revision);
+  const scope =
+    payload.strategies?.length || payload.hashes?.length ? 'partial_refresh' : 'refreshed';
+  return checkedRefresh(
+    'Refresh not confirmed. Check loaded revisions and instance pins before reviewing again.',
+    false,
+    reviewed,
+    () =>
+      requestJson({
+        beforeSend,
+        headers,
+        path: '/strategies/refresh',
+        method: 'POST',
+        body: payload,
+        expectedStatus: 200,
+        schema: strategyRefreshResponseSchema.refine(
+          (receipt) => receipt.status === scope && matchesReview(reviewed, receipt.results),
+        ),
+      }),
+  );
 }
 
 export async function exportStrategyRegistry(): Promise<StrategyRegistryExport> {

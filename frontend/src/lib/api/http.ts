@@ -1,14 +1,58 @@
 import { z } from 'zod';
-import type {
-  StrategyDiagnostic,
-  StrategyErrorResponse,
-  StrategyValidationErrorResponse,
-} from '@/lib/types';
-import { ApiError, StrategyValidationError } from './errors';
+import type { ApiErrorPayload, ContextStatus } from '@/lib/types';
+import { readDocument } from '../document';
+import { decodeUtf8, readUtf8 } from '../utf8';
+import { errorPayloadSchema, contextStatusSchema } from './schemas';
+import { ApiError, UnsentOperation, StrategyValidationError, isUnverifiedContext } from './errors';
 
 const DEFAULT_TIMEOUT_MS = 8000;
-const DEFAULT_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8880';
-const DEFAULT_AUTH_TOKEN = process.env.NEXT_PUBLIC_API_AUTH_TOKEN?.trim() ?? '';
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:8880';
+
+// The write token belongs to this tab, not the public Next.js bundle, a
+// persisted browser store, a query key or the shared server-side module.
+let controlToken = '';
+let accessVersion = 0;
+type AccessLoss = 'unauthorized' | 'disabled';
+const expired = new Set<(reason: AccessLoss) => void>();
+
+type UnverifiedListener = (status: ContextStatus) => void;
+const uncertain = new Set<UnverifiedListener>();
+export function reportUnverifiedContext(status: ContextStatus) {
+  for (const listener of uncertain) listener(status);
+}
+
+// Direct reads during an export or a preflight can discover a lost
+// commit before the next status poll.
+export function onContextUnverified(listener: UnverifiedListener) {
+  uncertain.add(listener);
+  return () => {
+    uncertain.delete(listener);
+  };
+}
+
+export function onControlTokenRejected(revoke: (reason: AccessLoss) => void) {
+  expired.add(revoke);
+  return () => {
+    expired.delete(revoke);
+  };
+}
+
+export function setControlToken(token: string): void {
+  if (typeof window !== 'undefined') {
+    accessVersion++;
+    controlToken = token.trim();
+  }
+}
+
+// A review may await several public reads before its first authenticated
+// request. Even clearing and restoring the same token invalidates that chain.
+export function bindAccess() {
+  const version = accessVersion;
+  return () => {
+    if (version !== accessVersion)
+      throw new UnsentOperation('Access changed. Review the action again.');
+  };
+}
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'HEAD';
 
@@ -22,6 +66,13 @@ type SearchParamValue =
 
 export interface BaseRequestOptions {
   path: string;
+  // Synchronous pre-dispatch check only. Never link the review lifetime
+  // to the signal of a request already handed to fetch.
+  beforeSend?: () => void;
+  authenticatedRead?: boolean;
+  expectedStatus?: number;
+  // Validate a typed rejection before the generic schema can strip fields.
+  errorSchemas?: Partial<Record<number, z.ZodType<ApiErrorPayload>>>;
   method?: HttpMethod;
   searchParams?: Record<string, SearchParamValue>;
   signal?: AbortSignal;
@@ -29,15 +80,22 @@ export interface BaseRequestOptions {
   timeoutMs?: number | null;
 }
 
-export interface JsonRequestOptions<TSchema extends z.ZodTypeAny | undefined = z.ZodTypeAny>
-  extends BaseRequestOptions {
+interface DocumentRequest<Media extends string> extends BaseRequestOptions {
   body?: unknown;
-  schema?: TSchema;
+  // Opt into application/gzip in addition to the stated media type.
+  // HTTP Content-Encoding is handled transparently by fetch.
+  gzipFor?: Media;
 }
 
-export interface TextRequestOptions extends BaseRequestOptions {
-  body?: unknown;
+export interface JsonRequestOptions<
+  TSchema extends z.ZodTypeAny | undefined = z.ZodTypeAny,
+> extends DocumentRequest<'application/json'> {
+  schema?: TSchema;
+  // Check original numeric literals before reading a policy or backup.
+  controlDocument?: boolean;
 }
+
+export type TextRequestOptions = DocumentRequest<'application/x-ndjson'>;
 
 export interface HttpClient {
   request(options: BaseRequestOptions & { body?: unknown }): Promise<Response>;
@@ -60,55 +118,154 @@ export interface HttpClientConfig {
   baseURL?: string;
   timeoutMs?: number;
   defaultHeaders?: HeadersInit;
-  authToken?: string | null;
+  authToken?: string | (() => string) | null;
   telemetryHeaders?: TelemetryHeadersProvider;
   fetchImplementation?: typeof fetch;
+  onUnauthorized?: (reason: AccessLoss) => void;
+  onContextUnverified?: UnverifiedListener;
 }
 
 const defaultTelemetryHeaders: NonNullable<TelemetryHeadersProvider> = () => ({
-  'x-meltica-client': 'web',
   'x-meltica-request-id': generateRequestId(),
-  'x-meltica-sent-at': new Date().toISOString(),
 });
 
 export function createHttpClient(config: HttpClientConfig = {}): HttpClient {
-  const baseURL = config.baseURL ?? DEFAULT_BASE_URL;
+  const baseURL = config.baseURL ?? API_BASE_URL;
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const fetchImpl = config.fetchImplementation ?? fetch;
   const defaultHeaders = new Headers(config.defaultHeaders);
-  const authToken = (config.authToken ?? DEFAULT_AUTH_TOKEN).trim();
-  if (authToken !== '' && !defaultHeaders.has('Authorization')) {
-    defaultHeaders.set('Authorization', `Bearer ${authToken}`);
-  }
-  const telemetryProvider = config.telemetryHeaders ?? defaultTelemetryHeaders;
+  const telemetryProvider =
+    config.telemetryHeaders === undefined ? defaultTelemetryHeaders : config.telemetryHeaders;
 
-  async function sendRequest(options: BaseRequestOptions & { body?: unknown }): Promise<Response> {
-    const { path, method = 'GET', body, searchParams, signal, headers, timeoutMs: perRequestTimeout } = options;
+  async function sendRequest<T>(
+    options: BaseRequestOptions & { body?: unknown },
+    consume: (response: Response, signal?: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const {
+      path,
+      method = 'GET',
+      body,
+      searchParams,
+      signal,
+      headers,
+      timeoutMs: perRequestTimeout,
+    } = options;
     const url = buildURL(baseURL, path, searchParams);
+    const generation = accessVersion;
     const requestHeaders = new Headers(defaultHeaders);
+    if (
+      (options.authenticatedRead || (method !== 'GET' && method !== 'HEAD')) &&
+      !requestHeaders.has('Authorization')
+    ) {
+      const token = (
+        typeof config.authToken === 'function' ? config.authToken() : config.authToken
+      )?.trim();
+      if (token) requestHeaders.set('Authorization', `Bearer ${token}`);
+    }
     const telemetry = await telemetryProvider?.();
+    if (
+      generation !== accessVersion &&
+      (options.authenticatedRead || (method !== 'GET' && method !== 'HEAD'))
+    )
+      throw new UnsentOperation('Access changed. Review the action again.');
     mergeHeaders(requestHeaders, telemetry);
     mergeHeaders(requestHeaders, headers);
     prepareHeaders(requestHeaders, body);
 
-    const { signal: resolvedSignal, cleanup } = createRequestSignal(perRequestTimeout ?? timeoutMs, signal);
+    const { signal: resolvedSignal, cleanup } = createRequestSignal(
+      perRequestTimeout === undefined ? timeoutMs : perRequestTimeout,
+      signal,
+    );
 
+    const revoke = (reason: AccessLoss) => {
+      // A late rejection must not clear a replacement token.
+      const current =
+        typeof config.authToken === 'function' ? config.authToken() : config.authToken;
+      if (
+        generation === accessVersion &&
+        current &&
+        requestHeaders.get('Authorization') === 'Bearer ' + current
+      )
+        config.onUnauthorized?.(reason);
+    };
     try {
-      const response = await fetchImpl(url, {
+      options.beforeSend?.();
+      const response = await (config.fetchImplementation ?? fetch)(url, {
+        redirect: 'error',
+        cache: 'no-store',
         method,
         signal: resolvedSignal,
         headers: requestHeaders,
         body: serializeBody(method, body),
       });
+      if (response.status === 401) revoke('unauthorized');
       if (!response.ok) {
-        await handleError(response);
+        await handleError(response, options.errorSchemas?.[response.status]);
       }
-      return response;
+      if (options.expectedStatus !== undefined && response.status !== options.expectedStatus)
+        throw new ApiError('Unexpected gateway status', { status: response.status });
+      return await consume(response, resolvedSignal);
     } catch (error) {
+      if (error instanceof ApiError && config.onContextUnverified) {
+        const payload = error.payload;
+        if (isUnverifiedContext(error)) {
+          if (payload?.error === 'context_restore_unverified')
+            config.onContextUnverified({ contextState: 'restore_unverified' });
+          else {
+            const status = contextStatusSchema.safeParse(payload?.details);
+            config.onContextUnverified(
+              status.success && status.data.contextState === 'change_unverified'
+                ? status.data
+                : { contextState: 'change_unverified' },
+            );
+          }
+        } else if (error.status === 409 && payload?.error === 'refresh_incomplete') {
+          const status = contextStatusSchema.safeParse(payload.details?.context);
+          if (status.success && status.data.contextState !== 'ready')
+            config.onContextUnverified(status.data);
+        }
+      }
+      // Only a protected read can establish that the gateway has
+      // disabled authentication. Ordinary permission denials are local.
+      if (
+        method === 'GET' &&
+        options.authenticatedRead &&
+        error instanceof ApiError &&
+        error.status === 403 &&
+        (error.payload?.error === 'transfer access disabled' ||
+          error.payload?.error ===
+            'configure gateway authentication before managing strategy sources' ||
+          error.payload?.error === 'configure gateway authentication before viewing Git source' ||
+          error.payload?.error ===
+            'configure gateway authentication before viewing the order journal')
+      )
+        revoke('disabled');
       throw normalizeFetchError(error, resolvedSignal);
     } finally {
       cleanup();
     }
+  }
+
+  function sendDocument<T>(
+    options: DocumentRequest<string>,
+    format: 'json' | 'raw',
+    consume: (text: string, status: number) => T,
+  ) {
+    const media = typeof DecompressionStream === 'function' && options.gzipFor;
+    if (media) {
+      const headers = new Headers(options.headers);
+      headers.set('Accept', 'application/gzip, ' + media);
+      options = { ...options, headers };
+    }
+    return sendRequest(options, async (response, signal) => {
+      const compressed =
+        media &&
+        response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() ===
+          'application/gzip';
+      const text = compressed
+        ? await readCompressed(response, format, signal)
+        : await readUtf8(response, format);
+      return consume(text, response.status);
+    });
   }
 
   function requestJson<TSchema extends z.ZodTypeAny>(
@@ -120,8 +277,9 @@ export function createHttpClient(config: HttpClientConfig = {}): HttpClient {
   async function requestJson<TSchema extends z.ZodTypeAny | undefined>(
     options: JsonRequestOptions<TSchema>,
   ): Promise<TSchema extends z.ZodTypeAny ? z.infer<TSchema> : void> {
-    const response = await sendRequest(options);
-    const data = await parseJSONResponse(response);
+    const data = await sendDocument(options, 'json', (text, status) =>
+      parseJSON(text, status, options.controlDocument),
+    );
     if (!options.schema) {
       return undefined as TSchema extends z.ZodTypeAny ? z.infer<TSchema> : void;
     }
@@ -129,20 +287,31 @@ export function createHttpClient(config: HttpClientConfig = {}): HttpClient {
   }
 
   async function requestText(options: TextRequestOptions): Promise<string> {
-    const response = await sendRequest(options);
-    return response.text();
+    return sendDocument(options, 'raw', (text) => text);
   }
 
   return {
-    request: sendRequest,
+    request: (options) => sendRequest(options, async (response) => response),
     requestJson,
     requestText,
   };
 }
 
 function buildURL(baseURL: string, path: string, params?: Record<string, SearchParamValue>): URL {
-  const trimmedPath = path.startsWith('/') ? path : `/${path}`;
-  const url = new URL(trimmedPath, baseURL);
+  const base = new URL(baseURL);
+  if (
+    !['http:', 'https:'].includes(base.protocol) ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash
+  ) {
+    throw new ApiError('Invalid gateway base URL');
+  }
+  if (path.startsWith('//') || path.includes('\\'))
+    throw new ApiError('Invalid gateway request path');
+  const url = new URL(`${base.href.replace(/\/$/, '')}/${path.replace(/^\//, '')}`);
+  if (url.origin !== base.origin) throw new ApiError('Invalid gateway request origin');
   if (!params) {
     return url;
   }
@@ -181,7 +350,7 @@ function mergeHeaders(target: Headers, value?: HeadersInit | null): void {
 }
 
 function prepareHeaders(headers: Headers, body: unknown): void {
-  if (body instanceof FormData) {
+  if (body === undefined || body instanceof FormData) {
     return;
   }
   if (!headers.has('Content-Type')) {
@@ -235,107 +404,30 @@ function createRequestSignal(timeoutMs?: number | null, upstream?: AbortSignal) 
   return { signal: controller.signal, cleanup } as const;
 }
 
-function safeParseJSON(text: string): unknown {
-  if (!text) {
-    return undefined;
+async function handleError(
+  response: Response,
+  schema: z.ZodType<ApiErrorPayload> = errorPayloadSchema,
+): Promise<never> {
+  // A contradictory or truncated error document cannot establish rejection.
+  // Keep the HTTP status (in particular 401), never the damaged payload.
+  const payload = await readUtf8(response, 'json')
+    .then(readDocument)
+    .catch(() => undefined);
+  const result = schema.safeParse(payload);
+  const parsed = result.success ? result.data : null;
+  if (response.status === 401) {
+    throw new ApiError('Authentication required. Set or replace the gateway token in Access.', {
+      status: 401,
+      payload: parsed,
+    });
   }
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
-function parseDiagnostics(source: unknown): StrategyDiagnostic[] {
-  if (!Array.isArray(source)) {
-    return [];
-  }
-  return source
-    .map((entry) => {
-      if (!entry || typeof entry !== 'object') {
-        return null;
-      }
-      const record = entry as Record<string, unknown>;
-      const stage =
-        typeof record.stage === 'string' && record.stage.trim().length > 0
-          ? record.stage.trim()
-          : undefined;
-      const message =
-        typeof record.message === 'string' && record.message.trim().length > 0
-          ? record.message.trim()
-          : undefined;
-      if (!stage && !message) {
-        return null;
-      }
-      const line =
-        typeof record.line === 'number'
-          ? record.line
-          : Number.isFinite(record.line)
-            ? Number(record.line)
-            : undefined;
-      const column =
-        typeof record.column === 'number'
-          ? record.column
-          : Number.isFinite(record.column)
-            ? Number(record.column)
-            : undefined;
-      const hint =
-        typeof record.hint === 'string' && record.hint.trim().length > 0
-          ? record.hint.trim()
-          : undefined;
-      return {
-        ...(stage ? { stage } : {}),
-        ...(message ? { message } : {}),
-        ...(line !== undefined ? { line } : {}),
-        ...(column !== undefined ? { column } : {}),
-        ...(hint ? { hint } : {}),
-      };
-    })
-    .filter((entry): entry is StrategyDiagnostic => Boolean(entry));
-}
-
-function parseErrorPayload(payload: unknown): StrategyErrorResponse | null {
-  if (!payload || typeof payload !== 'object') {
-    return null;
-  }
-  const record = payload as Record<string, unknown>;
-  const diagnostics = parseDiagnostics(record.diagnostics);
-  const message =
-    typeof record.message === 'string' && record.message.trim().length > 0
-      ? record.message.trim()
-      : undefined;
-  const error =
-    typeof record.error === 'string' && record.error.trim().length > 0
-      ? record.error.trim()
-      : undefined;
-  const status =
-    typeof record.status === 'string' && record.status.trim().length > 0
-      ? record.status.trim()
-      : undefined;
-
-  if (!status && !error && !message && diagnostics.length === 0) {
-    return null;
-  }
-
-  return {
-    status,
-    error: error ?? 'request_failed',
-    message,
-    diagnostics,
-  } satisfies StrategyErrorResponse;
-}
-
-async function handleError(response: Response): Promise<never> {
-  const bodyText = await response.text();
-  const payload = safeParseJSON(bodyText);
-  const parsed = parseErrorPayload(payload);
   if (response.status === 422 && parsed?.error === 'strategy_validation_failed') {
     const message =
       parsed.message && parsed.message.trim().length > 0
         ? parsed.message
         : 'Strategy validation failed';
     throw new StrategyValidationError(message, {
-      response: parsed as StrategyValidationErrorResponse,
+      response: parsed,
       diagnostics: parsed.diagnostics ?? [],
     });
   }
@@ -348,24 +440,43 @@ async function handleError(response: Response): Promise<never> {
   throw new ApiError(message, { status: response.status, payload: parsed });
 }
 
-async function parseJSONResponse(response: Response): Promise<unknown> {
-  const text = await response.text();
+async function readCompressed(response: Response, format: 'raw' | 'json', signal?: AbortSignal) {
+  let bytes: ArrayBuffer;
+  try {
+    if (!response.body) throw new Error('Missing compressed body');
+    const stream = response.body.pipeThrough(new DecompressionStream('gzip'), { signal });
+    bytes = await new Response(stream).arrayBuffer();
+  } catch (cause) {
+    throw new Error('Unable to read the compressed response.', { cause });
+  }
+  // A queued response may finish after the fetch has already closed.
+  signal?.throwIfAborted();
+  return decodeUtf8(bytes, format);
+}
+
+function parseJSON(text: string, status: number, controlDocument = false): unknown {
   if (!text) {
     return undefined;
   }
+  if (controlDocument) return readDocument(text);
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new ApiError('Invalid JSON response', { status: response.status });
+    throw new ApiError('Invalid JSON response', { status });
   }
 }
 
-const defaultClient = createHttpClient();
+const defaultClient = createHttpClient({
+  authToken: () => controlToken,
+  onContextUnverified: reportUnverifiedContext,
+  onUnauthorized(reason) {
+    setControlToken('');
+    for (const revoke of expired) revoke(reason);
+  },
+});
 
 export const requestJson = defaultClient.requestJson;
 export const requestText = defaultClient.requestText;
-export const sendRequest = defaultClient.request;
-export const httpClient = defaultClient;
 
 function generateRequestId(): string {
   const globalCrypto = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
@@ -380,7 +491,7 @@ function normalizeFetchError(error: unknown, signal?: AbortSignal): ApiError {
     return error;
   }
 
-  if (isAbortError(error)) {
+  if (signal?.aborted || isAbortError(error)) {
     const reason = extractAbortReason(signal);
     const message = reason ?? 'Request was cancelled';
     return new ApiError(message, { cause: error });

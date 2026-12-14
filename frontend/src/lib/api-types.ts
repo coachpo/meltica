@@ -4,6 +4,648 @@
  */
 
 export interface paths {
+    "/strategies/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List strategy subscriptions without fetching Git */
+        get: operations["listStrategySources"];
+        put?: never;
+        /** Add a source without synchronizing it */
+        post: operations["addStrategySource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove the reviewed subscription and its snapshot
+         * @description Registered files, publisher claims, aliases, instances and prior orders are retained.
+         */
+        delete: operations["removeStrategySource"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fetch and validate one Git commit
+         * @description Only this action connects to Git. Concurrent requests for this source conflict. A fetch or validation failure preserves the previous snapshot and advances syncRevision. No registration or runtime changes.
+         */
+        post: operations["syncStrategySource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Compare a source snapshot with the gateway registry */
+        get: operations["strategySourceSnapshot"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}/script": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the original bytes of a snapshot revision */
+        get: operations["strategySourceScript"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review registration and the resulting alias and instance changes */
+        post: operations["reviewSourceRegistration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/strategies/sources/{id}/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register selected immutable revisions without refreshing or starting instances */
+        post: operations["registerSourceRevisions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the order journal across active and retired origins
+         * @description Authenticated; includes unresolved orders after an instance is removed or replaced. Filter by originId rather than a reusable name. Repeating state matches any supplied state. archived=true selects retired definitions only.
+         */
+        get: operations["orderJournal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{order}/executions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read fills by exact order ID independently of strategy lifetime */
+        get: operations["journalExecutions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/control/revision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Begin a consistent review of a control change
+         * @description Not a credential. Never cache or automatically retry with a new revision. When contextState is not ready, do not infer the durable definition or restart intent from runtime reads.
+         */
+        get: operations["getControlRevision"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read gateway transfer availability without querying any account
+         * @description Enabled is false during recovery and when manual transfer writes are disabled. History is independent: true identifies an authenticated journal even when writes are disabled. Failed status or impact reads are not evidence of an unconfigured service or of an empty journal.
+         */
+        get: operations["transferStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Review unresolved debits before removing connections or replacing account access
+         * @description Protected, local read of the complete set of pending and unknown requests held under the named connection aliases. Includes unsent claims. Does not read an exchange account or send an instruction. Available with history even when manual transfer writes are disabled. Read after GET /control/revision.
+         */
+        get: operations["getTransferImpact"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List internal transfer attempts, newest first
+         * @description Search the complete local journal including removed providers. Filter before pagination. No venue request.
+         */
+        get: operations["listTransfers"];
+        put?: never;
+        /**
+         * Submit an operator-confirmed internal transfer once
+         * @description Rechecks account mode, permission, allowance, dependency origins and ownership of the gateway writer lease. Only this endpoint can issue a transfer. HTTP success can carry a failed, unknown or pending outcome.
+         */
+        post: operations["submitTransfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify the provider account mode and permissions */
+        post: operations["inspectAccount"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review a one-hop internal transfer without moving funds */
+        post: operations["reviewTransfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a local transfer record without contacting an exchange */
+        get: operations["getTransfer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transfers/{id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check the existing transfer without resubmitting
+         * @description Scope local seals a verified unsent claim as not_sent, or only rereads its current local result. Scope exchange permits a signed read by exact identifiers. Neither scope can submit funds. Absence of a match is not rejection.
+         */
+        post: operations["checkTransfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search active and saved local simulations
+         * @description Match all local runs before ordering and paging. The default order is most recent start first; ties use started descending, then ID ascending. Recheck totals if the set changes between pages.
+         */
+        get: operations["listSimulations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect a virtual book and its full trace */
+        get: operations["getSimulation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations/backtest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue a deterministic run over a closed local archive range
+         * @description Uses stored public events only. A gap or missing valuation reference fails the run rather than fabricating a price. Cancel via DELETE /markets/jobs/{id}.
+         */
+        post: operations["launchBacktest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations/paper": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a paper session on the public trade stream
+         * @description Never submits an exchange order. Stop via DELETE /markets/jobs/{id}.
+         */
+        post: operations["launchPaper"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations/{id}/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queue an instruction in a running local paper book */
+        post: operations["placePaperOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/simulations/{id}/orders/{order}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Request cancellation in a running local paper book */
+        post: operations["cancelPaperOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/families": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List public option families or event series */
+        get: operations["marketFamilies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh one public listing scope */
+        post: operations["discoverMarkets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/instruments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search the local market catalog */
+        get: operations["marketInstruments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/instrument": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one instrument including retired metadata */
+        get: operations["getMarket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/quote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch public best bid and ask */
+        get: operations["marketQuote"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read series counts and archive footprint */
+        get: operations["marketInventory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Schedule public backfill for uncovered intervals */
+        post: operations["archiveHistory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/record": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record live trades until stopped */
+        post: operations["recordMarket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Query a local half-open interval */
+        get: operations["marketEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Replay the local archive in event order
+         * @description NDJSON. Header with instrument, window and gaps, then gap or point and availableAt records, then complete=true. Zero speed is unpaced. At most 250000 records.
+         */
+        get: operations["replayMarket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List market workers and recent outcomes
+         * @description All registered active tasks and the latest 64 completed in this gateway process. A simulation becomes visible after its initial snapshot is registered. Absence does not prove that a request was rejected. Launch IDs are not credentials or durable idempotency keys.
+         */
+        get: operations["listMarketJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/markets/jobs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Request cancellation of an active market task
+         * @description Returns 409 once the simulation has started saving. A 202 acknowledges a stop request, not the final result. If stopped while awaiting the settlement value, inspect the unsettled position and message in the report.
+         */
+        delete: operations["stopMarketJob"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/strategies": {
         parameters: {
             query?: never;
@@ -11,6 +653,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List available strategies */
         get: operations["listStrategies"];
         put?: never;
         post?: never;
@@ -20,13 +663,14 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/strategies/{name}": {
+    "/strategies/catalog/{name}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
+        /** Retrieve a single strategy by identifier */
         get: operations["getStrategy"];
         put?: never;
         post?: never;
@@ -43,7 +687,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Exposes registry metadata only (no embedded runtime usage data). */
+        /**
+         * List JavaScript strategy modules available to the runtime
+         * @description Exposes registry metadata only (no embedded runtime usage data). Repository
+         *     addresses require a valid bearer. The deprecated
+         *     `runningOnly` query parameter now triggers HTTP 400 when supplied.
+         */
         get: operations["listStrategyModules"];
         put?: never;
         /** Upload or register a new strategy module revision */
@@ -64,10 +713,21 @@ export interface paths {
             };
             cookie?: never;
         };
+        /**
+         * Fetch metadata for a specific module selector
+         * @description Repository addresses are omitted without a valid bearer.
+         */
         get: operations["getStrategyModule"];
+        /** Stage a new revision of the selected strategy */
         put: operations["updateStrategyModule"];
         post?: never;
-        /** @description Query `/strategies/modules/{selector}/usage` first for runtime pin details. */
+        /**
+         * Remove a module revision
+         * @description A name removes the entire strategy. A qualified selector removes one revision
+         *     and its aliases. Running and stopped instance pins block removal with HTTP 409.
+         *     A pin conflict identifies the selector and all dependent instance IDs.
+         *     Removal commits before file cleanup. A cleanup conflict does not undo removal.
+         */
         delete: operations["deleteStrategyModule"];
         options?: never;
         head?: never;
@@ -81,7 +741,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download the raw JavaScript source for a module */
+        /**
+         * Download the raw JavaScript source for a module
+         * @description Source under a Git-owned strategy name requires a configured gateway bearer, including local edits of that name. Check sourceRestricted on the module. Other local uploads remain publicly readable.
+         */
         get: operations["getStrategyModuleSource"];
         put?: never;
         post?: never;
@@ -113,7 +776,9 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
+                /** @description Strategy name */
                 name: string;
+                /** @description Case-sensitive UTF-8 alias without leading or trailing whitespace (including U+0085 and U+FEFF). The full name and tag must not form a bare SHA-256 digest. */
                 tag: string;
             };
             cookie?: never;
@@ -121,13 +786,16 @@ export interface paths {
         get?: never;
         /**
          * Reassign a tag alias to a different hash
-         * @description Inspect `/strategies/modules/{selector}/usage` before mutating tags for runtime pin details.
+         * @description Updates `registry.json` to point the tag at a new hash. By default a changed pin can restart a running instance immediately. Disabling refresh does not postpone the alias change. Clients that need runtime pin
+         *     details should inspect `/strategies/modules/{selector}/usage` before mutating tags.
+         *     Assignment can commit before a reload fails; inspect the 409 response.
          */
         put: operations["assignStrategyModuleTag"];
         post?: never;
         /**
          * Remove a tag alias from the registry
-         * @description Inspect `/strategies/modules/{selector}/usage` before deleting tags for runtime pin details.
+         * @description Deletes the alias, not the revision it points to. Check
+         *     `/strategies/modules/{selector}/usage` before changing a tag in use.
          */
         delete: operations["deleteStrategyModuleTag"];
         options?: never;
@@ -159,7 +827,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Export registry.json merged with live usage */
+        /**
+         * Compare the committed registry with live usage (not a backup)
+         * @description The opaque revision includes retained publisher reservations for deleted names, which are not listed as active entries. Without authentication, repository addresses are withheld.
+         */
         get: operations["exportStrategyRegistry"];
         put?: never;
         post?: never;
@@ -176,8 +847,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List provider runtimes */
         get: operations["listProviders"];
         put?: never;
+        /** Create a provider */
         post: operations["createProvider"];
         delete?: never;
         options?: never;
@@ -194,9 +867,18 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Fetch a provider */
         get: operations["getProvider"];
+        /**
+         * Replace provider settings and optionally request asynchronous startup
+         * @description Gateway-configured providers are read-only apart from start and stop. Stop dependent instances first. Omitted credentials are kept for the same adapter unless clearCredentials is true. An adapter with order history cannot be changed.
+         */
         put: operations["updateProvider"];
         post?: never;
+        /**
+         * Remove a provider
+         * @description Deletes connection settings and balance history. Order history may block removal. Transfer records and unresolved debit holds survive; exchange checks need the original alias and account.
+         */
         delete: operations["deleteProvider"];
         options?: never;
         head?: never;
@@ -229,6 +911,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Stop dependent instances, then stop the provider */
         post: operations["stopProvider"];
         delete?: never;
         options?: never;
@@ -277,6 +960,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** Retrieve adapter metadata */
         get: operations["getAdapter"];
         put?: never;
         post?: never;
@@ -293,8 +977,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List strategy instances */
         get: operations["listInstances"];
         put?: never;
+        /**
+         * Create a strategy instance
+         * @description Register a stopped instance using the providers and catalog reviewed under the supplied gateway revision.
+         */
         post: operations["createInstance"];
         delete?: never;
         options?: never;
@@ -311,9 +1000,15 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Fetch an instance snapshot */
         get: operations["getInstance"];
+        /**
+         * Update an instance
+         * @description Keep the instance ID fixed. A different strategy, effective digest or set of provider/symbol assignments stops the old instance and saves a stopped definition with a new origin. Start it separately. Changing settings alone keeps the origin and restarts a previously running instance. Explicit runtime refresh remains a separate operation. Original orders remain in GET /orders and are not canceled.
+         */
         put: operations["updateInstance"];
         post?: never;
+        /** Delete an instance */
         delete: operations["deleteInstance"];
         options?: never;
         head?: never;
@@ -329,6 +1024,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Start an instance */
         post: operations["startInstance"];
         delete?: never;
         options?: never;
@@ -345,6 +1041,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Stop an instance */
         post: operations["stopInstance"];
         delete?: never;
         options?: never;
@@ -386,6 +1083,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/risk/halt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Latch a durable halt for new spot orders
+         * @description Requires configured gateway authentication. Already dispatched orders are not canceled. Does not close positions or stop simulations.
+         */
+        post: operations["haltOrders"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risk/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm the reviewed halt revision and reset its breach count
+         * @description Requires configured gateway authentication and two reviewed versions. Read the control revision before checking running strategies, providers and the current gate. The body revision identifies the halt. A control change requires a new review, even if the gate is unchanged. Does not cancel open orders.
+         */
+        post: operations["resumeOrders"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risk/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconcile reservations by exact order identity
+         * @description Requires a running provider and configured gateway authentication. Performs read-only venue lookups for the verified owner including other local aliases. Projects order history and risk exposure locally. Confirmed fills or rejections can trigger an automatic halt. Can resolve a pending projection block, but never clears a latched halt, cancels or resubmits an order. Check unresolved before relying on the result.
+         */
+        post: operations["reconcileOrders"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/risk/limits": {
         parameters: {
             query?: never;
@@ -395,7 +1152,10 @@ export interface paths {
         };
         /** Retrieve runtime risk limits */
         get: operations["getRiskLimits"];
-        /** Apply runtime risk limits */
+        /**
+         * Replace the complete in-memory risk configuration
+         * @description Does not reset an active halt. A gateway restart reads configured limits from YAML.
+         */
         put: operations["updateRiskLimits"];
         post?: never;
         delete?: never;
@@ -414,7 +1174,17 @@ export interface paths {
         /** Export providers, lambdas, and risk config */
         get: operations["exportContext"];
         put?: never;
-        /** Restore providers, lambdas, and risk config from a backup */
+        /**
+         * Replace the dynamic context with a complete snapshot
+         * @description All three sections are required. Empty arrays explicitly remove dynamic resources.
+         *     Retained order origins keep their history. Restore checks module pins before replacing
+         *     definitions in one transaction. Restored resources are stopped. Provider
+         *     credentials are never imported, but existing credentials for the same name and
+         *     adapter are retained. The risk override is process-local. Replacing an effective revision or scope creates a new order origin. Historical orders and fills remain bound to the prior origin.
+         *     A verified rollback permits restarting the previous running instances. An
+         *     unknown outcome stops dynamic resources without retrying the import.
+         *     See GET /control/revision before relying on subsequent runtime reads.
+         */
         post: operations["restoreContext"];
         delete?: never;
         options?: never;
@@ -436,7 +1206,7 @@ export interface components {
         Strategy: {
             name: string;
             displayName: string;
-            description: string;
+            description?: string;
             tag?: string;
             config: components["schemas"]["StrategyConfig"][];
             events: string[];
@@ -445,112 +1215,262 @@ export interface components {
             strategies: components["schemas"]["Strategy"][];
         };
         StrategyModuleRevision: {
+            origin: components["schemas"]["StrategyOrigin"];
+            contract: number;
             hash: string;
             tag?: string;
             path: string;
             /** Format: int64 */
             size: number;
+            alias?: string;
             retired?: boolean;
         };
         StrategyModuleSummary: {
+            /** @description Reading any script for this name requires a configured gateway bearer. */
+            sourceRestricted: boolean;
+            origin: components["schemas"]["StrategyOrigin"];
+            contract: number;
             name: string;
             file: string;
             path: string;
+            /** @description Hash of the revision currently selected for the module */
             selectedRevisionHash: string;
-            selectedRevisionTag?: string;
+            /** @description The hash that would become latest if the current latest revision were removed. Computed from the complete loaded catalog, regardless of the revision selected or any list filter. Omitted if no other revision exists. Does not grant deletion. */
+            latestReplacementHash?: string;
+            /** @description Tag associated with the currently selected revision */
+            selectedRevisionTag: string;
             tags: string[];
-            tagAliases?: {
+            tagAliases: {
                 [key: string]: string;
             };
-            revisions?: components["schemas"]["StrategyModuleRevision"][];
+            revisions: components["schemas"]["StrategyModuleRevision"][];
             /** Format: int64 */
             size: number;
             metadata: components["schemas"]["Strategy"];
         };
         StrategyModulesResponse: {
             modules: components["schemas"]["StrategyModuleSummary"][];
-            total?: number;
-            offset?: number;
-            limit?: number | null;
-            strategyDirectory?: string;
+            total: number;
+            offset: number;
+            limit?: number;
         };
         StrategyModulePayload: {
-            /** @description Raw JavaScript source containing module.exports metadata and logic */
+            /** @description Move an existing latest alias only with an explicit accepted preview. */
+            moveLatest?: boolean;
+            /** @description Move an occupied version alias other than latest only with an explicit accepted preview. */
+            moveTag?: boolean;
+            /** @description Raw JavaScript source containing module.exports metadata and logic. The version alias must not form a bare SHA-256 digest when prefixed with the module name and a colon. */
             source: string;
         };
         StrategyModuleResolution: {
-            name?: string;
-            hash?: string;
-            tag?: string;
+            origin: components["schemas"]["StrategyOrigin"];
+            contract: number;
+            name: string;
+            hash: string;
+            tag: string;
             alias?: string;
-            file?: string;
-            path?: string;
+            file: string;
+            path: string;
         };
         StrategyModuleOperationResponse: {
-            status: string;
-            strategyDirectory: string;
-            module?: components["schemas"]["StrategyModuleResolution"];
+            /** @enum {string} */
+            status: "validated" | "pending_refresh";
+            /** @description Present only in a preview. An empty hash means the alias does not exist. */
+            review?: {
+                key: string;
+                latestHash: string;
+                tagHash: string;
+                aliases: components["schemas"]["SourceAliasChange"][];
+                affected: components["schemas"]["SourceImpact"][];
+            };
+            module: components["schemas"]["StrategyModuleResolution"];
         };
+        /** @description A refresh publishes the entire catalog and requires the pre-assignment registryRevision from GET /strategies/registry. Only the matching pins follow the alias. Explicit false updates the alias without loading other staged code. A supplied manifest revision is always checked. */
         StrategyTagAssignmentRequest: {
             hash: string;
-            refresh?: boolean;
+            /**
+             * @default true
+             * @constant
+             */
+            refresh?: true;
+            registryRevision: string;
+        } | {
+            hash: string;
+            /** @constant */
+            refresh: false;
+            registryRevision?: string;
         };
         StrategyTagMutationResponse: {
-            status: string;
+            /** @constant */
+            status: "tag_assigned";
             strategy: string;
             tag: string;
-            hash?: string;
-            previousHash?: string;
-            allowOrphan?: boolean;
-            refresh?: boolean;
+            hash: string;
+            /** @description Empty for a new alias. */
+            previousHash: string;
+            refresh: boolean;
+        } | {
+            /** @constant */
+            status: "tag_deleted";
+            strategy: string;
+            tag: string;
+            hash: string;
+            allowOrphan: boolean;
         };
+        /** @description Omitting both target lists or sending two empty lists checks all instances. Null is rejected. A name selects every pin of that module; name:tag matches the case-sensitive alias (latest includes floating names). name@hash selects that exact selector; bare SHA-256 values match current instance hashes. The full catalog is reloaded even for a targeted check. Instances following a changed selector may restart; a missing selector stops its instance without cancelling orders. */
         StrategyRefreshRequest: {
+            /** @description The opaque registryRevision from GET /strategies/registry shown during review. A mismatch prevents loading any revision. */
+            registryRevision: string;
             hashes?: string[];
             strategies?: string[];
         };
+        /** @description One instance outcome, or a requested selector with no matching instance. Missing selectors stop their instances and preserve the original pin. */
         StrategyRefreshResult: {
             selector: string;
-            strategy?: string;
-            hash?: string;
-            previousHash?: string;
-            instances?: string[];
-            reason?: string;
+            strategy: string;
+            hash: string;
+            previousHash: string;
+            instances: string[];
+            /** @enum {string} */
+            reason: "refreshed" | "alreadyPinned" | "retired";
+        } | {
+            selector: string;
+            /** @constant */
+            reason: "unmatched";
         };
+        IncompleteCleanup: {
+            /** @constant */
+            status: "error";
+            /** @constant */
+            error: "revision_cleanup_incomplete";
+            message: string;
+            details: {
+                /** @description The canonical module, alias or qualified revision removed. */
+                selector: string;
+                /** @description Reviewed digests for which local cleanup was not confirmed, in sorted order. Verify the current manifest and file contents before manual cleanup. */
+                remainingHashes: string[];
+            };
+        };
+        IncompleteRefresh: {
+            /** @constant */
+            status: "error";
+            /** @constant */
+            error: "refresh_incomplete";
+            message: string;
+            details: components["schemas"]["RefreshEffects"];
+        };
+        /** @description The catalog was published. Results lists confirmed per-instance outcomes and unused selectors only. Issues names the unsuccessful steps. Verify each instance's current pin and running state; in particular a failed replacement may have stopped the old run. PreviousHash is the reviewed pin, not a claim about the instance after the operation. */
+        RefreshEffects: {
+            context?: components["schemas"]["ContextStatus"];
+            /** @description The requested alias assignment was committed before this reload. */
+            tagAssigned: boolean;
+            results: components["schemas"]["StrategyRefreshResult"][];
+            issues: {
+                instance: string;
+                selector: string;
+                previousHash: string;
+                /** @enum {string} */
+                stage: "resolve" | "stop" | "configuration" | "replace";
+                /** @description Name only. Never the supplied value. */
+                setting?: string;
+            }[];
+        };
+        /** @description A successful reload always returns a results array. Refreshed means all instances; partial_refresh means targeted, not partial success. Every reviewed instance appears once even if multiple targets matched. Each unused target appears once after normalization. Missing, duplicate or contradictory outcomes do not confirm a refresh. */
         StrategyRefreshResponse: {
-            status: string;
-            results?: components["schemas"]["StrategyRefreshResult"][];
+            /** @enum {string} */
+            status: "refreshed" | "partial_refresh";
+            results: components["schemas"]["StrategyRefreshResult"][];
         };
         ProviderSettings: {
             [key: string]: unknown;
         };
         /** @enum {string} */
         ProviderStatus: "pending" | "starting" | "running" | "stopped" | "failed";
-        Provider: {
+        /** @description Local state at the end of a partially applied provider operation, captured under the control lock. No raw configuration or storage diagnostics. Only startup confirms a new settings generation; it does not confirm the requested start. */
+        ProviderChange: {
+            /**
+             * @description startup: settings saved, but startup acceptance failed or is unverified. dependents: stopping or cleaning up dependent instances was interrupted; no disconnect or settings write was attempted afterwards. disconnect: the disconnect was attempted; check the local provider status and any pending stop on the provider or its dependents.
+             * @enum {string}
+             */
+            stage: "startup" | "dependents" | "disconnect";
             name: string;
-            adapter: string;
+            identifier: string;
+            revision: string;
+            status: components["schemas"]["ProviderStatus"];
+            pendingStop: boolean;
+            /** @description Empty for startup; otherwise the full dependency set. Attempted records that stop was invoked, even for an already offline instance. Pending stop means cleanup or durable intent was not confirmed. Running describes local execution. */
+            dependents: {
+                id: string;
+                /** Format: uuid */
+                originId: string;
+                attempted: boolean;
+                running: boolean;
+                pendingStop: boolean;
+            }[];
+        };
+        ProviderProgressError: {
+            /** @enum {string} */
+            status: "error";
+            message: string;
+            /** @enum {string} */
+            error: "provider_start_incomplete" | "provider_stop_incomplete" | "context_change_unverified" | "context_restore_unverified";
+            details: components["schemas"]["ContextStatus"] & {
+                providerChange: components["schemas"]["ProviderChange"];
+            };
+        };
+        /** @description Running matches status running. Execution readiness requires a running private stream. A pending stop is locally stopped with cleanup or persistence outstanding. Dependencies are distinct instance IDs, included on writes as well as reads; an empty list and zero count may be omitted. An offline summary counts zero live instruments; its detail may include the last cached instrument list. */
+        ProviderRuntime: {
+            name: string;
             identifier: string;
             instrumentCount: number;
+            /**
+             * Format: uuid
+             * @description Opaque version of the active or last cached instrument catalog, absent before its first publication. Each successful catalog refresh publishes a new version even if the row count is unchanged. Not a provider configuration version, approval token, or indication that the connection is running.
+             */
+            instrumentRevision?: string;
+            /** @description The provider is running and its private order stream is acknowledged. Not a trading permission check. */
+            executionReady: boolean;
+            /** @description Opaque configuration generation. Includes credential changes and is invalidated on restart. */
+            revision: string;
+            pendingStop: boolean;
+            /** @description Complete credential group stored. Not evidence of trading or transfer permission. */
+            credentialsConfigured: boolean;
+            /** @description Gateway configuration owns this provider. Excluded from context replacement. */
+            baseline: boolean;
             settings: components["schemas"]["ProviderSettings"];
             running: boolean;
             status: components["schemas"]["ProviderStatus"];
             startupError?: string;
-            dependentInstances?: string[] | null;
-            dependentInstanceCount?: number | null;
+            dependentInstances?: string[];
+            dependentInstanceCount?: number;
+        };
+        Provider: components["schemas"]["ProviderRuntime"] & {
+            adapter: string;
         };
         Instrument: {
-            symbol?: string;
-            type?: string;
-            baseAsset?: string | null;
-            baseCurrency?: string | null;
-            quoteAsset?: string | null;
-            quoteCurrency?: string | null;
-            venue?: string | null;
-            expiry?: string | null;
-            contractValue?: number | null;
+            symbol: string;
+            type: string;
+            baseCurrency: string;
+            quoteCurrency: string;
+            venue: string;
+            expiry?: string;
+            contractValue?: number;
+            contractCurrency?: string;
+            strike?: number;
+            optionType?: string;
+            priceIncrement?: string;
+            quantityIncrement?: string;
+            pricePrecision?: number;
+            quantityPrecision?: number;
+            notionalPrecision?: number;
+            minNotional?: string;
+            minQuantity?: string;
+            maxQuantity?: string;
         };
-        ProviderDetail: components["schemas"]["Provider"] & {
-            instruments?: components["schemas"]["Instrument"][];
-            adapter?: components["schemas"]["AdapterMetadata"];
+        /** @description The adapter identifier matches identifier. Instrument count is the size of the returned list. */
+        ProviderDetail: components["schemas"]["ProviderRuntime"] & {
+            instruments: components["schemas"]["Instrument"][];
+            adapter: components["schemas"]["AdapterMetadata"];
         };
         ProvidersResponse: {
             providers: components["schemas"]["Provider"][];
@@ -563,7 +1483,16 @@ export interface components {
                     [key: string]: unknown;
                 };
             };
+            /**
+             * @description Request asynchronous startup after persisting the settings. Omission requests startup; pass false for settings only.
+             * @default true
+             */
             enabled?: boolean;
+            /**
+             * @description On update, discard existing credentials before applying this request.
+             * @default false
+             */
+            clearCredentials?: boolean;
         };
         ProviderSymbols: {
             symbols: string[];
@@ -578,7 +1507,7 @@ export interface components {
                 name: string;
                 type: string;
                 default?: unknown;
-                description?: string | null;
+                description?: string;
                 required: boolean;
             }[];
         };
@@ -586,6 +1515,8 @@ export interface components {
             adapters: components["schemas"]["AdapterMetadata"][];
         };
         LambdaStrategySpec: {
+            /** @description Expected script API. Saved pins carry the resolved version. An older backup pin without a contract requires API 1. */
+            contract?: number;
             identifier: string;
             selector?: string;
             tag?: string;
@@ -601,25 +1532,47 @@ export interface components {
         ModuleRevisionUsage: {
             strategy: string;
             hash: string;
-            instances?: string[] | null;
+            instances: string[];
             count: number;
             /** Format: date-time */
-            firstSeen?: string | null;
+            firstSeen?: string;
             /** Format: date-time */
-            lastSeen?: string | null;
-            running?: boolean;
+            lastSeen?: string;
+            running: boolean;
+        };
+        ContextStatus: {
+            /**
+             * @description ready means no pending persistence uncertainty in this process, not proof of any past request. restore_unverified leaves all dynamic definitions offline. change_unverified identifies one or more unknown lifecycle results. Other connections, account reports and instances may still run. Neither state accepts further configuration writes, context export or transfer POSTs. Stop, emergency halt, local history and order checks remain available.
+             * @enum {string}
+             */
+            contextState: "ready" | "restore_unverified" | "change_unverified";
+            /** @description Connection names with an unverified setting, route or lifecycle change. */
+            uncertainProviders?: string[];
+            /** @description Instance IDs with unverified persistence. Do not infer the durable restart intent from memory. */
+            uncertainInstances?: string[];
+        };
+        ControlRevision: components["schemas"]["ContextStatus"] & {
+            revision: string;
         };
         InstanceSummary: {
+            /** Format: uuid */
+            originId: string;
+            /** @description Includes unconfirmed commitments. */
+            openOrders: number;
+            pendingStop: boolean;
             id: string;
+            /** @description Protected from dynamic context replacement. */
+            baseline: boolean;
+            dryRun: boolean;
             strategyIdentifier: string;
-            strategyTag?: string | null;
-            strategyHash?: string | null;
-            strategySelector?: string | null;
+            strategyTag?: string;
+            strategyHash: string;
+            strategySelector: string;
             providers: string[];
             aggregatedSymbols: string[];
             running: boolean;
-            usage?: components["schemas"]["ModuleRevisionUsage"] | null;
-            links?: components["schemas"]["InstanceLinks"];
+            usage?: components["schemas"]["ModuleRevisionUsage"];
+            links: components["schemas"]["InstanceLinks"];
         };
         InstanceSpec: {
             id: string;
@@ -628,23 +1581,53 @@ export interface components {
                 [key: string]: components["schemas"]["ProviderSymbols"];
             };
         };
+        /** @description A resolved instance with strategy contract, selector, hash and dry_run flag. Provider names and aggregated symbols match the scope. New owners start stopped. */
         InstanceSnapshotResponse: components["schemas"]["InstanceSpec"] & {
+            strategy: {
+                selector: string;
+                contract: number;
+                hash: string;
+                config: {
+                    dry_run: boolean;
+                } & {
+                    [key: string]: unknown;
+                };
+            };
             providers: string[];
+            baseline: boolean;
+            pendingStop: boolean;
+            /** Format: uuid */
+            originId: string;
+            openOrders: number;
             aggregatedSymbols: string[];
             running: boolean;
-            usage?: components["schemas"]["ModuleRevisionUsage"] | null;
+            usage?: components["schemas"]["ModuleRevisionUsage"];
             links: components["schemas"]["InstanceLinks"];
         };
         InstancesResponse: {
             instances: components["schemas"]["InstanceSummary"][];
         };
+        /** @description Success for this ID and requested action at the time of processing. Read back the current state after any change. */
         InstanceActionResponse: {
             id: string;
-            status: string;
+            /** @enum {string} */
+            status: "ok";
             /** @enum {string} */
             action: "start" | "stop";
         };
         OrderRecord: {
+            /**
+             * Format: uuid
+             * @description Immutable execution owner. Absent for unlinked historical records.
+             */
+            originId?: string;
+            /**
+             * Format: int64
+             * @description Original owner retirement in UTC Unix milliseconds.
+             */
+            retiredAt?: number;
+            strategy?: string;
+            strategyHash?: string;
             id: string;
             provider: string;
             strategyInstance: string;
@@ -653,40 +1636,72 @@ export interface components {
             side: string;
             type: string;
             quantity: string;
-            price?: string | null;
+            price?: string;
             state: string;
-            externalReference?: string | null;
+            externalReference?: string;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             placedAt: number;
             metadata?: {
                 [key: string]: unknown;
             };
-            acknowledgedAt?: number | null;
-            completedAt?: number | null;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
+            acknowledgedAt?: number;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
+            completedAt?: number;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             createdAt: number;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             updatedAt: number;
         };
         OrderHistoryResponse: {
             orders: components["schemas"]["OrderRecord"][];
+            /** @description Number of records returned, not the total history. */
             count: number;
         };
         ExecutionRecord: {
+            /** Format: uuid */
+            originId?: string;
             orderId: string;
             provider: string;
             strategyInstance: string;
             executionId: string;
             quantity: string;
             price: string;
-            fee?: string | null;
-            feeAsset?: string | null;
-            liquidity?: string | null;
+            fee?: string;
+            feeAsset?: string;
+            liquidity?: string;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             tradedAt: number;
             metadata?: {
                 [key: string]: unknown;
             };
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             createdAt: number;
         };
         ExecutionHistoryResponse: {
             executions: components["schemas"]["ExecutionRecord"][];
+            /** @description Number of records returned, not the total history. */
             count: number;
         };
         BalanceRecord: {
@@ -694,15 +1709,28 @@ export interface components {
             asset: string;
             total: string;
             available: string;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             snapshotAt: number;
             metadata?: {
                 [key: string]: unknown;
             };
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             createdAt: number;
+            /**
+             * Format: int64
+             * @description Unix time in milliseconds.
+             */
             updatedAt: number;
         };
         BalanceHistoryResponse: {
             balances: components["schemas"]["BalanceRecord"][];
+            /** @description Number of records returned, not the total history. */
             count: number;
         };
         StrategyModuleUsageResponse: {
@@ -716,8 +1744,11 @@ export interface components {
             limit?: number | null;
         };
         StrategyRegistryExport: {
+            /** @description Opaque version of the staged manifest, independent of usage and the gateway configuration revision. */
+            registryRevision: string;
             registry: {
                 [key: string]: {
+                    owner?: components["schemas"]["StrategyGitOrigin"];
                     tags: {
                         [key: string]: string;
                     };
@@ -725,15 +1756,108 @@ export interface components {
                         [key: string]: {
                             tag: string;
                             path: string;
+                            origin: components["schemas"]["StrategyOrigin"];
+                            contract: number;
                         };
                     };
                 };
             };
             usage: components["schemas"]["ModuleRevisionUsage"][];
         };
+        /** @description Most recent rejected signal in this process, with UTC Unix milliseconds. Does not indicate the current state of trading. */
+        RiskDenial: {
+            /**
+             * Format: uuid
+             * @description Order owner at the time of this signal.
+             */
+            originId: string;
+            /** Format: int64 */
+            at: number;
+            instance: string;
+            provider: string;
+            symbol: string;
+            category: string;
+            reason: string;
+        };
+        HaltRequest: {
+            /** @constant */
+            confirm: true;
+        };
+        ResumeRequest: {
+            /** @constant */
+            confirm: true;
+            revision: string;
+        };
+        ReconcileRequest: {
+            /** @constant */
+            confirm: true;
+            provider: string;
+            /** @description Reviewed provider credential generation. */
+            revision: string;
+        };
+        OrderCheck: {
+            provider: string;
+            symbol: string;
+            clientOrderId: string;
+            state: string;
+            /** @enum {string} */
+            issue?: "lookup_unverified" | "account_unverified" | "projection_unverified";
+        };
+        Reconciliation: {
+            revision: string;
+            /** Format: int64 */
+            checked: number;
+            provider: string;
+            unresolved: number;
+            orders: components["schemas"]["OrderCheck"][];
+        };
+        /** @description Unique alias and canonical symbol. At least one positive decimal; empty disables that bound. Base quantity and native quote notional only. */
+        OrderLimit: {
+            provider: string;
+            symbol: string;
+            maxQuantity: string;
+            maxNotional: string;
+        };
+        /** @description Empty durations disable the individual time caps. Other values use positive Go durations. Current market, subscription, funds and venue constraints remain mandatory. */
+        PreTrade: {
+            maxSignalAge: string;
+            maxPriceAge: string;
+            maxBalanceAge: string;
+            maxThrottleWait: string;
+            orders: components["schemas"]["OrderLimit"][];
+        };
+        /** @description Effective state at the time of the check. Pending projections take precedence over a cooldown; a durable halt or an unavailable store may mask them. Only cooldown includes cooldownUntil. Reaching that time on a client is not evidence that the gate has reopened. */
+        RiskState: {
+            /** @enum {string} */
+            cause: "active" | "manual" | "automatic" | "interrupted" | "cooldown" | "unavailable" | "projecting";
+            revision: string;
+            reservations: number;
+            unconfirmed: number;
+            pendingProjections: number;
+            lastDenial?: components["schemas"]["RiskDenial"];
+            /** @description Whether order submission is currently blocked. */
+            halted: boolean;
+            circuitBreakerOpen: boolean;
+            breachCount: number;
+            /** Format: date-time */
+            cooldownUntil?: string;
+        };
+        RiskSnapshot: {
+            /** @description Gateway authentication is configured. A valid bearer is still required. */
+            manualControl: boolean;
+            limits: components["schemas"]["RiskConfig"];
+            state: components["schemas"]["RiskState"];
+        };
+        RiskUpdateResponse: components["schemas"]["RiskSnapshot"] & {
+            /** @constant */
+            status: "updated";
+        };
+        /** @description Counts are safe integers. Preserve decimal-text limits as strings; do not convert numeric underflow to a zero setting. */
         RiskConfig: {
+            preTrade: components["schemas"]["PreTrade"];
             maxPositionSize: string;
             maxNotionalValue: string;
+            /** @description Label only. The gateway compares quantity times the original market price without currency conversion. */
             notionalCurrency: string;
             orderThrottle: number;
             orderBurst: number;
@@ -744,28 +1868,817 @@ export interface components {
             maxRiskBreaches: number;
             circuitBreaker: {
                 enabled: boolean;
+                /** @description Must be positive when the circuit breaker is enabled. */
                 threshold: number;
+                /** @description Go duration; must be positive when the circuit breaker is enabled. */
                 cooldown: string;
             };
         };
-        ContextBackupPayload: {
-            providers: {
+        ProviderBackup: {
+            name: string;
+            adapter: string;
+            /** @description Sanitized provider configuration, including its nested adapter settings. */
+            config: {
                 [key: string]: unknown;
-            }[];
+            };
+        };
+        /** @description Provider names and instance IDs are each unique under Unicode simple case folding. References use the exact spelling. */
+        ContextBackupPayload: {
+            providers: components["schemas"]["ProviderBackup"][];
             lambdas: components["schemas"]["InstanceSpec"][];
             risk: components["schemas"]["RiskConfig"];
         };
+        /** @description A verified rejection. context_resume_failed means at least one previously running instance did not restart. */
+        RestoreRejected: {
+            /** @enum {string} */
+            status: "error";
+            /** @enum {string} */
+            error: "context_not_applied" | "context_resume_failed";
+            message: string;
+        };
+        /** @description Only HTTP 200 with this receipt confirms application at that instant. Do not infer the current running state or resubmit on an ambiguous response. */
         RestoreContextResponse: {
-            status: string;
+            /** @enum {string} */
+            status: "restored";
+        };
+        StrategyDiagnostic: {
+            /** @enum {string} */
+            stage: "compile" | "execute" | "validation";
+            message: string;
+            line?: number;
+            column?: number;
+            hint?: string;
         };
         ApiErrorPayload: {
+            status?: string;
+            message?: string;
+            diagnostics?: components["schemas"]["StrategyDiagnostic"][];
             error: string;
             details?: {
                 [key: string]: unknown;
             };
         };
+        /** @description OKX segments SPOT, MARGIN, SWAP, FUTURES, OPTION (family required) and EVENTS (series as family). Binance SPOT, UM, CM or OPTION. */
+        MarketScope: {
+            venue: string;
+            segment: string;
+            family?: string;
+        };
+        MarketFamilies: {
+            families: string[];
+        };
+        DiscoveryResult: {
+            count: number;
+        };
+        MarketTickBand: {
+            minPx: string;
+            maxPx: string;
+            tickSz: string;
+        };
+        /** @description The key is venue:segment:nativeId. State and terms come from the last discovery that listed this instrument, not a reconstruction of past filter changes. The model describes sandbox support only. */
+        MarketInstrument: {
+            venue: string;
+            segment: string;
+            family?: string;
+            key: string;
+            nativeId: string;
+            category: string;
+            state: string;
+            listed: boolean;
+            /**
+             * Format: int64
+             * @description Start of the most recent successful catalog check in UTC milliseconds, including absence. Use this version for simulation reviews.
+             */
+            observedAt: number;
+            /**
+             * Format: int64
+             * @description For a delisted instrument only, start of the last check that supplied the stored terms, in UTC milliseconds. Absent if unknown. For listed instruments use observedAt.
+             */
+            retainedTermsAt?: number;
+            /** Format: int64 */
+            listedAt?: number;
+            /** Format: int64 */
+            continuousAt?: number;
+            /** Format: int64 */
+            expires?: number;
+            base?: string;
+            quote?: string;
+            settle?: string;
+            contractType?: string;
+            face?: string;
+            faceCurrency?: string;
+            multiplier?: string;
+            strike?: string;
+            option?: string;
+            rule?: string;
+            assetClass?: string;
+            tick?: string;
+            step?: string;
+            minimum?: string;
+            maximum?: string;
+            marketMinimum?: string;
+            marketMaximum?: string;
+            marketStep?: string;
+            minPrice?: string;
+            maxPrice?: string;
+            minNotional?: string;
+            maxNotional?: string;
+            marketCapUsdt?: string;
+            maxLimitUsd?: string;
+            maxMarketUsd?: string;
+            minMarketNotional?: string;
+            maxMarketNotional?: string;
+            bidUpper?: string;
+            bidLower?: string;
+            askUpper?: string;
+            askLower?: string;
+            bandMinutes?: number;
+            notionalMinutes?: number;
+            maxOrders?: number;
+            orderTypes?: string[];
+            tickBands?: components["schemas"]["MarketTickBand"][];
+            feeds: string[];
+            /** @enum {string} */
+            model: "spot" | "future" | "longOption" | "quotes";
+        };
+        MarketListing: {
+            items: components["schemas"]["MarketInstrument"][];
+            /**
+             * Format: int64
+             * @description Matching instruments before pagination, even if the offset is past the last item.
+             */
+            total: number;
+        };
+        /** @description Public snapshot only. Optional exchange time, mandatory local receipt time in UTC milliseconds. A missing side has no available quote. */
+        MarketQuote: {
+            key: string;
+            /** Format: int64 */
+            time?: number;
+            /** Format: int64 */
+            received: number;
+            bid?: string;
+            ask?: string;
+            bidSize?: string;
+            askSize?: string;
+        };
+        MarketSeries: {
+            key: string;
+            feed: string;
+        };
+        MarketSpan: {
+            /** Format: int64 */
+            from: number;
+            /** Format: int64 */
+            to: number;
+        };
+        /** @description Unix milliseconds [from,to). Minute feeds use the opening time aligned to UTC minutes. Only completed bars are eligible, and become visible at the end of the minute. */
+        MarketWindow: {
+            key: string;
+            feed: string;
+            /** Format: int64 */
+            from: number;
+            /** Format: int64 */
+            to: number;
+        };
+        MarketCursor: {
+            /** Format: int64 */
+            time: number;
+            sequence: string;
+        };
+        /** @description UTC ms with sequence as an exact decimal string. Price means close for 1m and mark1m, realized rate for funding, index price for delivery. Quantity is in the native feed unit. */
+        MarketPoint: {
+            /** Format: int64 */
+            time: number;
+            sequence: string;
+            /** Format: int64 */
+            received: number;
+            origin: string;
+            price: string;
+            quantity?: string;
+            side?: string;
+            open?: string;
+            high?: string;
+            low?: string;
+            firstId?: string;
+            lastId?: string;
+        };
+        /** @description Gaps describe unverified intervals for the requested window, not just this page. Supply both cursor fields for the next page. */
+        MarketSlice: {
+            key: string;
+            feed: string;
+            /** Format: int64 */
+            from: number;
+            /** Format: int64 */
+            to: number;
+            items: components["schemas"]["MarketPoint"][];
+            gaps: components["schemas"]["MarketSpan"][];
+            next?: components["schemas"]["MarketCursor"];
+        };
+        MarketSummary: {
+            key: string;
+            feed: string;
+            /** Format: int64 */
+            first: number;
+            /** Format: int64 */
+            last: number;
+            /** Format: int64 */
+            count: number;
+        };
+        /** @description Storage bytes are for the complete local archive, including indexes, even when filtering the series list. */
+        MarketInventory: {
+            series: components["schemas"]["MarketSummary"][];
+            /** Format: int64 */
+            bytes: number;
+        };
+        /**
+         * @description Public transport phase while following a paper feed. Listening means that the raw channel is open (OKX subscription acknowledged or Binance raw WS connected) but no new trade has advanced this connection. Streaming does not mean the simulation can match orders. Absent once capture ends.
+         * @enum {string}
+         */
+        PublicFeedState: "connecting" | "listening" | "streaming" | "reconnecting" | "repairing";
+        /** @description Timestamps in UTC milliseconds. Live windows use zero for both unbounded endpoints. Receiving a job is not evidence that data has arrived. A supplied launchId is echoed in this receipt and in the in-memory task list. For a simulation, finished with state save_unverified means computation ended but durable storage could not be confirmed. Read the original simulation ID before any new launch. */
+        MarketJob: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            launchId?: string;
+            kind: string;
+            window: components["schemas"]["MarketWindow"];
+            /** Format: int64 */
+            started: number;
+            /** Format: int64 */
+            updated: number;
+            /** Format: int64 */
+            finished?: number;
+            /** @description Workers begin queued. The task list exposes active simulation execution status, not transport readiness. Saving is in progress but no longer cancellable. A recorder can be listening before a new observation advances the watermark. */
+            state: string;
+            feedState?: components["schemas"]["PublicFeedState"];
+            /**
+             * Format: int64
+             * @description For collection tasks, observations processed, including duplicates, late trades and REST repairs.
+             */
+            received: number;
+            /**
+             * Format: int64
+             * @description Newly inserted observations confirmed by storage, excluding duplicates.
+             */
+            written: number;
+            /** @description Processed REST pages and live frames. */
+            pages: number;
+            reconnects: number;
+            repairs: number;
+            /** @description Null until checked or when verification is unavailable. History reports the unverified intervals in the requested window at completion, failure or stop, not the download plan. Recording reports the last check of pending repairs only; an empty queue is not proof of full coverage. For simulations see the separate simulation report for session gaps. */
+            gaps: components["schemas"]["MarketSpan"][] | null;
+            latest?: components["schemas"]["MarketPoint"];
+            message?: string;
+        };
+        MarketJobs: {
+            jobs: components["schemas"]["MarketJob"][];
+        };
+        TaskStop: {
+            status: string;
+        };
+        /** @description Exact decimal strings. Fees and per-side price adjustments in basis points. Participation is a percent of observed print volume. Leverage is 1 on spot and long options. Max age gates paper matching. */
+        SimulationParameters: {
+            cash: string;
+            base: string;
+            makerBps: string;
+            takerBps: string;
+            halfSpreadBps: string;
+            slippageBps: string;
+            participationPct: string;
+            maintenanceBps: string;
+            settlementBps: string;
+            /** Format: int64 */
+            dataLatencyMs: number;
+            /** Format: int64 */
+            orderLatencyMs: number;
+            /** Format: int64 */
+            maxAgeMs: number;
+            leverage: number;
+        };
+        /** @description One isolated book, one public instrument and one active JS revision. No provider, account, credential keys or dry_run allowed. Use zero endpoints for paper. */
+        SimulationRequest: {
+            window: components["schemas"]["MarketWindow"];
+            selector: string;
+            /** @description Expected script API when submitting. New reports include its resolved value. Repeat older reports without this field using API 1. */
+            contract?: number;
+            config: {
+                [key: string]: unknown;
+            };
+            /** Format: int32 */
+            seed: number;
+            parameters: components["schemas"]["SimulationParameters"];
+        };
+        /** @description Bind the submission to the observedAt returned by GET /markets/instrument. Include contract from the selected revision. Rediscovery or a mismatched script API requires a new review, otherwise 409. */
+        SimulationSubmission: components["schemas"]["SimulationRequest"] & {
+            /** Format: int64 */
+            observedAt: number;
+        };
+        /** @description Started and finished are wall time. First, last and observations refer only to consumed public trades or bar closes. Separate mark, funding or settlement events on result.curve can value the account after last. A final bar at its close boundary uses any funding at that instant; individual trades use the exclusive end. During settling, paper trading has ended and the final exchange value is pending. During settling and saving, finished is absent and the report is provisional. Only a stored final report has a finished time. No equity is a verified exchange balance. */
+        SimulationHeader: {
+            id: string;
+            /** @enum {string} */
+            mode: "paper" | "backtest";
+            key: string;
+            feed: string;
+            strategy: string;
+            hash: string;
+            tag: string;
+            state: string;
+            feedState?: components["schemas"]["PublicFeedState"];
+            /** Format: int64 */
+            started: number;
+            /** Format: int64 */
+            finished?: number;
+            /** Format: int64 */
+            first?: number;
+            /** Format: int64 */
+            last?: number;
+            observations: number;
+            orders: number;
+            fills: number;
+            currency: string;
+            equity: string;
+            pnl: string;
+            maxDrawdownPct: string;
+        };
+        /** @description Both counts describe the full selection, including when a page is empty. */
+        SimulationIndex: {
+            runs: components["schemas"]["SimulationHeader"][];
+            total: number;
+            active: number;
+        };
+        /** @description Spot base units or number of contracts. expireAt is an optional local cancellation timer in UTC ms, not an exchange order type. Omitted or zero means no timer. Supply a positive time for an explicit deadline; the simulation rejects a nonzero deadline at or before acceptance. */
+        SimulationIntent: {
+            /** @enum {string} */
+            side: "BUY" | "SELL";
+            /** @enum {string} */
+            type: "MARKET" | "LIMIT" | "POST_ONLY";
+            quantity: string;
+            price?: string;
+            /** @enum {string} */
+            tif?: "GTC" | "IOC" | "FOK";
+            /**
+             * Format: int64
+             * @description Local expiry in UTC milliseconds. A later cancellation arriving at the same instant cannot preempt expiry.
+             */
+            expireAt?: number;
+        };
+        /** @description The action entered the local latency queue. Consult the run for acceptance, rejection and fills. */
+        SimulationQueued: {
+            id: string;
+            /** @enum {string} */
+            status: "queued";
+        };
+        SimulationOrder: {
+            side: string;
+            type: string;
+            quantity: string;
+            price?: string;
+            tif?: string;
+            /** Format: int64 */
+            expireAt?: number;
+            id: string;
+            /** Format: int64 */
+            sent: number;
+            /** Format: int64 */
+            due: number;
+            /** Format: int64 */
+            accepted?: number;
+            /** Format: int64 */
+            completed?: number;
+            /**
+             * Format: int64
+             * @description Arrival of the cancellation request in UTC ms. It may be later than completion.
+             */
+            cancelAt?: number;
+            state: string;
+            reason?: string;
+            filled: string;
+            /** @description Cumulative execution price weighted by base volume. Inverse contracts use the harmonic mean weighted by contract count from event-book/5 onward. */
+            average?: string;
+        };
+        /** @description Use (time, sequence) within the same simulation to join to a market sample. An individual fill fee is denominated in feeAsset. */
+        SimulationFill: {
+            /** Format: int64 */
+            time: number;
+            id: string;
+            orderId: string;
+            sequence: string;
+            side: string;
+            price: string;
+            quantity: string;
+            liquidity: string;
+            fee: string;
+            feeAsset: string;
+        };
+        /** @description All amounts except position and heldUnits are in the quote or settlement asset. Entry is in the market price unit. Fees are valued at execution, funding is signed and P&L is net. From event-book/7, P&L uses the accumulated cost of the open position, not the rounded entry. Report fields are rounded independently to at most 24 fractional digits. Free is equity less holds and initial margin for futures; a negative amount is a shortfall, not an available credit line. */
+        SimulationBalance: {
+            cash: string;
+            free: string;
+            frozen: string;
+            position: string;
+            heldUnits: string;
+            entry: string;
+            margin: string;
+            maintenance: string;
+            equity: string;
+            pnl: string;
+            realized: string;
+            unrealized: string;
+            fees: string;
+            funding: string;
+        };
+        /** @description Balances immediately after the event. CANCEL_REJECTED with reason already_closed records a late cancellation request; it does not reverse a fill or trigger a cancellation callback. Funding balances use signed settlement amounts, not rates. Terminal kinds from event-book/6 onward: delivery for a futures position, exercise for an in-the-money long option even when the amount rounds to zero, expired_otm for no positive intrinsic value, expired_flat for expiration without a position. A missing amount is not a zero settlement. */
+        SimulationMovement: {
+            /** Format: int64 */
+            time: number;
+            kind: string;
+            orderId?: string;
+            fillId?: string;
+            amount?: string;
+            reason?: string;
+            balance: components["schemas"]["SimulationBalance"];
+        };
+        /** @description Ordered by availability in UTC ms. Only market samples carry trade prices and observed volume. Drawdown is percent below peak equity, not a return. */
+        SimulationSample: {
+            /** @enum {string} */
+            kind: "market" | "mark" | "funding" | "settlement";
+            /** Format: int64 */
+            time: number;
+            sequence: string;
+            price?: string;
+            volume?: string;
+            mark: string;
+            equity: string;
+            position: string;
+            pnl: string;
+            realized: string;
+            fees: string;
+            funding: string;
+            drawdownPct: string;
+        };
+        SimulationResult: {
+            orders: components["schemas"]["SimulationOrder"][];
+            fills: components["schemas"]["SimulationFill"][];
+            account: components["schemas"]["SimulationMovement"][];
+            curve: components["schemas"]["SimulationSample"][];
+            balance: components["schemas"]["SimulationBalance"];
+            currency: string;
+            initialEquity: string;
+            maxDrawdownPct: string;
+            halted?: string;
+        };
+        /** @description The input hash fingerprints observations consumed, excluding local receipt time. References contain realized funding rates (fractions) for perpetuals or a final settlement index (quote currency) for dated contracts and options. The net settlement amount is in the account ledger in header.currency. Gaps suspend matching. Logs retain the first 200 entries; logCount includes subsequent entries. */
+        SimulationReport: {
+            header: components["schemas"]["SimulationHeader"];
+            /** @description Matching, scheduling and accounting model in the stored run. */
+            modelVersion: string;
+            inputHash: string;
+            instrument: components["schemas"]["MarketInstrument"];
+            request: components["schemas"]["SimulationRequest"];
+            result: components["schemas"]["SimulationResult"];
+            gaps: components["schemas"]["MarketSpan"][];
+            references: components["schemas"]["MarketPoint"][];
+            logs: string[];
+            logCount: number;
+            message?: string;
+        };
+        /** @description Enabled requires explicit gateway configuration and a bearer token even in dev. History is access-controlled independently of write availability. */
+        TransferStatus: {
+            enabled: boolean;
+            history: boolean;
+        };
+        TransferCheck: {
+            /** @enum {string} */
+            scope: "local" | "exchange";
+        };
+        TransferImpact: {
+            providers: string[];
+            transfers: {
+                /** Format: uuid */
+                id: string;
+                provider: string;
+                venue: string;
+                /** @description Masked account reference. */
+                account: string;
+                from: string;
+                to: string;
+                asset: string;
+                amount: string;
+                /** @enum {string} */
+                state: "unknown" | "pending";
+                /** @description Acknowledges one existing hold at this control revision; not a transfer confirmation. */
+                reviewKey: string;
+            }[];
+        };
+        TransferProvider: {
+            provider: string;
+        };
+        /** @description Instances attached to known same-key local aliases. Other API keys or clients are outside this scope. The immutable origin is part of the approval. */
+        TransferDependency: {
+            /** Format: uuid */
+            originId: string;
+            provider: string;
+            id: string;
+            running: boolean;
+            dryRun: boolean;
+        };
+        /** @description One direct internal move between two wallets on the same exchange and same account. */
+        TransferRoute: {
+            from: string;
+            to: string;
+        };
+        /** @description Signals are not instrument-level permissions. Only the returned direct routes can be reviewed. No permission is inferred from public market data. */
+        TransferProfile: {
+            provider: string;
+            venue: string;
+            mode: string;
+            account: string;
+            dependents: components["schemas"]["TransferDependency"][];
+            /** @enum {string} */
+            spotPermission: "unknown" | "granted" | "denied" | "conditional";
+            /** @enum {string} */
+            transferPermission: "unknown" | "granted" | "denied" | "conditional";
+            wallets: string[];
+            routes: components["schemas"]["TransferRoute"][];
+        };
+        /** @description Use a positive plain decimal string; never send an address, external payee or API credentials. */
+        TransferIntent: {
+            provider: string;
+            from: string;
+            to: string;
+            asset: string;
+            amount: string;
+        };
+        /** @description Valid for two minutes and bound to the returned instruction, account, observed available balance and local dependencies. Keep it in memory only. Preview is not a reservation. */
+        TransferReview: {
+            id: string;
+            provider: string;
+            from: string;
+            to: string;
+            asset: string;
+            amount: string;
+            venue: string;
+            mode: string;
+            account: string;
+            dependents: components["schemas"]["TransferDependency"][];
+            available: string;
+            basis: string;
+            /** Format: int64 */
+            checked: number;
+            /** Format: int64 */
+            expires: number;
+            proof: string;
+        };
+        /** @description Send the complete unchanged review only after explicit confirmation. The review ID is the local idempotency key. */
+        TransferConfirmation: {
+            review: components["schemas"]["TransferReview"];
+            /** @enum {boolean} */
+            confirm: true;
+        };
+        /** @description A response is not a receipt of success. The instruction, reviewed terms and requested time are immutable. Never combine two different sets of terms under one ID. A terminal result cannot regress. Keep the ID when pending or unknown and check the same record; never retry the transfer with a new ID. */
+        TransferRecord: {
+            id: string;
+            provider: string;
+            from: string;
+            to: string;
+            asset: string;
+            amount: string;
+            venue: string;
+            mode: string;
+            account: string;
+            dependents: components["schemas"]["TransferDependency"][];
+            available: string;
+            basis: string;
+            /** Format: int64 */
+            checked: number;
+            /** Format: int64 */
+            expires: number;
+            /** @enum {string} */
+            state: "unknown" | "pending" | "succeeded" | "failed";
+            code?: string;
+            venueId?: string;
+            /** Format: int64 */
+            requested: number;
+            /** Format: int64 */
+            updated: number;
+            /** @description Monotonically increasing decimal integer per request ID. Compare as an integer, not by update time or as a floating point number. For result_not_persisted it is the last known local version, not confirmation of the provisional outcome. */
+            journalVersion: string;
+        };
+        TransferIndex: {
+            transfers: components["schemas"]["TransferRecord"][];
+            offset: number;
+            more: boolean;
+        };
+        OrderJournal: {
+            orders: components["schemas"]["OrderRecord"][];
+            offset: number;
+            more: boolean;
+        };
+        ExecutionJournal: {
+            executions: components["schemas"]["ExecutionRecord"][];
+            offset: number;
+            more: boolean;
+        };
+        /** @description Original publisher at registration. Public module and registry reads omit repositoryUrl; this remains available to authenticated operators even after removing a subscription. */
+        StrategyGitOrigin: {
+            /** @constant */
+            kind: "git";
+            /** Format: uuid */
+            id: string;
+            name: string;
+            repositoryUrl?: string;
+            ref: string;
+            commit: string;
+        };
+        /** @description Name, commit and syncedAt (UTC Unix milliseconds) describe the last successful snapshot. An error advances syncRevision but retains those values. No initial sync is implied. */
+        StrategySource: {
+            /** @constant */
+            kind: "git";
+            /** Format: uuid */
+            id: string;
+            name?: string;
+            repositoryUrl: string;
+            ref: string;
+            commit?: string;
+            /** Format: int64 */
+            syncedAt?: number;
+            /** Format: int64 */
+            syncRevision: number;
+            syncError?: string;
+        };
+        /** @description Exact script API versions available on this gateway. Version 2 adds explicit price-grid quotes. The list is not an implicit version range. */
+        ScriptContracts: number[];
+        StrategySources: {
+            sources: components["schemas"]["StrategySource"][];
+            contracts: components["schemas"]["ScriptContracts"];
+        };
+        /** @description Use HTTPS without credentials, SSH, user@host:path or absolute file:///. Do not include passwords, query strings or fragments. Omit ref for HEAD. A short branch or tag must resolve uniquely; a commit must be a full Git object ID. */
+        SourceSubscription: {
+            repositoryUrl: string;
+            ref?: string;
+        };
+        SourceSync: {
+            /** Format: int64 */
+            syncRevision: number;
+        };
+        SourceSyncFailure: {
+            /** @constant */
+            status: "error";
+            error: string;
+            source: components["schemas"]["StrategySource"];
+        };
+        SourceSelection: {
+            name: string;
+            hash: string;
+        };
+        /** @description Aliases belong to the source. latestHash, if present, is the committed gateway alias, not a loaded runtime pin. A conflict names the other publisher that owns this strategy. */
+        SourceOffer: {
+            name: string;
+            hash: string;
+            tag: string;
+            contract: number;
+            aliases: string[];
+            /** @description Requires an available contract and no change to the contract of an existing content pin. */
+            compatible: boolean;
+            registered: boolean;
+            /** @description Present only for an already registered hash. Its script API cannot change in place. */
+            registeredContract?: number;
+            /** @description Registration will reserve the name for this Git publisher. */
+            requiresClaim: boolean;
+            /** @description Current gateway mappings for the aliases offered by this revision. */
+            aliasTargets: {
+                [key: string]: string;
+            };
+            latestHash?: string;
+            conflict?: components["schemas"]["StrategyGitOrigin"];
+        };
+        SourceSnapshot: {
+            source: components["schemas"]["StrategySource"];
+            contracts: components["schemas"]["ScriptContracts"];
+            registryRevision: string;
+            revisions: components["schemas"]["SourceOffer"][];
+        };
+        /** @description Commit, syncRevision and registryRevision come from the reviewed snapshot. For a new name include the source latest. Existing latest aliases never move unless listed in moveLatest and reviewed. */
+        SourceRegistration: {
+            commit: string;
+            /** Format: int64 */
+            syncRevision: number;
+            registryRevision: string;
+            revisions: components["schemas"]["SourceSelection"][];
+            moveLatest?: string[];
+        };
+        /** @description Submit the reviewed selection and key with its original X-Meltica-Revision. The result is staged; instance selection and runtime loading are separate operations. */
+        SourceConfirmation: {
+            commit: string;
+            /** Format: int64 */
+            syncRevision: number;
+            registryRevision: string;
+            revisions: components["schemas"]["SourceSelection"][];
+            moveLatest?: string[];
+            key: string;
+        };
+        SourceAliasChange: {
+            name: string;
+            tag: string;
+            previous?: string;
+            hash: string;
+        };
+        /** @description Definition following a changed alias. Equal hashes can mean restoring a removed alias that would otherwise stop the instance on refresh. */
+        SourceImpact: {
+            id: string;
+            /** Format: uuid */
+            originId: string;
+            selector: string;
+            hash: string;
+            running: boolean;
+            dryRun: boolean;
+            nextHash: string;
+        };
+        SourceRevisionChange: {
+            name: string;
+            hash: string;
+            tag: string;
+            origin: components["schemas"]["StrategyOrigin"];
+            contract: number;
+            added: boolean;
+        };
+        /** @description Claims are first-time name reservations for this publisher, even for an already local hash. Aliases lists actual changes; kept lists conflicts that stay at previous. This review does not execute source JavaScript. */
+        SourceReview: {
+            key: string;
+            controlRevision: string;
+            source: components["schemas"]["StrategySource"];
+            registryRevision: string;
+            nextRegistryRevision: string;
+            revisions: components["schemas"]["SourceRevisionChange"][];
+            claims: string[];
+            aliases: components["schemas"]["SourceAliasChange"][];
+            kept: components["schemas"]["SourceAliasChange"][];
+            affected: components["schemas"]["SourceImpact"][];
+        };
+        StrategyOrigin: {
+            /** @constant */
+            kind: "local";
+        } | components["schemas"]["StrategyGitOrigin"];
     };
     responses: {
+        /** @description Original UTF-8 bytes served as an inert attachment. Verify the SHA-256 over all bytes, including any BOM and original line endings. */
+        ScriptDownload: {
+            headers: {
+                "Content-Disposition"?: string;
+                "X-Content-Type-Options"?: "nosniff";
+                "Accept-Ranges"?: "bytes";
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /** @description One or more byte ranges, not a complete script response. A range may end inside a UTF-8 code point. */
+        ScriptRanges: {
+            headers: {
+                /** @description For a single range. For multiple ranges this header occurs on each part. */
+                "Content-Range"?: string;
+                "Accept-Ranges"?: "bytes";
+                "Content-Disposition"?: string;
+                "X-Content-Type-Options"?: "nosniff";
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+                "multipart/byteranges": string;
+            };
+        };
+        /** @description Invalid or unsatisfiable range. The response is a plain-text error, not source code. */
+        ScriptRangeError: {
+            headers: {
+                /** @description The original byte length when the requested range does not overlap the file. */
+                "Content-Range"?: string;
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /** @description transfer_review_unavailable means the local journal could not be verified and this change has not begun. Recheck after recovery. For context_change_unverified or context_restore_unverified do not replay, verify database state before restarting. A provider change may include partial progress in details.providerChange. */
+        TransferSensitiveUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ProviderProgressError"] | components["schemas"]["ApiErrorPayload"];
+            };
+        };
+        /** @description context_restore_unverified: full replacement unresolved, dynamic resources offline. context_change_unverified: an individual change could not be verified; details contains the ContextStatus with affected names. Other sessions can continue. In either case, check GET /control/revision, do not retry writes and verify storage before restarting. Emergency halt, manual stops and authenticated local history remain available. */
+        ContextUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ApiErrorPayload"];
+            };
+        };
         /** @description Missing or invalid bearer token. */
         Unauthorized: {
             headers: {
@@ -777,13 +2690,40 @@ export interface components {
                 "application/json": components["schemas"]["ApiErrorPayload"];
             };
         };
-        /** @description Valid credentials are authenticated but insufficient for this operation. */
+        /** @description Browser origin not allowed. Protected actions can also be disabled because gateway authentication is not configured. Transfers can be disabled or lack account permission. A forbidden read does not indicate an empty journal. */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
             };
             content: {
                 "application/json": components["schemas"]["ApiErrorPayload"];
+            };
+        };
+        /** @description Resource conflict, or a partial change. For provider_start_incomplete the new settings were saved but startup was not accepted. For provider_stop_incomplete inspect the provider and all dependent outcomes before a new review. Do not replay the original submission. */
+        ProviderConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ProviderProgressError"] | components["schemas"]["ApiErrorPayload"];
+            };
+        };
+        /** @description Configuration or restore outcome unverified. If a stage completed, details may include providerChange alongside ContextStatus. The local status is not a durable receipt. Verify storage before restart. Do not resubmit. */
+        ProviderUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ProviderProgressError"] | components["schemas"]["ApiErrorPayload"];
+            };
+        };
+        /** @description A dependency conflict, or a published change with incomplete execution. For refresh_incomplete, inspect results and issues before any new review. A failed tag-triggered reload may also leave the tag changed even if the catalog was not reloaded. */
+        RefreshConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["IncompleteRefresh"] | components["schemas"]["ApiErrorPayload"];
             };
         };
         /** @description Error response */
@@ -797,6 +2737,18 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Use byte offsets with an immutable name@hash selector or the same snapshot commit, name and hash. Never combine ranges from a moving alias. Use a direct HTTP client for multipart ranges and range headers. The gateway's CORS policy does not allow Range in a preflight or expose Content-Range and Accept-Ranges to cross-origin scripts. The console reads whole files. */
+        ScriptRange: string;
+        /** @description Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier. */
+        LaunchID: string;
+        /** @description For an authenticated local transfer journal, send the comma-separated reviewKey values from GET /transfers/impact for the affected aliases, or none for an empty review. Omission acknowledges no rows. The gateway independently checks all unresolved requests before removing a connection, replacing effective account credentials or changing its adapter. Restore checks removed or re-adapted dynamic aliases. An existing request settling does not invalidate this proof. No funds are transferred. Keep these values out of backups and browser storage. */
+        AffectedTransfers: string;
+        /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+        ControlRevision: string;
+        /** @description Pass true to compile and preview the exact alias changes without writing source or the registry. Do not combine with review. */
+        Preview: true;
+        /** @description Bind staging to this source, target, control version, manifest, alias choices and affected instances. Required for explicit alias moves or changes affecting a definition. Omitting both parameters without such changes stages immediately. */
+        ReviewKey: string;
         InstanceId: string;
         ProviderName: string;
     };
@@ -806,6 +2758,1178 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listStrategySources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List strategy subscriptions without fetching Git */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategySources"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    addStrategySource: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceSubscription"];
+            };
+        };
+        responses: {
+            /** @description Add a source without synchronizing it */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategySource"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            428: components["responses"]["Error"];
+            /** @description A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying. */
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    removeStrategySource: {
+        parameters: {
+            query: {
+                syncRevision: number;
+            };
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Remove the reviewed subscription and its snapshot */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            428: components["responses"]["Error"];
+            /** @description A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying. */
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    syncStrategySource: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceSync"];
+            };
+        };
+        responses: {
+            /** @description Fetch and validate one Git commit */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategySource"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            /** @description The failed attempt was recorded with its updated source. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceSyncFailure"];
+                };
+            };
+            428: components["responses"]["Error"];
+            /** @description A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying. */
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    strategySourceSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compare a source snapshot with the gateway registry */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceSnapshot"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    strategySourceScript: {
+        parameters: {
+            query: {
+                name: string;
+                hash: string;
+                commit: string;
+            };
+            header?: {
+                /** @description Use byte offsets with an immutable name@hash selector or the same snapshot commit, name and hash. Never combine ranges from a moving alias. Use a direct HTTP client for multipart ranges and range headers. The gateway's CORS policy does not allow Range in a preflight or expose Content-Range and Accept-Ranges to cross-origin scripts. The console reads whole files. */
+                Range?: components["parameters"]["ScriptRange"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["ScriptDownload"];
+            206: components["responses"]["ScriptRanges"];
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            416: components["responses"]["ScriptRangeError"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewSourceRegistration: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceRegistration"];
+            };
+        };
+        responses: {
+            /** @description Review registration and the resulting alias and instance changes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceReview"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            428: components["responses"]["Error"];
+            /** @description A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying. */
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    registerSourceRevisions: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceConfirmation"];
+            };
+        };
+        responses: {
+            /** @description Register selected immutable revisions without refreshing or starting instances */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceReview"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            428: components["responses"]["Error"];
+            /** @description A context freeze prevents a new write. A source store error may also leave a sync or subscription result unconfirmed. Verify the source snapshot before retrying. */
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    orderJournal: {
+        parameters: {
+            query?: {
+                originId?: string;
+                orderId?: string;
+                q?: string;
+                provider?: string;
+                state?: ("PENDING" | "ACK" | "PARTIAL" | "FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED")[];
+                archived?: boolean;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read the order journal across active and retired origins */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderJournal"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    journalExecutions: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                order: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read fills by exact order ID independently of strategy lifetime */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionJournal"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getControlRevision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Opaque local control generation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlRevision"];
+                };
+            };
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    transferStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read gateway transfer availability without querying any account */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferStatus"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getTransferImpact: {
+        parameters: {
+            query: {
+                /** @description Repeat for distinct exact aliases. No wildcard, partial name or account grouping. */
+                provider: string[];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Full local impact; keep the review keys only for this confirmation. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferImpact"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description transfer_review_unavailable. No verified reading; do not assume there are no holds. */
+            503: components["responses"]["Error"];
+        };
+    };
+    listTransfers: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+                /** @description Unresolved includes both pending and unknown. */
+                state?: "unresolved" | "pending" | "unknown" | "succeeded" | "failed";
+                /** @description Substring of provider, masked account, asset, request ID or exchange ID. */
+                q?: string;
+                provider?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List internal transfer attempts, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferIndex"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    submitTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransferConfirmation"];
+            };
+        };
+        responses: {
+            /** @description Submit an operator-confirmed internal transfer once */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferRecord"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    inspectAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransferProvider"];
+            };
+        };
+        responses: {
+            /** @description Verify the provider account mode and permissions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferProfile"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransferIntent"];
+            };
+        };
+        responses: {
+            /** @description Review a one-hop internal transfer without moving funds */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferReview"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read a local transfer record without contacting an exchange */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferRecord"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    checkTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransferCheck"];
+            };
+        };
+        responses: {
+            /** @description Check the existing transfer without resubmitting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransferRecord"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            502: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listSimulations: {
+        parameters: {
+            query?: {
+                /** @description Case-insensitive literal substring of instrument key, strategy, version tag, hash or run ID. */
+                q?: string;
+                mode?: "paper" | "backtest";
+                /** @description active includes all unfinished runs, including those waiting to save. */
+                state?: "active" | "starting" | "waiting" | "running" | "pricing" | "suspended" | "stale" | "settling" | "saving" | "complete" | "stopped" | "halted" | "partial" | "failed";
+                sort?: "started" | "market" | "strategy" | "fills";
+                direction?: "asc" | "desc";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of summaries. No simulation report bodies are loaded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationIndex"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getSimulation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A live snapshot or a saved report. Clients that can read both formats may explicitly offer application/gzip without parameters alongside application/json. Only persisted reports can use the gzip document. It contains the same UTF-8 SimulationReport JSON, without an additional Content-Encoding. The default JSON response can independently use HTTP gzip content coding. */
+            200: {
+                headers: {
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationReport"];
+                    "application/gzip": string;
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    launchBacktest: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier. */
+                "X-Meltica-Launch-ID"?: components["parameters"]["LaunchID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulationSubmission"];
+            };
+        };
+        responses: {
+            /** @description Queue a deterministic run over a closed local archive range */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketJob"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    launchPaper: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier. */
+                "X-Meltica-Launch-ID"?: components["parameters"]["LaunchID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulationSubmission"];
+            };
+        };
+        responses: {
+            /** @description Start a paper session on the public trade stream */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketJob"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    placePaperOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulationIntent"];
+            };
+        };
+        responses: {
+            /** @description Queue an instruction in a running local paper book */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationQueued"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cancelPaperOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                order: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request cancellation in a running local paper book */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationQueued"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    marketFamilies: {
+        parameters: {
+            query: {
+                venue: string;
+                segment: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List public option families or event series */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketFamilies"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    discoverMarkets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketScope"];
+            };
+        };
+        responses: {
+            /** @description Refresh one public listing scope */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryResult"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    marketInstruments: {
+        parameters: {
+            query?: {
+                venue?: string;
+                segment?: string;
+                family?: string;
+                category?: string;
+                q?: string;
+                retired?: boolean;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Search the local market catalog */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketListing"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getMarket: {
+        parameters: {
+            query: {
+                key: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Get one instrument including retired metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketInstrument"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    marketQuote: {
+        parameters: {
+            query: {
+                key: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Fetch public best bid and ask */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketQuote"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    marketInventory: {
+        parameters: {
+            query?: {
+                key?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read series counts and archive footprint */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketInventory"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    archiveHistory: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier. */
+                "X-Meltica-Launch-ID"?: components["parameters"]["LaunchID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketWindow"];
+            };
+        };
+        responses: {
+            /** @description Schedule public backfill for uncovered intervals */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketJob"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    recordMarket: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional fresh canonical lowercase UUIDv4 per launch. Public correlation only. If the receipt is lost, read active and recent jobs without resending the request. Reuse while retained returns 409. Never include a token or trading account identifier. */
+                "X-Meltica-Launch-ID"?: components["parameters"]["LaunchID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketSeries"];
+            };
+        };
+        responses: {
+            /** @description Record live trades until stopped */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketJob"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    marketEvents: {
+        parameters: {
+            query: {
+                key: string;
+                feed: string;
+                from: number;
+                to: number;
+                limit?: number;
+                cursorTime?: number;
+                cursorId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Query a local half-open interval */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketSlice"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    replayMarket: {
+        parameters: {
+            query: {
+                key: string;
+                feed: string;
+                from: number;
+                to: number;
+                speed?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Replay the local archive in event order. For an unpaced export, clients may explicitly offer application/gzip without parameters alongside application/x-ndjson. The gzip document contains the original NDJSON including the completion record. Paced replay always streams NDJSON. */
+            200: {
+                headers: {
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "application/gzip": string;
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listMarketJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List market workers and recent outcomes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketJobs"];
+                };
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    stopMarketJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request cancellation of an active market task */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskStop"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
     listStrategies: {
         parameters: {
             query?: never;
@@ -824,6 +3948,7 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyListResponse"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
@@ -848,6 +3973,7 @@ export interface operations {
                     "application/json": components["schemas"]["Strategy"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
@@ -855,6 +3981,7 @@ export interface operations {
     listStrategyModules: {
         parameters: {
             query?: {
+                /** @description Filter by strategy identifier */
                 strategy?: string;
                 /** @description Filter by revision hash */
                 hash?: string;
@@ -878,13 +4005,20 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModulesResponse"];
                 };
             };
+            /** @description Invalid query parameter supplied (for example, `runningOnly`) */
             400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
     createStrategyModule: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Pass true to compile and preview the exact alias changes without writing source or the registry. Do not combine with review. */
+                preview?: components["parameters"]["Preview"];
+                /** @description Bind staging to this source, target, control version, manifest, alias choices and affected instances. Required for explicit alias moves or changes affecting a definition. Omitting both parameters without such changes stages immediately. */
+                review?: components["parameters"]["ReviewKey"];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -895,6 +4029,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Validated source without staging it (preview=true). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategyModuleOperationResponse"];
+                };
+            };
             /** @description Module staged and awaiting refresh */
             201: {
                 headers: {
@@ -904,8 +4047,16 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModuleOperationResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description The source or alias targets changed after preview. Review again. */
+            409: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description JavaScript validation failed. See diagnostics for stage and location. */
+            422: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -930,12 +4081,20 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModuleSummary"];
                 };
             };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
     updateStrategyModule: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Pass true to compile and preview the exact alias changes without writing source or the registry. Do not combine with review. */
+                preview?: components["parameters"]["Preview"];
+                /** @description Bind staging to this source, target, control version, manifest, alias choices and affected instances. Required for explicit alias moves or changes affecting a definition. Omitting both parameters without such changes stages immediately. */
+                review?: components["parameters"]["ReviewKey"];
+            };
             header?: never;
             path: {
                 /** @description Strategy name, name:tag, or name@hash identifying the module */
@@ -949,7 +4108,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Module updated */
+            /** @description Module staged and awaiting refresh, or validated without changes (preview=true). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -958,15 +4117,27 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModuleOperationResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description The source or alias targets changed after preview. Review again. */
+            409: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description JavaScript validation failed. See diagnostics for stage and location. */
+            422: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     deleteStrategyModule: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 /** @description Strategy name, name:tag, or name@hash identifying the module */
                 selector: string;
@@ -982,18 +4153,38 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Strategy-module operation rejected (for example, revision still in use) */
+            /** @description Invalid selector or registry change */
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description Selector not registered in manifest */
             404: components["responses"]["Error"];
+            /** @description Either a conflict prevents removal or revision_cleanup_incomplete confirms removal but not cleanup. Do not retry the latter. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IncompleteCleanup"] | components["schemas"]["ApiErrorPayload"];
+                };
+            };
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     getStrategyModuleSource: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Use byte offsets with an immutable name@hash selector or the same snapshot commit, name and hash. Never combine ranges from a moving alias. Use a direct HTTP client for multipart ranges and range headers. The gateway's CORS policy does not allow Range in a preflight or expose Content-Range and Accept-Ranges to cross-origin scripts. The console reads whole files. */
+                Range?: components["parameters"]["ScriptRange"];
+            };
             path: {
                 selector: string;
             };
@@ -1001,15 +4192,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Module source contents */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/javascript": string;
-                };
-            };
+            200: components["responses"]["ScriptDownload"];
+            206: components["responses"]["ScriptRanges"];
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            416: components["responses"]["ScriptRangeError"];
             default: components["responses"]["Error"];
         };
     };
@@ -1038,15 +4227,23 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyModuleUsageResponse"];
                 };
             };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
     assignStrategyModuleTag: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
+                /** @description Strategy name */
                 name: string;
+                /** @description Case-sensitive UTF-8 alias without leading or trailing whitespace (including U+0085 and U+FEFF). The full name and tag must not form a bare SHA-256 digest. */
                 tag: string;
             };
             cookie?: never;
@@ -1066,22 +4263,37 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyTagMutationResponse"];
                 };
             };
+            /** @description Strategy-module operation rejected */
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description Tag target or selector not registered */
             404: components["responses"]["Error"];
+            409: components["responses"]["RefreshConflict"];
+            /** @description The control or registry revision changed before assignment. Review the catalog again. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision, or missing registryRevision for a reload. */
+            428: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     deleteStrategyModuleTag: {
         parameters: {
             query?: {
-                /** @description Force removal even if this is the last alias referencing the hash */
+                /** @description Allow the last non-latest alias to be removed. The latest tag is always required. */
                 allowOrphan?: boolean;
             };
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
+                /** @description Strategy name */
                 name: string;
+                /** @description Case-sensitive UTF-8 alias without leading or trailing whitespace (including U+0085 and U+FEFF). The full name and tag must not form a bare SHA-256 digest. */
                 tag: string;
             };
             cookie?: never;
@@ -1097,21 +4309,35 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyTagMutationResponse"];
                 };
             };
+            /** @description Strategy-module operation rejected */
             400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description Tag alias not registered */
             404: components["responses"]["Error"];
+            /** @description A runtime dependency or state conflict prevents this operation. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     refreshStrategies: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path?: never;
             cookie?: never;
         };
-        requestBody?: {
+        requestBody: {
             content: {
                 "application/json": components["schemas"]["StrategyRefreshRequest"];
             };
@@ -1126,8 +4352,19 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyRefreshResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["RefreshConflict"];
+            /** @description The reviewed gateway state or registry manifest changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description JavaScript validation failed. See diagnostics for stage and location. */
+            422: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision or registryRevision. */
+            428: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -1149,6 +4386,7 @@ export interface operations {
                     "application/json": components["schemas"]["StrategyRegistryExport"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
@@ -1170,6 +4408,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProvidersResponse"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
@@ -1186,17 +4425,25 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Provider accepted for creation */
+            /** @description Settings saved at a new revision. Pending when enabled is false; otherwise starting, not running. */
             202: {
                 headers: {
+                    /** @description Provider status resource. */
+                    Location?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ProviderDetail"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["ProviderConflict"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ProviderUnavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -1220,13 +4467,20 @@ export interface operations {
                     "application/json": components["schemas"]["ProviderDetail"];
                 };
             };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
     updateProvider: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+                /** @description For an authenticated local transfer journal, send the comma-separated reviewKey values from GET /transfers/impact for the affected aliases, or none for an empty review. Omission acknowledges no rows. The gateway independently checks all unresolved requests before removing a connection, replacing effective account credentials or changing its adapter. Restore checks removed or re-adapted dynamic aliases. An existing request settling does not invalidate this proof. No funds are transferred. Keep these values out of backups and browser storage. */
+                "X-Meltica-Transfer-Review"?: components["parameters"]["AffectedTransfers"];
+            };
             path: {
                 name: string;
             };
@@ -1238,7 +4492,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Provider updated */
+            /** @description New settings revision. Stopped when enabled is false; otherwise starting, not running. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1247,15 +4501,31 @@ export interface operations {
                     "application/json": components["schemas"]["ProviderDetail"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["ProviderConflict"];
+            /** @description The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["TransferSensitiveUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     deleteProvider: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+                /** @description For an authenticated local transfer journal, send the comma-separated reviewKey values from GET /transfers/impact for the affected aliases, or none for an empty review. Omission acknowledges no rows. The gateway independently checks all unresolved requests before removing a connection, replacing effective account credentials or changing its adapter. Restore checks removed or re-adapted dynamic aliases. An existing request settling does not invalidate this proof. No funds are transferred. Keep these values out of backups and browser storage. */
+                "X-Meltica-Transfer-Review"?: components["parameters"]["AffectedTransfers"];
+            };
             path: {
                 name: string;
             };
@@ -1270,20 +4540,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        status?: string;
-                        name?: string;
+                        /** @enum {string} */
+                        status: "removed";
+                        name: string;
                     };
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description Resource state, dependent instances or order history prevent this change. */
+            409: components["responses"]["Error"];
+            /** @description The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["TransferSensitiveUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     startProvider: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 name: string;
             };
@@ -1291,24 +4577,41 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Provider start requested */
+            /** @description Starting at the same settings revision. Read current status before relying on the connection. */
             202: {
                 headers: {
+                    /** @description Provider status resource. */
+                    Location?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ProviderDetail"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description The provider is starting, is already running, or has an unfinished stop. Retry a pending stop before starting. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     stopProvider: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 name: components["parameters"]["ProviderName"];
             };
@@ -1316,7 +4619,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Provider stopped */
+            /** @description Provider and dependent instances stopped. The provider configuration revision is unchanged. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1325,15 +4628,28 @@ export interface operations {
                     "application/json": components["schemas"]["ProviderDetail"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["ProviderConflict"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ProviderUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     listProviderBalances: {
         parameters: {
             query?: {
+                /** @description Return at most this many recent records. Values above 500 are capped at 500. */
                 limit?: number;
+                /** @description Filter by asset ticker */
                 asset?: string;
             };
             header?: never;
@@ -1353,6 +4669,9 @@ export interface operations {
                     "application/json": components["schemas"]["BalanceHistoryResponse"];
                 };
             };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
@@ -1374,6 +4693,7 @@ export interface operations {
                     "application/json": components["schemas"]["AdaptersResponse"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
@@ -1397,6 +4717,8 @@ export interface operations {
                     "application/json": components["schemas"]["AdapterMetadata"];
                 };
             };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
@@ -1418,13 +4740,17 @@ export interface operations {
                     "application/json": components["schemas"]["InstancesResponse"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
     createInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1443,8 +4769,19 @@ export interface operations {
                     "application/json": components["schemas"]["InstanceSnapshotResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description An instance already uses this ID. */
+            409: components["responses"]["Error"];
+            /** @description A dependency changed. Review the current instance settings and provider versions. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -1468,13 +4805,18 @@ export interface operations {
                     "application/json": components["schemas"]["InstanceSnapshotResponse"];
                 };
             };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
     updateInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 id: string;
             };
@@ -1495,15 +4837,30 @@ export interface operations {
                     "application/json": components["schemas"]["InstanceSnapshotResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description A runtime dependency or state conflict prevents this operation. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     deleteInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 id: string;
             };
@@ -1511,27 +4868,43 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Instance removed */
+            /** @description Instance removed. The receipt must name the reviewed instance. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": {
-                        status?: string;
-                        id?: string;
+                        /** @enum {string} */
+                        status: "removed";
+                        id: string;
                     };
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description A runtime dependency or state conflict prevents this operation. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     startInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 id: components["parameters"]["InstanceId"];
             };
@@ -1548,15 +4921,30 @@ export interface operations {
                     "application/json": components["schemas"]["InstanceActionResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description The instance is already running. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     stopInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path: {
                 id: components["parameters"]["InstanceId"];
             };
@@ -1573,14 +4961,28 @@ export interface operations {
                     "application/json": components["schemas"]["InstanceActionResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            /** @description The instance is not running and has no pending stop. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            /** @description Stop may already have taken effect in memory. An unverified configuration cannot be overwritten with a stale snapshot. Verify storage before restarting. */
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     listInstanceOrders: {
         parameters: {
             query?: {
+                /** @description Return at most this many recent records. Values above 500 are capped at 500. */
                 limit?: number;
                 provider?: string;
                 state?: string[];
@@ -1602,12 +5004,16 @@ export interface operations {
                     "application/json": components["schemas"]["OrderHistoryResponse"];
                 };
             };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
     listInstanceExecutions: {
         parameters: {
             query?: {
+                /** @description Return at most this many recent records. Values above 500 are capped at 500. */
                 limit?: number;
                 provider?: string;
                 orderId?: string;
@@ -1629,6 +5035,111 @@ export interface operations {
                     "application/json": components["schemas"]["ExecutionHistoryResponse"];
                 };
             };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    haltOrders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HaltRequest"];
+            };
+        };
+        responses: {
+            /** @description A new gate revision with a durable manual, automatic or interrupted halt. A cooldown or pending projection alone is not a stop receipt. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskState"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resumeOrders: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Active gate with a new revision and zero breaches at the time of this decision. Re-read the full snapshot to check current admission. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskState"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Recheck the live scope before resuming. */
+            412: components["responses"]["Error"];
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            /** @description Recovery is required for the order gate or an unverified configuration change or restore. Keep the halt in effect. */
+            503: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reconcileOrders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileRequest"];
+            };
+        };
+        responses: {
+            /** @description Reconcile reservations by exact order identity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reconciliation"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            413: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
@@ -1647,18 +5158,20 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        limits: components["schemas"]["RiskConfig"];
-                    };
+                    "application/json": components["schemas"]["RiskSnapshot"];
                 };
             };
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };
     updateRiskLimits: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1668,20 +5181,27 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Updated risk limits */
+            /** @description The configured limits with normalized decimals, durations and order types, plus the gate state at write time. Read the current snapshot before inferring present admission. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        status?: string;
-                        limits?: components["schemas"]["RiskConfig"];
-                    };
+                    "application/json": components["schemas"]["RiskUpdateResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description A runtime dependency or state conflict prevents this operation. */
+            409: components["responses"]["Error"];
+            /** @description The reviewed gateway state changed. Read the affected resources and request a new confirmation. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision. */
+            428: components["responses"]["Error"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -1703,13 +5223,20 @@ export interface operations {
                     "application/json": components["schemas"]["ContextBackupPayload"];
                 };
             };
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ContextUnavailable"];
             default: components["responses"]["Error"];
         };
     };
     restoreContext: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Read GET /control/revision before re-reading the operator's reviewed targets. A mismatch prevents the mutation, including after a gateway restart. */
+                "X-Meltica-Revision": components["parameters"]["ControlRevision"];
+                /** @description For an authenticated local transfer journal, send the comma-separated reviewKey values from GET /transfers/impact for the affected aliases, or none for an empty review. Omission acknowledges no rows. The gateway independently checks all unresolved requests before removing a connection, replacing effective account credentials or changing its adapter. Restore checks removed or re-adapted dynamic aliases. An existing request settling does not invalidate this proof. No funds are transferred. Keep these values out of backups and browser storage. */
+                "X-Meltica-Transfer-Review"?: components["parameters"]["AffectedTransfers"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1728,8 +5255,27 @@ export interface operations {
                     "application/json": components["schemas"]["RestoreContextResponse"];
                 };
             };
+            400: components["responses"]["Error"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            /** @description Resource state, dependent instances or order history prevent this change. */
+            409: components["responses"]["Error"];
+            /** @description The gateway state changed or transfer_review_changed. Re-read the affected resources and review new debits. */
+            412: components["responses"]["Error"];
+            /** @description Request body exceeds 1 MiB. */
+            413: components["responses"]["Error"];
+            /** @description Missing X-Meltica-Revision, or transfer_review_required for open debits without review keys. */
+            428: components["responses"]["Error"];
+            /** @description The replacement was not applied. Verify the original runtime before reviewing again. Any other 5xx without a recognized receipt leaves the result unconfirmed. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreRejected"];
+                };
+            };
+            503: components["responses"]["TransferSensitiveUnavailable"];
             default: components["responses"]["Error"];
         };
     };
