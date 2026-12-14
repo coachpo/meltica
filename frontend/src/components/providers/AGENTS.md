@@ -1,1 +1,0 @@
-Keep route-specific provider forms out of [client providers](../../../ARCHITECTURE.md#rendering-and-acceptance); change query defaults in the [shared factory](../../lib/react-query.ts) and check hydration behavior.

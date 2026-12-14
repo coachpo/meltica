@@ -1,2 +1,2 @@
-- Use the [gateway client and query hooks](ARCHITECTURE.md#data-boundary) so responses are validated before caching.
-- Regenerate types from the [OpenAPI source](CONTRIBUTING.md#contract-changes) rather than editing the generated file.
+- Use the [gateway client and query hooks](ARCHITECTURE.md#页面与状态) so responses are validated before caching.
+- Regenerate types from the [OpenAPI source](CONTRIBUTING.md#验证) rather than editing the generated file.

@@ -1,13 +1,22 @@
 # Meltica
 
-Meltica runs JavaScript trading strategies against exchange data. The gateway owns execution and the operator UI controls it over HTTP.
+Meltica 让操作员用同一份 JavaScript 策略检查历史行情、跟踪公开实时行情、运行独立实例，并核对网关留下的订单和成交。控制台提供简体中文和英文；界面上的“连接运行中”不等于账户可以交易。
 
-## Units
+## 从哪里开始
 
-- [Gateway](backend/README.md)
-- [Operator UI](frontend/README.md)
-- [Strategy registry](strategy/README.md)
+首次启动时策略库为空。可从[Git 来源](docs/strategy-marketplace.md)选择修订，或在策略库上传本地脚本。核对并登记后另行刷新。没有官方仓库权限也能使用[公开夹具](docs/market-lab-e2e.md#仅用公开仓库复现)跑通行情归档、回测、模拟盘和核账。
 
-## Local setup
+- **验证策略**：先选带交易所和品类的标的，下载一段公开历史行情，检查缺口，再用固定版本回测。需要持续观察时开本地模拟盘。两条路径都不使用交易所账户。
+- **管理运行**：在策略库核对已暂存和已加载的版本。实例创建后保持停止；先用试运行检查信号。查看订单时以原归属为准，不凭实例名称判断。
+- **处理异常**：先查风控状态和未决占用。停单、停止实例和删除实例都不会替你撤单或平仓。人工划转是单独的账户操作，默认关闭。
 
-Start the gateway with an isolated PostgreSQL database before starting the UI. Follow [operations](docs/operations.md) for registry selection and recovery. The [architecture](ARCHITECTURE.md) links the shared contracts and decisions; [contributing](CONTRIBUTING.md) covers coordinated changes and verification. See the [changelog](CHANGELOG.md) for user-visible changes.
+[本地联调：启动、检查和关闭](docs/operations.md#本地联调)使用临时 PostgreSQL 和独立注册表。当前有本地与公开行情验收依据，尚无真实账户交易、真实划转或生产就绪的验收结论。
+
+## 工程单元
+
+- [网关](backend/README.md)
+- [操作台](frontend/README.md)
+
+## 进一步阅读
+
+[编写策略](docs/strategy-authoring.md) · [策略生命周期](docs/strategy-runtime.md) · [系统架构与专题索引](ARCHITECTURE.md) · [运行与恢复](docs/operations.md) · [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [MIT 许可](LICENSE)

@@ -1,2 +1,2 @@
 - Use the [gateway contribution guide](CONTRIBUTING.md) for Go checks and SQL generation: the contract suite starts its own database, and query bindings are generated.
-- Check [startup side effects](docs/operations.md#startup-and-recovery) before launching the gateway.
+- Check [startup side effects](docs/operations.md#配置与启动) before launching the gateway.

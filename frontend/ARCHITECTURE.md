@@ -1,13 +1,21 @@
-# Operator UI architecture
+# 操作台架构
 
-## Data boundary
+## 页面与状态
 
-[Pages](src/app) use [query hooks](src/lib/hooks) over the [gateway client](src/lib/api). Generated types describe the [wire contract](frontend-api.yaml); they do not validate responses. Validate JSON before caching it and keep transport failures distinct from [strategy diagnostics](src/lib/api/errors.ts).
+[App Router](src/app)负责路由与可分享的查询参数。概览聚合多个独立请求，一项失败不应让其他数据变成空或零。运行中的对象、研究报告和配置入口共用[导航与显示偏好](src/components)，返回列表保留搜索上下文。表单、审阅和提交结果是不同状态；弹窗打开后不能随后台刷新自动更换审批目标。
 
-Treat adapter discovery and provider setup separately: a schema describes possible settings; an instance is a live resource with dependencies. Use the [shared lifecycle contract](../docs/control-plane.md) before interpreting writes or revision usage.
+[API 客户端](src/lib/api)处理来源、超时、鉴权、错误和运行时校验。[查询层](src/lib/hooks)负责稳定的查询键、轮询与缓存失效。实时页面展示的是 REST 快照；刷新时间、事件时间和操作回执时间可能不同。模型定义以[网关契约](frontend-api.yaml)为准，不能用前端类型断言代替响应校验。
 
-## Rendering and acceptance
+初次加载时，页面的静态 HTML 可能早于对应交互脚本到达。[控件就绪](src/lib/hooks/use-hydrated.ts)按组件判断：原生链接仍可跳转；需要处理器的输入、按钮和弹窗在各自可交互后才启用或领取焦点。就绪不代表数据已获取，更不代表网关已授权。紧急停单不等待风险快照。
 
-The server layout supplies the page shell. [Client providers](src/components/providers) own hydration, theme and feedback across routes. Keep route-only forms and helpers with their route. The editor’s [shared code components](src/components/code) isolate browser-only behavior.
+[分页栏](src/components/pagination.tsx)用已提交的筛选条件翻页。标的、仿真与修订使用情况有筛选总数；订单、成交和划转仅提供当前窗口和是否还有下一页，不推算总数。后页为空、查询失败或等待中不表示没有历史。离开一页时要取消未完成的读取，返回时按该页条件重读。仿真重排期间保留的表头、行与报告链接必须属于同一次旧响应。
 
-Use [palette onboarding](docs/theme-onboarding.md) for visual tokens and [UI acceptance](docs/ui-e2e.md) for operator flows. The [browser deployment boundary](docs/operations.md) applies when changing gateways.
+## 交互边界
+
+- 运行区使用当前定义控制实例，订单台账可脱离活动实例追溯旧归属。编辑与备份导入都必须先比较目标；控制版本或策略清单改变时不能继续沿用原确认。
+- 研究区按完整市场身份选取目录项，归档和报告使用同一时间轴组件。可见范围只影响显示，不改变报告统计。行情缺口不能绘成水平持仓线或价格连线。
+- 网关令牌属于当前页面会话，金额、外部 ID 与序列按契约保留文本精度。同一标签页的会话存储只用于可重新验证的脱敏实例草稿、[待核对任务](../docs/control-plane.md#任务回执)的公开查找字段和[模拟委托](../docs/simulation.md#选择运行方式)待核对标记，不能充当提交许可或重试队列。身份切换要使私有请求及缓存失效。
+
+## 专题
+
+[部署与回退](docs/operations.md) · [界面验收与交互约束](docs/ui-acceptance-criteria.md) · [主题维护](docs/theme-onboarding.md) · [系统契约](../ARCHITECTURE.md#契约与专题)

@@ -1,8 +1,26 @@
-# Meltica terms
+# 领域术语
 
-- **Adapter** — an exchange integration and its configuration schema, not a configured account.
-- **Instance (lambda)** — one named strategy configuration and its provider/symbol scope. It can exist while stopped.
-- **Provider** — a named configuration of an adapter. Multiple providers may use the same adapter.
-- **Revision** — one version of a JavaScript module, identified by its source digest. A pin is the revision recorded for an instance.
-- **Selector** — a name chooses its default revision, `name:tag` resolves an alias at lookup time, and `name@hash` selects an exact revision.
-- **Tag** — a movable alias. `latest` designates the default stable revision, not necessarily the one an instance runs.
+| 术语 | 在 Meltica 中的含义 |
+| --- | --- |
+| Adapter（适配器） | 交易所协议和可配置能力的实现；不是某个账户或连接。 |
+| Archive（行情归档） | 以标的身份和数据流区分、可按事件时间读取的公开观测及覆盖证据。不同于网关用于恢复投递的事件表。 |
+| Backtest（回测） | 使用本机历史输入和仿真时钟重放一次策略；订单与资金只存在于该次仿真账本。 |
+| Contract（脚本契约） | 一个修订要求的网关脚本接口版本。不是 Git 标签、策略版本或交易合约。 |
+| Context（上下文） | 可替换的动态连接、实例定义和当前限额。不是数据库备份，也不代表运行许可。 |
+| Dry run（试运行） | 网关实例产生信号但不提交订单。没有模拟撮合、成交或模拟盈亏。 |
+| Execution（成交） | 被确认的一段新增成交量。缺少逐笔证据时可能是累计回报折算的区间，不能当作交易所逐笔明细。 |
+| Gap（缺口） | 不能证明完整的区间，可能仍有部分数据；不等于这段时间成交量为零。 |
+| Instance / Lambda（实例） | 有名称、策略选择器及已解析版本、参数和连接范围的定义。存在不等于在运行。 |
+| Instrument（标的） | 由交易所、API 市场和原始标的 ID 共同确定。规范化交易对或币种名本身不足以作键。 |
+| Order origin（订单归属） | 实例定义代际的独立身份，供订单和回调识别。显示名称可复用，原归属不可转给新定义。 |
+| Paper session（本地模拟盘） | 在进程中使用真实公开成交流驱动本地仿真，不是交易所测试账户，也不是网关试运行。 |
+| Provider（连接） | 用别名配置的适配器实例。不同别名可能指向同一账户；运行、私有回报就绪、账户可交易和可划转分别判定。 |
+| Publisher（发布者） | 已认领策略名称的 Git 仓库地址与解析后的引用。不是可变的来源显示名或实例订单归属。 |
+| Registry（注册表） | 可供网关加载的策略清单与源码。目录是当前已成功加载的视图，未必与磁盘相同。 |
+| Reservation（占用） | 下单或资金动作未核实时为避免重复使用而保留的额度或数量；不是交易所已确认的冻结额。 |
+| Revision / Pin（版本与固定版本） | 策略内容摘要标识不可变字节；实例保存一次解析结果。控制、停单、连接和注册表的审阅版本各有用途，均不是令牌。 |
+| Selector（选择器） | 实例选择策略的策略名、带大小写敏感标签的名称或显式内容摘要。与当前已解析哈希分开保存。 |
+| Source / Snapshot（来源与快照） | 运行期间配置的订阅与最近一次成功同步的完整提交内容。尝试版本也记录失败；同步与移除都不改变已登记代码。 |
+| Transfer（内部划转） | 同一交易所、受支持账户内部钱包之间的一次显式资金动作，不含提现、链上或跨交易所转账。 |
+
+[网关内部术语](../backend/docs/glossary.md) · [架构与专题](../ARCHITECTURE.md#契约与专题)

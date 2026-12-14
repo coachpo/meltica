@@ -44,21 +44,21 @@
 
 ### 生产标识与操作边界
 
-仓库未提供生产实例或部署流水线的证据；“尚无生产部署”只是工作假设。出现生产配置、部署作业、真实数据或用户确认时重新判定。转入生产前须核对[控制面、凭据与遥测条件](docs/operations.md#production-gates)。
+仓库未提供生产实例或部署流水线的证据；“尚无生产部署”只是工作假设。出现生产配置、部署作业、真实数据或用户确认时重新判定。转入生产前须核对[控制面、凭据与遥测条件](docs/operations.md#接入非本机环境前)。
 
-[开发配置](backend/config/app.yaml)中的遥测地址不能证明收集器可用。启动前核对选用的 PostgreSQL 目标和自动迁移开关，见[网关运维](backend/docs/operations.md#startup-and-recovery)。
+启动前核对 `MELTICA_CONFIG_PATH`、`DATABASE_URL`、`database.dsn`、自动迁移开关和浏览器的 `NEXT_PUBLIC_API_URL` 指向。配置了遥测地址也要验证采集链路，见[网关运维](backend/docs/operations.md#配置与启动)。
 
-本地启动也可能访问 [Binance](backend/internal/infra/adapters/binance/options.go) 或 [OKX](backend/internal/infra/adapters/okx/options.go) 的真实服务。连真实账户、启动可实际交易的策略或提交真实订单前，按真实目标核对授权。
+本地启动也可能访问 [Binance](backend/internal/infra/adapters/binance/options.go) 或 [OKX](backend/internal/infra/adapters/okx/options.go) 的真实服务。连真实账户、启动可实际交易的策略、提交真实订单或划转前，按真实目标核对授权。资金操作不可通过重发试探未知结果。
 
-恢复上下文可能移除不在目标集内的动态资源；删除策略或执行 `strategy/gc.js` 可能直接删文件。先确认目标、授权与[恢复边界](docs/operations.md#context-recovery)。
+恢复上下文可能移除不在目标集内的动态资源；删除策略可能直接删文件。先确认目标、授权与[恢复边界](docs/control-plane.md#上下文恢复)。
 
 ### 凭据处理
 
-真实交易所的 `api_key`、`api_secret`、`passphrase` 和实际控制面的 `apiServer.authToken` 属真实凭据。提供方快照可含原始配置；`NEXT_PUBLIC_API_AUTH_TOKEN` 会进入浏览器产物，不能当作私密存储。 不提交密钥。
+真实交易所的 `api_key`、`api_secret`、`passphrase` 和实际控制面的 `apiServer.authToken` 属真实凭据。连接快照可含原始配置。不要提交密钥，也不要将访问令牌或交易所凭据放进浏览器公开环境变量、策略源码、验收样本或截图。
 
 ## 测试环境
 
-- 首次需要运行测试时，探测本机已安装的容器运行环境，优先使用已有可用环境及项目现有容器配置。
+- 测试使用当前 Docker context 指向的默认容器运行环境及项目现有容器配置，不切换默认 context，不改用其他运行环境。项目文档要求独立 Linux 主机或独立 Docker daemon 时，按文档建立专用环境，并用 `--context` 或 `DOCKER_HOST` 显式指向它。
 - 默认在一次性容器中运行测试。仅当用户明确要求直接在宿主机执行时例外。
 - 测试依赖、服务、缓存、构建产物和测试数据放在可丢弃的容器或临时卷中。使用源码副本或只读挂载，避免测试写入宿主机工作区。
 - 测试结束后清理本任务创建的容器、临时卷及其他临时资源。
@@ -69,4 +69,7 @@
 - 项目根目录存在 `CONTRIBUTING.md` 时，做相应工作前阅读其中适用的小节。
 - 修改子目录中的文件前，检查仓库根到目标目录之间适用的各级 `AGENTS.md`。宿主已加载的内容无需重读。
 
-动手前检索文档的 `**适用路径**`，读完覆盖本次改动的专题；“按主题”的声明按读取时机判断。
+动手前检索文档的 `**适用路径**`，读完覆盖本次改动的专题；“按主题”的声明按读取时机判断。[架构索引](ARCHITECTURE.md)链接各单元入口。
+
+- 历史订单不按可复用的实例名称重新归属。仿真不能接入实盘派单、划转或账户凭据。跨单元变更依照[贡献指南](CONTRIBUTING.md#meltica-单元)同步契约、调用方和验证。
+- 从根目录运行跨端检查时用 `(cd frontend && pnpm build && pnpm test:e2e)`；先核对[隔离环境与覆盖](docs/control-plane-e2e.md#选择与隔离)，不要指向已有账户服务。

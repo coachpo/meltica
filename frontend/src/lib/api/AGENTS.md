@@ -1,1 +1,0 @@
-Use the [HTTP client](http.ts) and Zod schemas to preserve [validation diagnostics](../../../ARCHITECTURE.md#data-boundary). Only the [direct `fetch` restriction](../../../eslint.config.mjs) is lifted here.
