@@ -1,0 +1,92 @@
+name: Verify Meltica
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git --version
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: sqlc-dev/setup-sqlc@bac53b7fb28c039a6c7f5736fd1e89744021bdd6 # v5.0.0
+        with:
+          sqlc-version: '1.30.0'
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+          install-only: true
+          working-directory: backend
+      - run: go mod download && go mod verify && go mod tidy -diff
+      - name: Check SQL bindings, including new files
+        run: |
+          make sqlc
+          changes=$(git status --porcelain --untracked-files=all -- internal/infra/persistence/postgres/sqlc)
+          if [ -n "$changes" ]; then
+            printf '%s\n' "$changes"
+            exit 1
+          fi
+      - run: make lint && make vet && make build
+      - run: docker pull postgres:16-alpine
+      - name: Race, migrations, contracts and TS-01 statement coverage
+        run: make coverage
+      - name: Report coverage
+        if: always() && hashFiles('backend/coverage.out') != ''
+        run: |
+          make check-coverage | tee -a "$GITHUB_STEP_SUMMARY"
+          go tool cover -html=coverage.out -o coverage.html
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('backend/coverage.out') != ''
+        with:
+          name: gateway-coverage
+          path: |
+            backend/coverage.out
+            backend/coverage.html
+          if-no-files-found: error
+
+  console:
+    runs-on: ubuntu-latest
+    env:
+      NEXT_PUBLIC_API_URL: http://127.0.0.1:8880
+      NEXT_TELEMETRY_DISABLED: '1'
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git --version
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: frontend/package.json
+          cache: true
+          cache_dependency_path: frontend/pnpm-lock.yaml
+      - run: node --test ../scripts/check-*.test.mjs
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:api-types && pnpm typecheck && pnpm lint && pnpm test
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: docker pull postgres:16-alpine
+      - name: Test the standalone preview with isolated gateway fixtures
+        run: pnpm test:e2e --reporter=list
